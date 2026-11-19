@@ -77,6 +77,51 @@ describe("AgentSession virtual models", () => {
 		return { harness, requests, reasons, dispatched };
 	}
 
+	it("exposes the current request target to both context hooks without changing selection", async () => {
+		const seen: string[] = [];
+		const { harness, reasons } = await createRoutedHarness(
+			(request, ctx) => ({
+				model: ctx.modelRegistry.find("faux", request.reason === "user" ? "large" : "small")!,
+				thinkingLevel: "off",
+			}),
+			{
+				settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } },
+				extensionFactories: [
+					(pi) => {
+						for (const eventName of ["context", "context_with_system"] as const) {
+							pi.on(eventName, (event, ctx) => {
+								seen.push(`${eventName}:${ctx.model?.id}:${event.requestModel?.id}`);
+							});
+						}
+					},
+				],
+			},
+		);
+		harness.setResponses([
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage(fauxToolCall("echo", { text: "hi" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("hello");
+		expect(reasons()).toEqual(["user", "retry", "continuation"]);
+		expect(seen).toEqual([
+			"context:auto:large",
+			"context_with_system:auto:large",
+			"context:auto:small",
+			"context_with_system:auto:small",
+			"context:auto:small",
+			"context_with_system:auto:small",
+		]);
+		expect(
+			harness.session.messages.filter((message) => message.role === "assistant").map((message) => message.model),
+		).toEqual(["small", "small"]);
+
+		await harness.session.setModel(harness.session.modelRuntime.getModel("faux", "large")!);
+		harness.setResponses([fauxAssistantMessage("direct")]);
+		await harness.session.prompt("direct");
+		expect(seen.slice(-2)).toEqual(["context:large:large", "context_with_system:large:large"]);
+	});
+
 	it("routes each request, including retries, while the selection stays virtual", async () => {
 		const { harness, requests, reasons, dispatched } = await createRoutedHarness(defaultRoute, {
 			settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } },

@@ -934,6 +934,8 @@ export type SessionEvent =
 export interface ContextEvent {
 	type: "context";
 	messages: AgentMessage[];
+	/** Resolved target for this request; ctx.model remains the selection. */
+	requestModel?: Model<any>;
 }
 
 /**
@@ -944,6 +946,8 @@ export interface ContextEvent {
 export interface ContextWithSystemEvent {
 	type: "context_with_system";
 	messages: AgentMessage[];
+	/** Resolved target for this request; ctx.model remains the selection. */
+	requestModel?: Model<any>;
 }
 
 /** Fired before a provider request is sent. Can replace the payload. */

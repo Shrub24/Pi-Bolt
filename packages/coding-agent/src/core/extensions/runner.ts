@@ -1654,7 +1654,7 @@ export class ExtensionRunner {
 	 * only and Pi restores the prompt and tool state after each; `context_with_system`
 	 * handlers then see the full transcript and their output is used as returned.
 	 */
-	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
+	async emitContext(messages: AgentMessage[], requestModel?: Model<any>): Promise<AgentMessage[]> {
 		// The copy only protects the transcript from handlers that edit it in place. Without
 		// handlers it would duplicate the whole context, images included, on every request.
 		if (!this.hasHandlers("context") && !this.hasHandlers("context_with_system")) return messages;
@@ -1666,7 +1666,7 @@ export class ExtensionRunner {
 				try {
 					const visibleMessages = currentMessages.filter((message) => message.role !== "system");
 					const visibleSnapshot = visibleMessages.slice();
-					const event: ContextEvent = { type: "context", messages: visibleMessages };
+					const event: ContextEvent = { type: "context", messages: visibleMessages, requestModel };
 					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
 
 					// Handlers may return a new list or edit event.messages in place.
@@ -1692,7 +1692,11 @@ export class ExtensionRunner {
 			for (const handler of handlers) {
 				try {
 					const hadLeadingSystemMessage = currentMessages[0]?.role === "system";
-					const event: ContextWithSystemEvent = { type: "context_with_system", messages: currentMessages };
+					const event: ContextWithSystemEvent = {
+						type: "context_with_system",
+						messages: currentMessages,
+						requestModel,
+					};
 					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
 					currentMessages = handlerResult?.messages ?? currentMessages;
 					// Providers read the prompt and initial tools from the leading system message.

@@ -2010,8 +2010,10 @@ export class AgentSession {
 	 */
 	private _installHiddenDeclarationsProjection(): void {
 		const previousTransformContext = this.agent.transformContext;
-		this.agent.transformContext = async (messages, signal) => {
-			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
+		this.agent.transformContext = async (messages, signal, requestModel) => {
+			const transformed = previousTransformContext
+				? await previousTransformContext(messages, signal, requestModel)
+				: messages;
 			const hidden = this._hiddenDeclarations;
 			if (hidden.size === 0) return transformed;
 			return transformed.map((message) => {
@@ -2030,8 +2032,10 @@ export class AgentSession {
 
 	private _installAgentForcedPromptProjection(): void {
 		const previousTransformContext = this.agent.transformContext;
-		this.agent.transformContext = async (messages, signal) => {
-			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
+		this.agent.transformContext = async (messages, signal, requestModel) => {
+			const transformed = previousTransformContext
+				? await previousTransformContext(messages, signal, requestModel)
+				: messages;
 			const forced = this._runSystemPromptOptions?.forceSystemPrompt;
 			if (forced === undefined) return transformed;
 			const current = getCurrentSystemMessage(transformed);

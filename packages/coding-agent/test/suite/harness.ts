@@ -6,7 +6,7 @@ import { createInMemoryModelRegistry, createModelRegistry, getModelRuntime } fro
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type {
 	FauxModelDefinition,
@@ -215,10 +215,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 				headers: response.headers,
 			});
 		},
-		transformContext: async (messages: AgentMessage[]) => {
+		transformContext: async (messages, _signal, requestModel) => {
 			const runner = extensionRunnerRef.current;
 			if (!runner) return messages;
-			return runner.emitContext(messages);
+			return runner.emitContext(messages, requestModel);
 		},
 	});
 	const extensionsResult = options.extensionFactories

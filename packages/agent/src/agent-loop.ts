@@ -492,7 +492,7 @@ async function streamAssistantResponse(
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
+		messages = await config.transformContext(messages, signal, config.model);
 	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
