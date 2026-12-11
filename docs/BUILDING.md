@@ -28,6 +28,8 @@ out/pi-bolt/pi --version
 Apart from downloading the runtime and npm packages, the build is offline: Pi's model catalog
 (`packages/ai/src/providers/data`) is in the repository. `scripts/prepare-pi.sh --refresh-models` fetches it again from the
 model providers; every provider has to answer, so it is for updating the catalog (commit what changes), not for building.
+The build writes each provider's catalog module (`packages/ai/src/providers/<provider>.catalog.generated.ts`, which builds its models on
+first use) from that data; they are not in git (`npm run generate:catalog-modules` writes them alone).
 When a step fails, the script prints the end of its output, and the whole of it is in `.work/prepare-pi.log`.
 
 ## Building the runtime
@@ -66,6 +68,15 @@ with ICU built for any ARMv8 CPU (`-march=armv8-a+crc`, as the runtime itself).
 
 `scripts/build-runtime.sh --native` skips the sysroot and links against the host's libc and ICU. That is faster to set up, but
 the result runs only on systems like the build machine.
+
+On Linux x86-64 with musl (Alpine 3.23), the runtime is built natively by `scripts/build-runtime-musl.sh` instead, as the
+`runtime` workflow does in an Alpine container: `scripts/alpine-tools.sh --build` installs the tools (LLVM 23 from Alpine's
+edge), then `scripts/fetch-sources.sh` and `scripts/build-runtime-musl.sh --icu`. `--icu` builds the glibc sysroot's ICU from
+source and installs it into `/usr` as static libraries, with all of its data, so the executable needs no ICU package (Alpine's
+`icu-dev` must not be installed: its libraries would be linked instead). The musl runtime has a stamp of its own
+(`scripts/runtime-stamp.sh musl`). `build-pi.sh` and `package-release.sh` then make the `x64-musl`, `x64-musl-baseline` and
+`x64-musl-jit` builds and `pi-bolt-*-linux-x64-musl` archives. Based on the patch set by @nthrow in
+[#280](https://github.com/opensec-git/Pi-Bolt/issues/280).
 
 On macOS there is no sysroot: the runtime is built against Xcode's SDK for macOS 13 and later (Bun's own floor), with
 `-mcpu=apple-m1`, and uses the system's ICU. LLVM 23 from Homebrew (`brew install llvm cmake ninja bash xz`), Rust and Bun 1.4.2 are
@@ -149,9 +160,11 @@ A build without a profile works, with somewhat slower startup. `build-pi.sh` war
 
 ## Training profiles
 
-A profile ([`profiles/pi-1.1.0`](../profiles/pi-1.1.0)) has two files, recorded by running a plain bytecode build of Pi through
-two scripted interactive sessions (`scripts/lib/train_session.py`). The first is a plain start and a few plain turns, and gives
-the order. The second is there for the regular expressions: an answer that uses every kind of Markdown and a code block in
+A profile ([`profiles/pi-1.1.0`](../profiles/pi-1.1.0)) has two files, recorded by running two plain bytecode builds of Pi (one
+in a single file, one split as `build-pi.sh` and `build-pi.ps1` do: a function is named by its text, which splitting
+changes where it reaches into another chunk) through two scripted interactive sessions (`scripts/lib/train_session.py`). The
+first is a plain start and a few plain turns, and gives the order. The second is there for the regular expressions: an answer
+that uses every kind of Markdown and a code block in
 every language Pi highlights (`scripts/lib/training.md`), tool calls whose results the TUI renders, and the editor's
 completions. A regular expression that is not recorded is not compiled into the executable, and runs in the interpreter (ten
 times slower or more) on the default build: when Pi starts to highlight another language or to build new patterns, add what
@@ -163,8 +176,14 @@ exercises them to `training.md` and record again.
 | `regexps.txt` | Regular expressions the program built from strings at run time | Compiling them ahead of time, like regular-expression literals |
 
 ```bash
-scripts/train-profile.sh [--pi DIR] [--plugins FILE] [--out DIR]
+scripts/train-profile.sh [--pi DIR] [--plugins FILE] [--out DIR] [--with DIR]
 ```
+
+`--with DIR` merges in a profile recorded on another platform (`--out DIR` there), so that what only that platform runs has its
+place too. Recording into an existing profile keeps its strings' order (the prebuilt heap's, from `train-heap.ps1`).
+
+`bench/aot_coverage.py --build pi-bolt=out/pi-bolt/pi --profile profiles/pi-<version>` lists what a build still runs outside its
+compiled code: regular expressions that are not in the profile, and functions that have no code in the image.
 
 ### The runtime's order file (macOS)
 

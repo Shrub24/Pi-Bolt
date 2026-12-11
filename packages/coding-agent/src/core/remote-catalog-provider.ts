@@ -7,6 +7,7 @@ import {
 	type Provider,
 	type RefreshModelsContext,
 } from "@earendil-works/pi-ai";
+import { getModelListing, setModelListing } from "@earendil-works/pi-ai/providers/model-listing";
 import { VERSION } from "../config.ts";
 import { fetchWithRetry } from "../utils/management-http.ts";
 import { getPiUserAgent } from "../utils/pi-user-agent.ts";
@@ -101,6 +102,13 @@ function remoteModels(entry: ModelsStoreEntry | undefined, localGeneratedAt: num
 	return entry && isNewer(entry.lastModified, localGeneratedAt) ? entry.models : [];
 }
 
+/**
+ * Request one provider's catalog from pi.dev. The User-Agent carries this pi's version, and pi.dev
+ * serves the newest catalog published for a minimum version at or below it (see
+ * `scripts/model-catalog-minimum-version.mjs` and `selectModelCatalog()` in
+ * `scripts/model-catalog-protocol.ts`). So a client receives catalogs published after its release,
+ * and those catalogs must work with this client's code.
+ */
 function requestCatalog(
 	providerId: string,
 	catalogBaseUrl: string,
@@ -147,13 +155,18 @@ export function withRemoteCatalog(
 	const mergeChat = memoizedMerge<ReturnType<Provider["getModels"]>[number]>();
 	const mergeAll = memoizedMerge<AnyModel>();
 
-	return {
+	const wrapped: Provider = {
 		...provider,
 		getModels: () => mergeChat(provider.getModels(), dynamicChatModels()),
 		getAllModels: () => mergeAll(provider.getAllModels?.() ?? provider.getModels(), dynamicModels),
+		// pi.dev serves the catalog, so a stale provider login must not block or fail its refresh.
+		refreshModelsAuth: "configured",
 		refreshModels: async (context) => {
 			const stored = context.stored;
 			const restored = remoteModels(stored, localGeneratedAt).filter((model) => model.provider === provider.id);
+			// Offline with nothing to restore and nothing to clear (every provider without a newer stored catalog, at every
+			// start), publishing would change nothing.
+			if (!context.allowNetwork && restored.length === 0 && dynamicModels.length === 0) return;
 			if (
 				!(await context.publish({
 					update: () => {
@@ -217,6 +230,23 @@ export function withRemoteCatalog(
 			});
 		},
 	};
+	// Without newer chat models it lists the provider's own.
+	return setModelListing(wrapped, () => (dynamicChatModels().length === 0 ? getModelListing(provider) : undefined));
+}
+
+/**
+ * Rewrite a saved OpenRouter list from pi 1.7.0 or older, where `openrouter-images` meant the chat
+ * completions image API, to `openrouter-chat-images`. `openrouter-images` now means `POST /images`,
+ * so a stale list would send chat-only image models there until the next network refresh, which
+ * print mode never runs. A list saved after the rename always holds `openrouter-chat-images` models,
+ * so a list with image models but none of those is old. Remove once `MINIMUM_PI_VERSION` passes 1.7.x.
+ */
+function migrateOpenRouterChatImageApi(models: readonly AnyModel[]): readonly AnyModel[] {
+	if (!models.some((model) => model.api === "openrouter-images")) return models;
+	if (models.some((model) => model.api === "openrouter-chat-images")) return models;
+	return models.map((model) =>
+		model.api === "openrouter-images" ? { ...model, api: "openrouter-chat-images" } : model,
+	);
 }
 
 /**
@@ -237,12 +267,16 @@ export function withPersonalizedCatalog(
 	const builtinModels = (): readonly AnyModel[] => provider.getAllModels?.() ?? provider.getModels();
 	const getAllModels = (): readonly AnyModel[] => (personalModels.length > 0 ? personalModels : builtinModels());
 
-	return {
+	const wrapped: Provider = {
 		...provider,
 		getModels: () => getAllModels().filter((model) => isModelType(model, "chat")),
 		getAllModels,
 		refreshModels: async (context) => {
-			const restored = (context.stored?.models ?? []).filter((model) => model.provider === provider.id);
+			const restored = migrateOpenRouterChatImageApi(
+				(context.stored?.models ?? []).filter((model) => model.provider === provider.id),
+			);
+			// (As in withRemoteCatalog: offline, nothing to restore or clear changes nothing.)
+			if (!context.allowNetwork && restored.length === 0 && personalModels.length === 0) return;
 			if (
 				!(await context.publish({
 					update: () => {
@@ -260,7 +294,7 @@ export function withPersonalizedCatalog(
 			if (response.status !== 404 && response.status !== 501) {
 				if (!response.ok) throw new Error(`Model catalog request failed for ${provider.id}: ${response.status}`);
 				const catalog = await readCatalog(provider.id, response);
-				if (isNewer(catalog.lastModified, localGeneratedAt)) remote = catalog.models;
+				if (isNewer(catalog.lastModified, localGeneratedAt)) remote = migrateOpenRouterChatImageApi(catalog.models);
 			}
 			const personalized = await personalize(mergeModels(builtinModels(), remote), context);
 			if (context.signal.aborted) return;
@@ -272,4 +306,6 @@ export function withPersonalizedCatalog(
 			});
 		},
 	};
+	// Until a personalized catalog replaces them, it lists the provider's own models.
+	return setModelListing(wrapped, () => (personalModels.length === 0 ? getModelListing(provider) : undefined));
 }

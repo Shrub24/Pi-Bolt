@@ -5,8 +5,13 @@ import {
 	getCapabilities,
 	Image,
 	MouseRegion,
-	renderSharedLines,
+	markReportsChanges,
+	renderChildLines,
+	reportRenderChange,
+	reportsChanges,
 	Spacer,
+	sanitizeTerminalText,
+	setSubtreeReportsChanges,
 	Text,
 	type TUI,
 	type TuiMouseEvent,
@@ -16,11 +21,17 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 /** What this component needs from a tool: how to draw it, without executing it. */
 export type { ToolRenderers };
 
-import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import {
+	formatToolCallWithArgs,
+	getTextOutput as getRenderedTextOutput,
+	stopToolTimer,
+} from "../../../core/tools/render-utils.ts";
 import { renderersMayHighlight } from "../../../core/tools/renderers/highlighting.ts";
+import { formatTextPreview } from "../../../core/tools/renderers/text-preview.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { liveTheme, theme } from "../theme/theme.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { freshCopy } from "./fresh-copy.ts";
+import { keyHint, keyText } from "./keybinding-hints.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
 
@@ -28,25 +39,54 @@ export interface ToolExecutionOptions {
 	showImages?: boolean;
 	imageWidthCells?: number;
 	outputPad?: number;
+	/**
+	 * Its renderers are Pi's own and draw a settled result from it alone: a settled row may then let go of its components
+	 * (compact()) and have them made again. Not for renderers from extensions, or for those that keep what they drew while
+	 * the call streamed in (edit, write).
+	 */
+	compactable?: boolean;
 }
 
+type ToolShell =
+	| { kind: "default"; container: Box }
+	| { kind: "self"; container: Container }
+	| { kind: "fallback"; text: Text; region: MouseRegion };
+
+/** Upstream Pi's shell parts that a row's tool does not use (ToolExecutionComponent.unusedShellParts). */
+interface UnusedShellParts {
+	box?: Box;
+	text?: Text;
+	region?: MouseRegion;
+	container?: Container;
+}
+
+const pendingBg = (text: string) => theme.bg("toolPendingBg", text);
+
 export class ToolExecutionComponent extends Container {
-	private contentBox: Box;
-	private contentText: Text;
-	private contentTextRegion: MouseRegion;
-	private selfRenderContainer: Container;
+	private shell?: ToolShell;
+	/**
+	 * Upstream Pi makes every shell's parts for every row and mounts the one its tool uses; this row makes only that one
+	 * (addShell()). An extension may still read the others (`contentText` of a row with renderers, ...): they are made
+	 * then, and, as upstream, never mounted.
+	 */
+	private unusedShellParts?: UnusedShellParts;
 	private selfRenderHeight = 0;
 	/** What the self-rendered shell was joined from, and the joined lines (renderShared()). */
-	private selfRenderParts?: string[][];
+	private selfRenderParts?: (readonly string[])[];
 	private selfRenderLines: string[] = [];
 	private readonly emptyLines: string[] = [];
-	private callRendererComponent?: Component;
-	private resultRendererComponent?: Component;
+	private callComponent?: Component;
+	private resultComponent?: Component;
 	private rendererState: any = {};
-	private imageComponents: Image[] = [];
-	/** Inputs of imageComponents, so updateDisplay can reuse images and keep their converted PNG data. */
-	private imageSources: Array<{ data: string; mimeType: string; widthCells: number }> = [];
-	private imageSpacers: Spacer[] = [];
+	/** Only image-bearing rows retain image children and the inputs needed to reuse their converted PNG data. */
+	private images?: Array<{ component: Image; spacer: Spacer; data: string; mimeType: string; widthCells: number }>;
+	/**
+	 * Upstream's `imageComponents` and `imageSpacers` (#339): made from `images` when an extension first reads or assigns
+	 * them, kept until the next updateDisplay() makes the images again, as upstream's are.
+	 */
+	private imageFields?: { components: Image[]; spacers: Spacer[] };
+	/** An extension assigned one of upstream's shell fields (#339): compact() would make the shell again without it. */
+	private partsAssigned = false;
 	private toolName: string;
 	private toolCallId: string;
 	private args: any;
@@ -60,6 +100,8 @@ export class ToolExecutionComponent extends Container {
 	private cwd: string;
 	private executionStarted = false;
 	private argsComplete = false;
+	/** `updateArgs()` ran since the last display update; the next render applies it. */
+	private argsPending = false;
 	private result?: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		isError: boolean;
@@ -67,6 +109,11 @@ export class ToolExecutionComponent extends Container {
 		durationMs?: number;
 	};
 	private hideComponent = false;
+	private readonly compactable: boolean;
+	/** What renderShared() returned last, at which width, and whether nothing that changes the lines happened since. */
+	private lastRendered?: { width: number; lines: string[]; current: boolean };
+	/** The lines compact() kept, without the components they were rendered from: what a render at `width` returns. */
+	private compacted?: { width: number; lines: string[] };
 
 	constructor(
 		toolName: string,
@@ -85,26 +132,33 @@ export class ToolExecutionComponent extends Container {
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
 		this.outputPad = options.outputPad ?? 1;
+		this.compactable = options.compactable ?? false;
 		this.ui = ui;
 		this.cwd = cwd;
 
-		this.addChild(new Spacer(1));
-
-		// Always create all shell variants. contentBox is used for default renderer-based composition.
-		// selfRenderContainer is used when the tool renders its own framing.
-		// contentText is reserved for generic fallback rendering when no tool definition exists.
-		this.contentBox = new Box(1, 1, (text: string) => theme.bg("toolPendingBg", text));
-		this.contentText = new Text("", 1, 1, (text: string) => theme.bg("toolPendingBg", text));
-		this.contentTextRegion = this.createResultRegion(this.contentText);
-		this.selfRenderContainer = new Container();
-
-		if (this.hasRendererDefinition()) {
-			this.addChild(this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox);
-		} else {
-			this.addChild(this.contentTextRegion);
-		}
-
 		this.updateDisplay();
+	}
+
+	/** Mounts the shell used by this tool, after the spacer above it. */
+	private addShell(): ToolShell {
+		this.addChild(new Spacer(1));
+		if (!this.hasRendererDefinition()) {
+			const text = new Text("", 1, 1);
+			const region = this.createResultRegion(text);
+			this.addChild(region);
+			this.shell = { kind: "fallback", text, region };
+		} else if (this.getRenderShell() === "self") {
+			const container = new Container();
+			this.addChild(container);
+			this.shell = { kind: "self", container };
+		} else {
+			const container = new Box(1, 1);
+			// (Its backgrounds read the theme, and every theme change invalidates the transcript.)
+			container.setBackgroundReported(true);
+			this.addChild(container);
+			this.shell = { kind: "default", container };
+		}
+		return this.shell;
 	}
 
 	private getCallRenderer(): ToolDefinition<any, any>["renderCall"] | undefined {
@@ -115,12 +169,205 @@ export class ToolExecutionComponent extends Container {
 		return this.toolDefinition?.renderResult;
 	}
 
+	// Upstream Pi's members from here to unusedParts(), private there, are what extensions that draw tool rows read and patch
+	// (#339). They hand out this row's live parts: what an extension changes in them is what the row draws, as upstream.
+
+	/** Whether the tool brings renderers: drawn in the default or the self-rendered shell, else in the fallback text. */
 	private hasRendererDefinition(): boolean {
 		return this.toolDefinition !== undefined;
 	}
 
+	/** The shell a tool with renderers is drawn in. */
 	private getRenderShell(): "default" | "self" {
 		return this.toolDefinition?.renderShell ?? "default";
+	}
+
+	/** The default shell's Box: the call and result components on the row's background. */
+	get contentBox(): Box {
+		const shell = this.mountedShell();
+		if (shell.kind === "default") return shell.container;
+		const unused = this.unusedParts();
+		unused.box ??= new Box(1, 1, pendingBg);
+		return unused.box;
+	}
+
+	/**
+	 * As upstream: the next display updates fill `box`, and the Box mounted at construction stays the one the row draws,
+	 * with what it held last (upstream mounts its Box once, and its updateDisplay() fills whatever the field holds).
+	 */
+	set contentBox(box: Box) {
+		const shell = this.assignShell();
+		if (shell.kind === "default") shell.container = box;
+		else this.unusedParts().box = box;
+	}
+
+	/** The fallback shell's Text, for a tool without renderers: its name, arguments and output. */
+	get contentText(): Text {
+		const shell = this.mountedShell();
+		if (shell.kind === "fallback") return shell.text;
+		const unused = this.unusedParts();
+		unused.text ??= new Text("", 1, 1, pendingBg);
+		return unused.text;
+	}
+
+	/**
+	 * As upstream: the next display updates write into `text`, and the row keeps drawing the Text mounted at construction
+	 * (inside `contentTextRegion`), with what it held last.
+	 */
+	set contentText(text: Text) {
+		const shell = this.assignShell();
+		if (shell.kind === "fallback") shell.text = text;
+		else this.unusedParts().text = text;
+	}
+
+	/** The MouseRegion around `contentText`: a left click on a result expands or collapses it. */
+	get contentTextRegion(): MouseRegion {
+		const shell = this.mountedShell();
+		if (shell.kind === "fallback") return shell.region;
+		const text = this.contentText;
+		const unused = this.unusedParts();
+		unused.region ??= this.createResultRegion(text);
+		return unused.region;
+	}
+
+	/** As upstream, where nothing reads the field after construction: only what it reads changes, not what is drawn. */
+	set contentTextRegion(region: MouseRegion) {
+		const shell = this.assignShell();
+		if (shell.kind === "fallback") shell.region = region;
+		else this.unusedParts().region = region;
+	}
+
+	/** The self-rendered shell's Container: the call and result components, framed by the tool itself. */
+	get selfRenderContainer(): Container {
+		const shell = this.mountedShell();
+		if (shell.kind === "self") return shell.container;
+		const unused = this.unusedParts();
+		unused.container ??= new Container();
+		return unused.container;
+	}
+
+	/**
+	 * As upstream, which draws a self-rendered row from the field: a self-rendered row draws `container` from now on,
+	 * routes its clicks to it, and its display updates fill it.
+	 */
+	set selfRenderContainer(container: Container) {
+		const shell = this.assignShell();
+		if (shell.kind !== "self") {
+			this.unusedParts().container = container;
+			return;
+		}
+		shell.container = container;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * The images drawn under the result, in order; each comes after its spacer (imageSpacers). The same array until the
+	 * next display update, as upstream's field: a self-rendered row draws what it holds then, also after an extension
+	 * changed it (upstream draws that row from the fields), a default or fallback row its mounted children.
+	 */
+	get imageComponents(): Image[] {
+		this.applyPendingArgs();
+		return this.upstreamImageFields().components;
+	}
+
+	/**
+	 * As upstream until the next display update, which makes the images again from the result. Unlike upstream, that
+	 * update takes away the images it mounted, not the assigned ones (upstream would leave its own mounted and draw them
+	 * twice), and it does not take an assigned component as one to reuse.
+	 */
+	set imageComponents(components: Image[]) {
+		this.assignShell();
+		this.upstreamImageFields().components = components;
+		reportRenderChange(this);
+	}
+
+	/** The spacer above each image (imageComponents), the same array until the next display update. */
+	get imageSpacers(): Spacer[] {
+		this.applyPendingArgs();
+		return this.upstreamImageFields().spacers;
+	}
+
+	/** As imageComponents. */
+	set imageSpacers(spacers: Spacer[]) {
+		this.assignShell();
+		this.upstreamImageFields().spacers = spacers;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * The component the call renderer returned last, handed back to it as `lastComponent` (an extension reads it: the edit
+	 * renderer's `preview`). Made from the arguments updateArgs() deferred first, as the shell parts.
+	 */
+	get callRendererComponent(): Component | undefined {
+		this.applyDeferred();
+		return this.callComponent;
+	}
+
+	/** As upstream: what the next call render gets as `lastComponent`. */
+	set callRendererComponent(component: Component | undefined) {
+		this.callComponent = component;
+	}
+
+	/** The component the result renderer returned last, as callRendererComponent. */
+	get resultRendererComponent(): Component | undefined {
+		this.applyDeferred();
+		return this.resultComponent;
+	}
+
+	/** As upstream: what the next result render gets as `lastComponent`. */
+	set resultRendererComponent(component: Component | undefined) {
+		this.resultComponent = component;
+	}
+
+	private upstreamImageFields(): { components: Image[]; spacers: Spacer[] } {
+		if (this.imageFields === undefined) {
+			const images = this.images ?? [];
+			this.imageFields = {
+				components: images.map((image) => image.component),
+				spacers: images.map((image) => image.spacer),
+			};
+			// (A self-rendered row draws them from now on, and changes to the arrays are not reported.)
+			if (this.shell?.kind === "self") reportRenderChange(this);
+		}
+		return this.imageFields;
+	}
+
+	/**
+	 * The shell mounted on this row, made again first if compact() let go of it, holding the arguments updateArgs()
+	 * deferred (#339): an extension that replaces `render` never reaches renderShared(), which applies them.
+	 */
+	private mountedShell(): ToolShell {
+		this.applyDeferred();
+		return this.shell ?? this.addShell();
+	}
+
+	/**
+	 * What renderShared() does before it draws: makes again what compact() let go of and applies the arguments updateArgs()
+	 * deferred. For the members an extension reads; Pi-Bolt's own paths keep deferring to the next frame.
+	 */
+	private applyDeferred(): void {
+		this.thaw();
+		this.applyPendingArgs();
+	}
+
+	/** The display update renderShared() runs for arguments updateArgs() deferred (it also makes the image fields again). */
+	private applyPendingArgs(): void {
+		if (this.argsPending) this.updateDisplay();
+	}
+
+	/**
+	 * The mounted shell, for a setter: the row keeps its shell from now on (compact() would make it again without the part).
+	 * Arguments updateArgs() deferred stay deferred: as upstream, they are drawn into the assigned part.
+	 */
+	private assignShell(): ToolShell {
+		this.partsAssigned = true;
+		this.thaw();
+		return this.shell ?? this.addShell();
+	}
+
+	private unusedParts(): UnusedShellParts {
+		if (this.unusedShellParts === undefined) this.unusedShellParts = {};
+		return this.unusedShellParts;
 	}
 
 	private getRenderContext(lastComponent: Component | undefined): ToolRenderContext {
@@ -142,6 +389,8 @@ export class ToolExecutionComponent extends Container {
 			isError: this.result?.isError ?? false,
 			durationMs: this.isPartial ? undefined : this.result?.durationMs,
 			outputPad: this.outputPad,
+			keyText,
+			keyHint,
 		};
 	}
 
@@ -155,14 +404,7 @@ export class ToolExecutionComponent extends Container {
 			return undefined;
 		}
 
-		const lines = output.split("\n");
-		const displayLines = this.expanded ? lines : lines.slice(0, FALLBACK_PREVIEW_LINES);
-		const remaining = lines.length - displayLines.length;
-		let text = displayLines.map((line) => theme.fg("toolOutput", line)).join("\n");
-		if (remaining > 0) {
-			text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-		}
-		return new Text(text, 0, 0);
+		return new Text(formatTextPreview(output, theme, this.expanded ? undefined : FALLBACK_PREVIEW_LINES), 0, 0);
 	}
 
 	private createResultRegion(component: Component): MouseRegion {
@@ -173,16 +415,31 @@ export class ToolExecutionComponent extends Container {
 		});
 	}
 
-	/** Returns whether `args` are new arguments, which may change what this draws. */
+	/**
+	 * Show new partial arguments. Applied at the next render, so a call streaming many argument deltas between two
+	 * frames runs its renderer once per frame, not once per delta (#9265). Returns whether `args` are new arguments,
+	 * which may change what this draws.
+	 */
 	updateArgs(args: any): boolean {
 		// Every message_update hands every tool call of the message its arguments again, and the providers parse
-		// streamed arguments only when they have grown by an eighth (parseStreamingJsonWhileStreaming), keeping the
-		// same object in between: the same object is the same arguments, and drawing them again is wasted work that
-		// grows with their size (the write and edit renderers go over the whole file content).
+		// streamed arguments again only when that is cheap enough (StreamingJsonParser.snapshot()), keeping the same
+		// object in between: the same object is the same arguments, and nothing on the screen changes.
 		if (args === this.args) return false;
+		this.thaw(false);
+		if (this.lastRendered !== undefined) this.lastRendered.current = false;
 		this.args = args;
-		this.updateDisplay();
+		this.argsPending = true;
+		reportRenderChange(this);
+		this.ui.requestRender();
 		return true;
+	}
+
+	/**
+	 * Stop what keeps this row asking for frames once it gets no final result: it left the transcript, or its run
+	 * ended (claim T5). The elapsed time stays as it was.
+	 */
+	dispose(): void {
+		stopToolTimer(this.rendererState);
 	}
 
 	markExecutionStarted(): void {
@@ -233,8 +490,68 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override invalidate(): void {
+		this.thaw(false);
 		super.invalidate();
 		this.updateDisplay();
+	}
+
+	/**
+	 * For a settled row (a final result, no images) whose renderers allow it (`compactable`), rendered since it last changed:
+	 * keeps the lines it rendered last and lets go of the components it rendered them from. A render at the same width
+	 * returns those lines, the same array; anything that would change them (another width, invalidate(), the setters, a
+	 * click) makes the components again first (thaw()), from the arguments, the result and the renderer state kept.
+	 * Returns whether it compacted.
+	 */
+	compact(): boolean {
+		const last = this.lastRendered;
+		if (
+			!this.compactable ||
+			this.compacted !== undefined ||
+			this.result === undefined ||
+			this.isPartial ||
+			this.argsPending ||
+			this.images !== undefined ||
+			this.partsAssigned ||
+			this.shell?.kind === "self" ||
+			last === undefined ||
+			!last.current
+		) {
+			return false;
+		}
+		this.compacted = { width: last.width, lines: last.lines };
+		this.lastRendered = undefined;
+		this.clear();
+		this.forgetRendered();
+		this.shell = undefined;
+		this.callComponent = undefined;
+		this.resultComponent = undefined;
+		return true;
+	}
+
+	/** Whether compact() let go of the components (for tests). */
+	isCompacted(): boolean {
+		return this.compacted !== undefined;
+	}
+
+	/**
+	 * After compact(): a copy to put in this row's place (freshCopy()).
+	 */
+	compactedCopy(): ToolExecutionComponent {
+		const copy = freshCopy(this);
+		// (Its lines in an array of its own: the containers it is in take them as changed once.)
+		if (this.compacted !== undefined)
+			copy.compacted = { width: this.compacted.width, lines: this.compacted.lines.slice() };
+		return copy;
+	}
+
+	/**
+	 * Makes again the components compact() let go of, and draws them (updateDisplay(), which reports the change) unless the
+	 * caller is about to (`display` false).
+	 */
+	private thaw(display = true): void {
+		if (this.compacted === undefined) return;
+		this.compacted = undefined;
+		if (display) this.updateDisplay();
 	}
 
 	/** Whether this row may show code highlighted in one of `languages` (lowercase names). */
@@ -243,20 +560,56 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override renderShared(width: number): string[] {
+		if (this.argsPending) this.updateDisplay();
+		const compacted = this.compacted;
+		if (compacted !== undefined) {
+			if (compacted.width === width) {
+				this.noteRendered();
+				return compacted.lines;
+			}
+			this.thaw();
+		}
+		const lines = this.renderSharedLines(width);
+		const last = this.lastRendered;
+		if (last?.current && last.width === width) last.lines = lines;
+		else this.lastRendered = { width, lines, current: true };
+		return lines;
+	}
+
+	private renderSharedLines(width: number): string[] {
 		if (this.hideComponent) {
+			this.noteRendered();
 			return this.emptyLines;
 		}
 
-		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
+		if (this.shell?.kind === "self") {
+			this.noteRendered();
 			// The parts' lines: all from components that keep their lines (renderSharedLines()), so the same arrays are the
 			// same lines, and the joined lines are kept with them.
-			const parts = [renderSharedLines(this.selfRenderContainer, width)];
-			for (let i = 0; i < this.imageComponents.length; i++) {
-				const spacer = this.imageSpacers[i];
-				if (spacer) parts.push(renderSharedLines(spacer, width));
-				const imageComponent = this.imageComponents[i];
-				if (imageComponent) parts.push(renderSharedLines(imageComponent, width));
+			const container = this.shell.container;
+			const parts = [renderChildLines(this, container, width)];
+			let reports = reportsChanges(container);
+			let images = this.images !== undefined;
+			const fields = this.imageFields;
+			if (fields) {
+				const { components, spacers } = fields;
+				images = components.length > 0;
+				// Upstream's fields, which an extension read or assigned: drawn as upstream draws them, skipping holes. An
+				// extension may change the arrays at any time, which nothing reports: rendered again on every frame.
+				reports = false;
+				for (let i = 0; i < components.length; i++) {
+					const spacer = spacers[i];
+					const component = components[i];
+					if (spacer) parts.push(renderChildLines(this, spacer, width));
+					if (component) parts.push(renderChildLines(this, component, width));
+				}
+			} else if (this.images) {
+				for (const { component, spacer } of this.images) {
+					parts.push(renderChildLines(this, spacer, width), renderChildLines(this, component, width));
+					if (!reportsChanges(component)) reports = false;
+				}
 			}
+			setSubtreeReportsChanges(this, reports);
 			const previous = this.selfRenderParts;
 			if (previous?.length === parts.length && previous.every((part, i) => part === parts[i])) {
 				return this.selfRenderLines;
@@ -266,14 +619,14 @@ export class ToolExecutionComponent extends Container {
 			const lines: string[] = [];
 			if (contentLines.length > 0) {
 				lines.push("");
-				lines.push(...contentLines);
+				// Append in a loop: spreading hundreds of thousands of wrapped lines exceeds V8's argument limit.
+				for (const line of contentLines) lines.push(line);
 			}
 			for (let i = 1; i < parts.length; i++) {
 				lines.push(...parts[i]!);
 			}
 			this.selfRenderParts = parts;
-			this.selfRenderLines =
-				contentLines.length === 0 && this.imageComponents.length === 0 ? this.emptyLines : lines;
+			this.selfRenderLines = contentLines.length === 0 && !images ? this.emptyLines : lines;
 			return this.selfRenderLines;
 		}
 
@@ -281,9 +634,14 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-		if (!this.hasRendererDefinition() || this.getRenderShell() !== "self") return super.handleMouse(event);
+		if (this.compacted !== undefined) {
+			// Only a left click does anything here (on the result: it expands it); any other event finds no handler.
+			if (event.type !== "click" || event.button !== "left") return undefined;
+			this.thaw();
+		}
+		if (this.shell?.kind !== "self") return super.handleMouse(event);
 		if (event.y <= 0 || event.y > this.selfRenderHeight) return undefined;
-		return this.selfRenderContainer.handleMouse({
+		return this.shell.container.handleMouse({
 			...event,
 			y: event.y - 1,
 			height: this.selfRenderHeight,
@@ -291,6 +649,10 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
+		this.thaw(false);
+		const shell = this.shell ?? this.addShell();
+		if (this.lastRendered !== undefined) this.lastRendered.current = false;
+		this.argsPending = false;
 		const bgFn = this.isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)
 			: this.result?.isError
@@ -299,8 +661,10 @@ export class ToolExecutionComponent extends Container {
 
 		let hasContent = false;
 		this.hideComponent = false;
-		if (this.hasRendererDefinition()) {
-			const renderContainer = this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox;
+		if (shell.kind !== "fallback") {
+			const renderContainer: Box | Container = shell.container;
+			// Checked, not taken from `shell.kind`, as upstream: an extension may assign a Container to `contentBox` (no
+			// background) or a Box to `selfRenderContainer` (#339).
 			if (renderContainer instanceof Box) {
 				renderContainer.setBgFn(bgFn);
 				renderContainer.setPaddingX(this.outputPad);
@@ -314,12 +678,12 @@ export class ToolExecutionComponent extends Container {
 			} else {
 				try {
 					// (liveTheme: a renderer may keep it in what it returns, which is handed back to it, and a theme may change.)
-					const component = callRenderer(this.args, liveTheme, this.getRenderContext(this.callRendererComponent));
-					this.callRendererComponent = component;
+					const component = callRenderer(this.args, liveTheme, this.getRenderContext(this.callComponent));
+					this.callComponent = component;
 					renderContainer.addChild(this.createResultRegion(component));
 					hasContent = true;
 				} catch {
-					this.callRendererComponent = undefined;
+					this.callComponent = undefined;
 					renderContainer.addChild(this.createResultRegion(this.createCallFallback()));
 					hasContent = true;
 				}
@@ -339,13 +703,13 @@ export class ToolExecutionComponent extends Container {
 							{ content: this.result.content as any, details: this.result.details },
 							{ expanded: this.expanded, isPartial: this.isPartial },
 							liveTheme,
-							this.getRenderContext(this.resultRendererComponent),
+							this.getRenderContext(this.resultComponent),
 						);
-						this.resultRendererComponent = component;
+						this.resultComponent = component;
 						renderContainer.addChild(this.createResultRegion(component));
 						hasContent = true;
 					} catch {
-						this.resultRendererComponent = undefined;
+						this.resultComponent = undefined;
 						const component = this.createResultFallback();
 						if (component) {
 							renderContainer.addChild(this.createResultRegion(component));
@@ -355,62 +719,62 @@ export class ToolExecutionComponent extends Container {
 				}
 			}
 		} else {
-			this.contentText.setCustomBgFn(bgFn);
-			this.contentText.setPaddingX(this.outputPad);
-			this.contentText.setText(this.formatToolExecution());
+			shell.text.setCustomBgFn(bgFn);
+			shell.text.setPaddingX(this.outputPad);
+			shell.text.setText(this.formatToolExecution());
 			hasContent = true;
 		}
 
-		const previousImages = this.imageComponents;
-		const previousSources = this.imageSources;
-		for (const img of this.imageComponents) {
-			this.removeChild(img);
+		this.imageFields = undefined;
+		const previousImages = this.images;
+		if (previousImages) {
+			for (const { component, spacer } of previousImages) {
+				this.removeChild(component);
+				this.removeChild(spacer);
+			}
+			this.images = undefined;
 		}
-		this.imageComponents = [];
-		this.imageSources = [];
-		for (const spacer of this.imageSpacers) {
-			this.removeChild(spacer);
-		}
-		this.imageSpacers = [];
 
-		if (this.result) {
-			const imageBlocks = this.result.content.filter((c) => c.type === "image");
-			const caps = getCapabilities();
-			for (const img of imageBlocks) {
-				if (caps.images && this.showImages && img.data && img.mimeType) {
+		if (this.showImages && this.result) {
+			for (const img of this.result.content) {
+				if (img.type === "image" && img.data && img.mimeType && getCapabilities().images) {
 					const spacer = new Spacer(1);
 					this.addChild(spacer);
-					this.imageSpacers.push(spacer);
-					const source = { data: img.data, mimeType: img.mimeType, widthCells: this.imageWidthCells };
-					const index = this.imageComponents.length;
-					const previous = previousSources[index];
+					this.images ??= [];
+					const previous = previousImages?.[this.images.length];
 					const imageComponent =
-						previous?.data === source.data &&
-						previous.mimeType === source.mimeType &&
-						previous.widthCells === source.widthCells
-							? previousImages[index]
+						previous?.data === img.data &&
+						previous.mimeType === img.mimeType &&
+						previous.widthCells === this.imageWidthCells
+							? previous.component
 							: new Image(
-									source.data,
-									source.mimeType,
+									img.data,
+									img.mimeType,
 									{ fallbackColor: (s: string) => theme.fg("toolOutput", s) },
-									{ maxWidthCells: source.widthCells },
+									{ maxWidthCells: this.imageWidthCells },
 								);
-					if (source.mimeType !== "image/png") {
+					if (img.mimeType !== "image/png") {
 						ensurePngTranscoder(() => {
 							this.invalidate();
 							this.ui.requestRender();
 						});
 					}
-					this.imageComponents.push(imageComponent);
-					this.imageSources.push(source);
+					this.images.push({
+						component: imageComponent,
+						spacer,
+						data: img.data,
+						mimeType: img.mimeType,
+						widthCells: this.imageWidthCells,
+					});
 					this.addChild(imageComponent);
 				}
 			}
 		}
 
-		if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
+		if (!hasContent && !this.images) {
 			this.hideComponent = true;
 		}
+		reportRenderChange(this);
 	}
 
 	private getTextOutput(): string {
@@ -418,10 +782,11 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private formatToolExecution(): string {
-		let text = theme.fg("toolTitle", theme.bold(this.toolName));
+		let text = theme.fg("toolTitle", theme.bold(sanitizeTerminalText(this.toolName)));
 		const content = JSON.stringify(this.args, null, 2);
 		if (content) {
-			text += `\n\n${content}`;
+			// (JSON.stringify() escapes C0 controls in the model's arguments, but not DEL and C1 controls.)
+			text += `\n\n${sanitizeTerminalText(content)}`;
 		}
 		const output = this.getTextOutput();
 		if (output) {
@@ -430,3 +795,5 @@ export class ToolExecutionComponent extends Container {
 		return text;
 	}
 }
+
+markReportsChanges(ToolExecutionComponent);

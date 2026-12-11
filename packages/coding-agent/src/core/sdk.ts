@@ -4,16 +4,16 @@ import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { AgentSession } from "./agent-session.ts";
+import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
+import { getClientIdentity } from "./client-identity.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
-import { mergeProviderAttributionHeaders } from "./provider-attribution.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
@@ -24,6 +24,7 @@ import {
 	isToolModifier,
 	SettingsManager,
 } from "./settings-manager.ts";
+import { BUILTIN_PATH_PREFIX } from "./source-info.ts";
 import { time } from "./timings.ts";
 import {
 	createBashTool,
@@ -38,12 +39,27 @@ import {
 	createWriteTool,
 	withFileMutationQueue,
 } from "./tools/index.ts";
-import { getBranchSelection } from "./virtual-models.ts";
 
 // Preserve the pre-0.81 fallback for extensions that construct Agent instances
 // or invoke low-level agent loops without supplying streamFn. Agent core remains
 // provider-agnostic and does not import pi-ai/compat itself.
 setDefaultStreamFn(streamSimple);
+
+const cliStreamRunners = new WeakMap<AgentSession, { runner: ExtensionRunner; mode: "print" | "interactive" }>();
+
+/** @internal Only the standalone CLI controls the observing renderer of these sessions. */
+export function enableCliStreamOptimization(session: AgentSession, mode: "print" | "interactive"): void {
+	const runner = session.extensionRunner;
+	if (runner.getExtensionPaths().every((path) => path.startsWith(BUILTIN_PATH_PREFIX))) {
+		cliStreamRunners.set(session, { runner, mode });
+	}
+}
+
+/** The standalone TUI owns this runner, including every extension that can observe its startup. */
+export function isBuiltinOnlyInteractiveCli(session: AgentSession): boolean {
+	const cli = cliStreamRunners.get(session);
+	return cli?.mode === "interactive" && cli.runner === session.extensionRunner;
+}
 
 export interface CreateAgentSessionOptions {
 	/** Working directory for project-local discovery. Default: process.cwd() */
@@ -209,16 +225,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Check if session has existing data to restore
 	const existingSession = sessionManager.buildSessionContext();
 	const hasExistingSession = existingSession.messages.length > 0;
-	const hasThinkingEntry = sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change");
 
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 
 	// Assistant messages name the physical model that answered, so a virtual selection is only in
 	// model_change entries.
-	const sessionModel = getBranchSelection(sessionManager.getBranch(), (provider, modelId) =>
+	const recorded = sessionManager.getRecordedSelection((provider, modelId) =>
 		modelRuntime.getModel(provider, modelId),
 	);
+
+	const sessionModel = recorded.model;
+	const hasThinkingEntry = recorded.thinkingLevel !== undefined;
 
 	// If session has data, try to restore model from it
 	if (!model && hasExistingSession && sessionModel) {
@@ -342,30 +360,25 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
-	const buildRequestOptions = (
-		requestModel: Model<any>,
-		options: ModelsSimpleStreamOptions = {},
-	): ModelsSimpleStreamOptions => {
+	const buildRequestOptions = (options: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
-		const headerRunner = extensionRunnerRef.current;
 		return {
 			...options,
 			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
 			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
 			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
 			maxRetryDelayMs: options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
-			transformHeaders: async (requestHeaders) => {
-				const headers = mergeProviderAttributionHeaders(
-					requestModel,
-					settingsManager,
-					options.sessionId,
-					requestHeaders,
-				);
+			// Replaces the agent loop's default identity.
+			identity: getClientIdentity(),
+			// The runner of the moment of each call, as in the other hooks: the cache warmer replays these options
+			// later, also after a /reload replaced the runner (claim A4).
+			transformHeaders: async (headers) => {
+				const headerRunner = extensionRunnerRef.current;
 				return headerRunner?.hasHandlers("before_provider_headers")
-					? headerRunner.emitBeforeProviderHeaders(headers ?? {})
-					: (headers ?? {});
+					? headerRunner.emitBeforeProviderHeaders(headers)
+					: headers;
 			},
 		};
 	};
@@ -398,13 +411,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			headers: response.headers,
 		});
 	};
-	const handleProviderStreamEvent: NonNullable<ModelsSimpleStreamOptions["onProviderStreamEvent"]> = async (
-		data,
-		model,
-	) => {
+	const handleProviderStreamEvent: NonNullable<ModelsSimpleStreamOptions["onProviderStreamEvent"]> = (data, model) => {
+		// A reload or a late subscription can change the observer between chunks. The empty path stays synchronous.
 		const runner = extensionRunnerRef.current;
 		if (!runner?.hasHandlers("provider_stream_event")) return;
-		await runner.emit({
+		return runner.emit({
 			data,
 			type: "provider_stream_event",
 			provider: model.provider,
@@ -423,7 +434,49 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, options) => {
-			const requestOptions = buildRequestOptions(model, options);
+			const requestOptions = buildRequestOptions(options);
+			const cli = cliStreamRunners.get(session);
+			if (
+				cli &&
+				cli.runner === extensionRunnerRef.current &&
+				options?.signal &&
+				options.signal === agent.signal &&
+				!cli.runner.hasHandlers("message_start") &&
+				!cli.runner.hasHandlers("message_update")
+			) {
+				if (cli.mode === "print") {
+					requestOptions.skipToolArgumentPreviews = true;
+					requestOptions.skipTextDeltas = true;
+				} else {
+					requestOptions.coalesceTextDeltas = true;
+				}
+			}
+			if (requestOptions.onPayload === transformProviderPayload) {
+				// The payload hook only while an extension handles before_provider_request, read when the request is
+				// built (a cache-warming replay builds it later). Without a hook the providers may reuse the request
+				// objects of unchanged messages between requests (pi-ai request-cache.ts); the hook alone returns the
+				// payload as it is.
+				Object.defineProperty(requestOptions, "onPayload", {
+					get: () =>
+						extensionRunnerRef.current?.hasHandlers("before_provider_request")
+							? transformProviderPayload
+							: undefined,
+					enumerable: true,
+					configurable: true,
+				});
+				// The session's messages are never changed in place: entries are only appended, and compaction,
+				// branches, edits and `context` handlers make new objects. An extension that is not Pi's own could still
+				// change a message it was handed (events, ctx.sessionManager), so the providers may reuse conversions
+				// only while none is loaded. Read when the request is built, like the hook.
+				Object.defineProperty(requestOptions, "immutableMessages", {
+					get: () =>
+						extensionRunnerRef.current
+							?.getExtensionPaths()
+							.every((path) => path.startsWith(BUILTIN_PATH_PREFIX)) ?? true,
+					enumerable: true,
+					configurable: true,
+				});
+			}
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
 			// the current transcript still extends the request's prefix. Agent state may
@@ -449,6 +502,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		thinkingBudgets: settingsManager.getThinkingBudgets(),
 		maxRetryDelayMs: settingsManager.getProviderRetrySettings().maxRetryDelayMs,
 	});
+	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (#11520).
+	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
 
 	// Restore missing settings metadata for older sessions.
 	if (hasExistingSession) {

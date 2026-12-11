@@ -97,6 +97,19 @@ const OKHSL_PATTERN = new RegExp(
 	"i",
 );
 
+// Colors are frozen values, so one made before for the same input can be given again. A theme is built several times as
+// Pi starts (and again on every theme or terminal color change), from the same few dozen values, and an OKHSL conversion
+// searches the gamut each time.
+const COLOR_CACHE_LIMIT = 1024;
+const okhslColors = new Map<string, RgbColorValue>();
+const parsedColors = new Map<string, Color>();
+
+function remember<T extends Color>(cache: Map<string, T>, key: string, color: T): T {
+	if (cache.size >= COLOR_CACHE_LIMIT) cache.clear();
+	cache.set(key, color);
+	return color;
+}
+
 /**
  * An OKHSL color, converted to sRGB. Saturation is relative to the sRGB gamut at the hue and lightness,
  * so equal saturation looks equally colorful across hues and lightness.
@@ -110,8 +123,12 @@ export function okhslColor(h: number, s: number, l: number): RgbColorValue {
 	requireFinite(l, "l");
 	if (s < 0 || s > 1) throw new Error(`s must be between 0 and 1: ${s}`);
 	if (l < 0 || l > 1) throw new Error(`l must be between 0 and 1: ${l}`);
+	// (-0 is a key of its own: a template string would make it 0.)
+	const key = `${Object.is(h, -0) ? "-0" : h} ${Object.is(s, -0) ? "-0" : s} ${Object.is(l, -0) ? "-0" : l}`;
+	const cached = okhslColors.get(key);
+	if (cached) return cached;
 	const { r, g, b } = okhslToRgb(h, s, l);
-	return rgbColor(r, g, b);
+	return remember(okhslColors, key, rgbColor(r, g, b));
 }
 
 export function colorToOkhsl(color: Color): OkhslChannels {
@@ -120,7 +137,12 @@ export function colorToOkhsl(color: Color): OkhslChannels {
 
 export function parseColor(value: string | number): Color {
 	if (typeof value === "number") return indexedColor(value);
+	const cached = parsedColors.get(value);
+	if (cached) return cached;
+	return remember(parsedColors, value, parseColorString(value));
+}
 
+function parseColorString(value: string): Color {
 	const hex = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(value);
 	if (hex) {
 		const digits = hex[1].length === 3 ? [...hex[1]].map((digit) => digit + digit).join("") : hex[1];
@@ -166,7 +188,6 @@ const BASIC_COLORS: readonly RgbColor[] = [
 	{ r: 255, g: 255, b: 255 },
 ];
 const CUBE_VALUES = [0, 95, 135, 175, 215, 255] as const;
-const GRAY_VALUES = Array.from({ length: 24 }, (_, index) => 8 + index * 10);
 
 function indexedToRgb(index: number): RgbColor {
 	if (index < 16) return { ...BASIC_COLORS[index] };
@@ -256,17 +277,14 @@ export function mixColors(first: Color, second: Color, amount: number, space: Co
 	return oklchColor(a.l + (b.l - a.l) * amount, a.c + (b.c - a.c) * amount, firstHue + hueDelta * amount);
 }
 
-function findClosest(values: readonly number[], target: number): number {
-	let closestIndex = 0;
-	let closestDistance = Infinity;
-	for (let index = 0; index < values.length; index++) {
-		const distance = Math.abs(target - values[index]);
-		if (distance < closestDistance) {
-			closestIndex = index;
-			closestDistance = distance;
-		}
-	}
-	return closestIndex;
+function closestCubeIndex(channel: number): number {
+	// Midpoints of 0, 95, 135, 175, 215 and 255. An exact tie uses the lower palette index.
+	if (channel <= 47.5) return 0;
+	if (channel <= 115) return 1;
+	if (channel <= 155) return 2;
+	if (channel <= 195) return 3;
+	if (channel <= 235) return 4;
+	return 5;
 }
 
 function colorDistance(first: RgbColor, second: RgbColor): number {
@@ -277,20 +295,18 @@ function colorDistance(first: RgbColor, second: RgbColor): number {
 }
 
 function rgbToAnsi256(color: RgbColor): number {
-	const rIndex = findClosest(CUBE_VALUES, color.r);
-	const gIndex = findClosest(CUBE_VALUES, color.g);
-	const bIndex = findClosest(CUBE_VALUES, color.b);
-	const cubeColor = { r: CUBE_VALUES[rIndex], g: CUBE_VALUES[gIndex], b: CUBE_VALUES[bIndex] };
+	const rIndex = closestCubeIndex(color.r);
+	const gIndex = closestCubeIndex(color.g);
+	const bIndex = closestCubeIndex(color.b);
 	const cubeIndex = 16 + 36 * rIndex + 6 * gIndex + bIndex;
-
-	const gray = Math.round(0.299 * color.r + 0.587 * color.g + 0.114 * color.b);
-	const grayOffset = findClosest(GRAY_VALUES, gray);
-	const grayValue = GRAY_VALUES[grayOffset];
 	const spread = Math.max(color.r, color.g, color.b) - Math.min(color.r, color.g, color.b);
-	if (
-		spread < 10 &&
-		colorDistance(color, { r: grayValue, g: grayValue, b: grayValue }) < colorDistance(color, cubeColor)
-	) {
+	if (spread >= 10) return cubeIndex;
+	const gray = Math.round(0.299 * color.r + 0.587 * color.g + 0.114 * color.b);
+	// Gray levels are 8 + 10*i. The first midpoint is 13, and 14 chooses the second level.
+	const grayOffset = Math.max(0, Math.min(23, Math.floor((gray - 4) / 10)));
+	const grayValue = 8 + 10 * grayOffset;
+	const cubeColor = { r: CUBE_VALUES[rIndex], g: CUBE_VALUES[gIndex], b: CUBE_VALUES[bIndex] };
+	if (colorDistance(color, { r: grayValue, g: grayValue, b: grayValue }) < colorDistance(color, cubeColor)) {
 		return 232 + grayOffset;
 	}
 	return cubeIndex;

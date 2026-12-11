@@ -2,7 +2,6 @@
  * Minimal TUI implementation with differential rendering
  */
 
-import { performance } from "node:perf_hooks";
 import { isKeyRelease, matchesKey } from "./keys.ts";
 import { invalidateRenderedMarkdown } from "./rendered-markdown.ts";
 import type { Terminal } from "./terminal.ts";
@@ -13,7 +12,14 @@ import {
 	type TerminalColorScheme,
 	type TerminalColors,
 } from "./terminal-colors.ts";
-import { getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
+import {
+	getCapabilities,
+	getImageLineExtent,
+	getMaxKittyImageRows,
+	isImageLine,
+	setCellDimensions,
+	stripImageSequences,
+} from "./terminal-image.ts";
 import { isTtiTraceEnabled, ttiTrace } from "./tti-trace.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 
@@ -120,9 +126,9 @@ export interface Component {
 	/**
 	 * Render the component to lines for the given viewport width
 	 * @param width - Current viewport width
-	 * @returns Array of strings, each representing a line
+	 * @returns Lines to draw. Components may return a cached array: callers must not modify it.
 	 */
-	render(width: number): string[];
+	render(width: number): readonly string[];
 
 	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
@@ -135,6 +141,12 @@ export interface Component {
 	 * Default is false - release events are filtered out.
 	 */
 	wantsKeyRelease?: boolean;
+
+	/**
+	 * If true while focused, fullscreen viewport keys (`tui.altScreen.*` scrolling and prompt jumps) go to this
+	 * component instead of scrolling the transcript, as they do for a focused overlay. Default is false.
+	 */
+	capturesViewportInput?: boolean;
 
 	/**
 	 * Invalidate any cached rendering state.
@@ -160,6 +172,22 @@ type PendingTerminalColorQuery = {
 	/** The timeout expired: what completes the query now goes to `onLateReply`. */
 	timedOut: boolean;
 };
+
+/** The clock frames are spaced by (setRenderClockForTest()). */
+let renderClock: () => number = () => performance.now();
+
+/** For tests: the clock frames are spaced by, in milliseconds; undefined for the real one. */
+export function setRenderClockForTest(clock: (() => number) | undefined): void {
+	renderClock = clock ?? (() => performance.now());
+}
+
+/**
+ * When frames are slow, a frame that no input asked for (the model's stream, timers, widgets) starts no sooner than this
+ * many times the last frame's duration after the last one started (and never sooner than MIN_RENDER_INTERVAL_MS, as
+ * always): drawing for them takes at most about a third of the thread however slow a frame is, and what waits for the
+ * thread is not starved. A frame for input (a key, a paste, the mouse, a resize) is drawn as soon as before.
+ */
+const FRAME_SPACING_FACTOR = 3;
 
 /** Frames traced after `start()` when PI_TTI_TRACE is set: enough to cover startup. */
 const TTI_TRACED_FRAMES = 8;
@@ -390,10 +418,89 @@ export function isStableRender(component: Component): boolean {
  * A component's lines, without the copy Container.render() makes: Container.renderShared() for a Container that does
  * not override render(). The caller must not modify them.
  */
-export function renderSharedLines(component: Component, width: number): string[] {
+export function renderSharedLines(component: Component, width: number): readonly string[] {
 	return component instanceof Container && component.render === Container.prototype.render
 		? component.renderShared(width)
 		: component.render(width);
+}
+
+/**
+ * Lines that their owner changes in place, from some line on, instead of making a new array for each change: a reply that
+ * streams in grows at its end, and making the lines of all of it again, at each level of components it is in, takes time
+ * in proportion to its length on every frame. Each change raises `revision` and records the first line it changed, so a
+ * reader that kept the revision it read knows which lines to read again (changedSince()).
+ * Only readers that do (renderLiveLines()) are given such lines; the others get arrays that never change (renderShared()).
+ */
+export interface LiveLines {
+	/** The lines. Not to be modified, and changed by their owner: read again after each render. */
+	readonly lines: readonly string[];
+	readonly revision: number;
+	/**
+	 * The first line that may differ from what the lines were at `revision` (lines added after that count as changed):
+	 * Infinity when nothing changed since, 0 when that revision is not known any more.
+	 */
+	changedSince(revision: number): number;
+}
+
+/** How many changes LiveLineArray remembers the first changed line of. */
+const LIVE_LINE_EDITS_KEPT = 32;
+
+/** LiveLines that its owner changes with edit(). */
+export class LiveLineArray implements LiveLines {
+	readonly lines: string[] = [];
+	revision = 0;
+	/** The first line changed by each of the last changes, the last one last: change `revision - k` at `starts.length - 1 - k`. */
+	private readonly starts: number[] = [];
+
+	changedSince(revision: number): number {
+		if (revision === this.revision) return Number.POSITIVE_INFINITY;
+		const changes = this.revision - revision;
+		if (changes < 0 || changes > this.starts.length) return 0;
+		let start = Number.POSITIVE_INFINITY;
+		for (let i = this.starts.length - changes; i < this.starts.length; i++) start = Math.min(start, this.starts[i]!);
+		return start;
+	}
+
+	/** Drops the lines from `start` on, for the owner to add the new ones (push()), and records the change. */
+	edit(start: number): void {
+		this.lines.length = Math.min(this.lines.length, start);
+		this.markEdited(start);
+	}
+
+	/** Records an in-place update without discarding the unchanged lines that follow it. */
+	markEdited(start: number): void {
+		this.revision++;
+		this.starts.push(start);
+		if (this.starts.length > LIVE_LINE_EDITS_KEPT) this.starts.shift();
+	}
+}
+
+/** The live renderers (renderLiveLines()), by the method that identifies the class: render(), or renderShared() for a Container. */
+const liveRenders = new WeakMap<object, (this: Component, width: number) => LiveLines | undefined>();
+
+/**
+ * Declares how components render live lines (LiveLines): `renderLive` is called for a component whose render() is `key`, or,
+ * for a Container that does not override render(), whose renderShared() is `key`. A subclass that overrides that method is
+ * not covered, so it renders as it says it does. `renderLive` may return undefined: the component's lines are then taken as
+ * renderSharedLines() takes them.
+ */
+export function markLiveRender(
+	key: Component["render"] | Container["renderShared"],
+	renderLive: (this: Component, width: number) => LiveLines | undefined,
+): void {
+	liveRenders.set(key, renderLive);
+}
+
+/**
+ * A component's lines as LiveLines, for a reader that reads them again after each render as changedSince() says: for the
+ * components that render so (markLiveRender()); undefined for the others (renderSharedLines()).
+ */
+export function renderLiveLines(component: Component, width: number): LiveLines | undefined {
+	const key =
+		component instanceof Container && component.render === Container.prototype.render
+			? component.renderShared
+			: component.render;
+	return liveRenders.get(key)?.call(component, width);
 }
 
 /** What a list of children rendered to, joined (renderChildren()). */
@@ -401,7 +508,7 @@ export interface RenderedChildren {
 	readonly width: number;
 	readonly children: readonly Component[];
 	/** The array each child returned. */
-	readonly arrays: readonly string[][];
+	readonly arrays: readonly (readonly string[])[];
 	readonly heights: readonly number[];
 	/** All the children's lines. Shared: not to be modified. */
 	readonly lines: string[];
@@ -426,7 +533,7 @@ export function renderChildren(
 	const before = previous?.width === width ? previous : undefined;
 	let index = 0;
 	let offset = 0;
-	let changedLines: string[] | undefined;
+	let changedLines: readonly string[] | undefined;
 	if (before !== undefined) {
 		for (; index < count; index++) {
 			const child = children[index]!;
@@ -443,7 +550,7 @@ export function renderChildren(
 		}
 		if (index === count && count === before.children.length) return before;
 	}
-	const arrays: string[][] = new Array(count);
+	const arrays: (readonly string[])[] = new Array(count);
 	const heights: number[] = new Array(count);
 	for (let i = 0; i < index; i++) {
 		arrays[i] = before!.arrays[i]!;
@@ -467,7 +574,7 @@ export function renderChildren(
 
 function sameLines(
 	child: Component,
-	lines: string[],
+	lines: readonly string[],
 	previous: RenderedChildren,
 	index: number,
 	offset: number,
@@ -483,39 +590,430 @@ function sameLines(
 }
 
 /**
+ * Components whose lines change only in ways they report (markReportsChanges()), by the method that identifies the class:
+ * render(), or renderShared() for a Container that does not override render().
+ */
+const reportingRenders = new WeakSet<object>();
+
+/**
+ * Composite components (a Container, a Box, a MouseRegion) whose last render had a component inside them that does not
+ * report its changes: their lines may change unreported.
+ */
+const unreportedSubtrees = new WeakSet<Component>();
+
+/** The components that render each component's lines into theirs, told of its changes (reportRenderChange()). */
+const renderOwners = new WeakMap<Component, WeakRef<Component> | WeakRef<Component>[]>();
+
+function liveRenderOwners(child: Component): WeakRef<Component> | WeakRef<Component>[] | undefined {
+	const owners = renderOwners.get(child);
+	if (owners === undefined) return undefined;
+	if (!Array.isArray(owners)) {
+		if (owners.deref() !== undefined) return owners;
+		renderOwners.delete(child);
+		return undefined;
+	}
+	let count = 0;
+	for (const ref of owners) {
+		if (ref.deref() !== undefined) owners[count++] = ref;
+	}
+	owners.length = count;
+	if (count > 1) return owners;
+	const remaining = owners[0];
+	if (remaining === undefined) renderOwners.delete(child);
+	else renderOwners.set(child, remaining);
+	return remaining;
+}
+
+/** The Container method that takes a child's report (Container[CHILD_CHANGED]). */
+const CHILD_CHANGED = Symbol("pi-tui.childChanged");
+
+function renderKey(component: Component): object {
+	return component instanceof Container && component.render === Container.prototype.render
+		? component.renderShared
+		: component.render;
+}
+
+/**
+ * Declares that the components of a class report every change to their lines: each call that changes what render() returns
+ * (other than a change of width) calls reportRenderChange() on the component. The containers they are in then render them
+ * again only when they reported a change, instead of every frame: a frame then costs time in proportion to what changed, not
+ * to the length of the transcript. A subclass that overrides render() (for a Container: render() or renderShared()) is not
+ * covered: it declares this itself if it does the same. A Container that does not override either reports its changes:
+ * its lines are its children's, and it reports changes to its children (addChild(), removeChild(), clear(), and any use of
+ * `children`, which may change the array). Components that do not declare it are rendered again on every frame, as before.
+ */
+export function markReportsChanges(componentClass: { prototype: Component }): void {
+	const prototype = componentClass.prototype;
+	reportingRenders.add(
+		prototype.render === Container.prototype.render ? (prototype as Container).renderShared : prototype.render,
+	);
+}
+
+let changeReportsUsed = true;
+
+/** For tests: false renders every child of every container on every render, as when no component reported its changes. */
+export function setChangeReportsForTest(enabled: boolean): void {
+	changeReportsUsed = enabled;
+}
+
+/**
+ * Whether every change to `component`'s lines is reported (markReportsChanges()), including those of the components inside
+ * it, as of its last render.
+ */
+export function reportsChanges(component: Component): boolean {
+	return changeReportsUsed && reportingRenders.has(renderKey(component)) && !unreportedSubtrees.has(component);
+}
+
+/**
+ * Records whether every component inside `component` reported its changes at its last render (reportsChanges()): for a
+ * component that renders others' lines into its own and declares markReportsChanges(), after each render.
+ */
+export function setSubtreeReportsChanges(component: Component, reports: boolean): void {
+	if (reports) unreportedSubtrees.delete(component);
+	else unreportedSubtrees.add(component);
+}
+
+/** Records that `owner` renders `child`'s lines into its own: `owner` is told of `child`'s reported changes. */
+export function setRenderOwner(child: Component, owner: Component): void {
+	const owners = liveRenderOwners(child);
+	if (owners === undefined) renderOwners.set(child, new WeakRef(owner));
+	else if (Array.isArray(owners)) {
+		if (!owners.some((ref) => ref.deref() === owner)) owners.push(new WeakRef(owner));
+	} else if (owners.deref() !== owner) renderOwners.set(child, [owners, new WeakRef(owner)]);
+}
+
+function dropRenderOwner(child: Component, owner: Component): void {
+	const owners = liveRenderOwners(child);
+	if (owners === undefined) return;
+	if (Array.isArray(owners)) {
+		const index = owners.findIndex((ref) => ref.deref() === owner);
+		if (index !== -1) owners.splice(index, 1);
+		liveRenderOwners(child);
+	} else if (owners.deref() === owner) renderOwners.delete(child);
+}
+
+/** renderSharedLines() for `owner`, which renders `child`'s lines into its own: `owner` is told of `child`'s changes. */
+export function renderChildLines(owner: Component, child: Component, width: number): readonly string[] {
+	setRenderOwner(child, owner);
+	return renderSharedLines(child, width);
+}
+
+/**
+ * Reports that `component`'s lines may have changed (markReportsChanges()): the components that render them into theirs
+ * render it again at their next render.
+ */
+export function reportRenderChange(component: Component): void {
+	const owners = liveRenderOwners(component);
+	if (owners === undefined) return;
+	if (Array.isArray(owners)) {
+		for (const ref of owners.slice()) {
+			const owner = ref.deref();
+			if (owner !== undefined) notifyOwner(owner, component);
+		}
+	} else {
+		const owner = owners.deref();
+		if (owner !== undefined) notifyOwner(owner, component);
+	}
+}
+
+function notifyOwner(owner: Component, child: Component): void {
+	if (owner instanceof Container) owner[CHILD_CHANGED](child);
+	else reportRenderChange(owner);
+}
+
+/** What a Container's children rendered to (Container.renderLiveChildren()), changed in place from one render to the next. */
+interface ContainerLines {
+	width: number;
+	children: Component[];
+	/** Positions in completed blocks of the last rendered child list. The tail can grow and shrink independently. */
+	positions?: { end: number; byChild: Map<Component, number | number[]> };
+	/** The lines each child rendered to; for a child that renders live lines, those and the revision they were at (else -1). */
+	arrays: (readonly string[])[];
+	lives: (LiveLines | undefined)[];
+	revisions: number[];
+	heights: number[];
+	/** The first line of each child's lines in `live`. */
+	offsets: number[];
+	/** Whether each child reports its changes (reportsChanges()), and the indexes of those that do not, in order. */
+	reports: boolean[];
+	unreported: number[];
+	/** All the children's lines. */
+	live: LiveLineArray;
+}
+
+/** How many reported children a Container lists before it renders all of them again instead. */
+const LISTED_CHANGES = 64;
+
+function emptyContainerLines(width: number): ContainerLines {
+	return {
+		width,
+		children: [],
+		arrays: [],
+		lives: [],
+		revisions: [],
+		heights: [],
+		offsets: [],
+		reports: [],
+		unreported: [],
+		live: new LiveLineArray(),
+	};
+}
+
+/** Keep a small tail unindexed: appending and replacing the current response usually touches only these rows. */
+const CHILD_INDEX_BLOCK = 128;
+
+/** List each old occurrence before the structural change. Return false when the child no longer belonged to the layout. */
+function listChangedChild(before: ContainerLines, child: Component, tail: number, again: number[]): boolean {
+	const children = before.children;
+	// Index only when a child actually reports a change, and leave at least the final row outside the index.
+	const end = Math.floor((children.length - 1) / CHILD_INDEX_BLOCK) * CHILD_INDEX_BLOCK;
+	if (end > 0) {
+		before.positions ??= { end: 0, byChild: new Map() };
+		const index = before.positions;
+		while (index.end < end) {
+			const i = index.end++;
+			const item = children[i]!;
+			const existing = index.byChild.get(item);
+			if (existing === undefined) index.byChild.set(item, i);
+			else if (typeof existing === "number") index.byChild.set(item, [existing, i]);
+			else existing.push(i);
+		}
+	}
+	const indexed = before.positions?.byChild.get(child);
+	if (typeof indexed === "number") {
+		if (indexed < tail) again.push(indexed);
+	} else if (indexed) {
+		for (const i of indexed) {
+			if (i >= tail) break;
+			again.push(i);
+		}
+	}
+	let i = children.indexOf(child, before.positions?.end ?? 0);
+	const found = indexed !== undefined || i !== -1;
+	while (i !== -1 && i < tail) {
+		again.push(i);
+		i = children.indexOf(child, i + 1);
+	}
+	return found;
+}
+
+/** Whether `lines` are the `count` lines of `joined` from `offset` on. */
+function sameLinesAt(lines: readonly string[], joined: readonly string[], offset: number, count: number): boolean {
+	if (lines.length !== count) return false;
+	for (let i = 0; i < count; i++) {
+		if (lines[i] !== joined[offset + i]) return false;
+	}
+	return true;
+}
+
+/** A child's lines at one render, as Container.renderLiveChildren() reads them. */
+interface ChildLines {
+	lines: readonly string[];
+	live: LiveLines | undefined;
+	revision: number;
+}
+
+function renderChildForContainer(owner: Container, child: Component, width: number): ChildLines {
+	setRenderOwner(child, owner);
+	const live = renderLiveLines(child, width);
+	return live === undefined
+		? { lines: renderSharedLines(child, width), live: undefined, revision: -1 }
+		: { lines: live.lines, live, revision: live.revision };
+}
+
+/**
+ * The first line of `child`'s lines that may differ from what was recorded at `index` (whose lines start at `offset` in
+ * `joined`, which still holds the lines of the render before): Infinity for the same lines. The same lines are: the same live
+ * lines at the same revision (or changed from where changedSince() says); the same array from a component that keeps its
+ * lines (isStableRender()); or line for line, as from a component that does not keep its lines or one put in place of the
+ * one before, such as a new spacer.
+ */
+function childChangedFrom(
+	before: ContainerLines,
+	index: number,
+	child: Component,
+	rendered: ChildLines,
+	joined: readonly string[],
+	offset: number,
+): number {
+	if (index >= before.children.length) return 0;
+	if (rendered.live !== undefined) {
+		return before.lives[index] === rendered.live && before.arrays[index] === rendered.lines
+			? rendered.live.changedSince(before.revisions[index]!)
+			: 0;
+	}
+	if (before.lives[index] !== undefined) return 0;
+	if (before.children[index] === child && before.arrays[index] === rendered.lines && isStableRender(child)) {
+		return Number.POSITIVE_INFINITY;
+	}
+	return sameLinesAt(rendered.lines, joined, offset, before.heights[index]!) ? Number.POSITIVE_INFINITY : 0;
+}
+
+/**
  * Container - a component that contains other components
  */
 export class Container implements Component {
-	children: Component[] = [];
-	private rendered?: RenderedChildren;
+	private childList: Component[] = [];
+	private rendered?: ContainerLines;
+	/** renderShared()'s copy of the live lines, made again when they change. */
+	private sharedLines?: { live: LiveLineArray; revision: number; lines: string[] };
+	/** The children that reported a change since the last render (reportRenderChange()), up to LISTED_CHANGES. */
+	private changedChildren: Component[] = [];
+	/** More children reported a change than are listed: all are rendered again. */
+	private changesUnlisted = false;
+	/** `children` was used, by which the array may have been changed: it is compared with the children rendered. */
+	private childrenUsed = false;
+	/** A caller can still edit this array through a reference obtained on an earlier frame. */
+	private childrenExposed = false;
+	/** This container's owners were told of a change since its last render. */
+	private changeReported = false;
+
+	/**
+	 * The children. Changing the array (or using it, which may change it) is a change to this container's lines, reported
+	 * to the containers it is in (markReportsChanges()).
+	 */
+	get children(): Component[] {
+		this.childrenExposed = true;
+		this.noteChildrenUsed();
+		return this.childList;
+	}
+
+	set children(children: Component[]) {
+		this.childList = children;
+		this.childrenExposed = true;
+		this.noteChildrenUsed();
+	}
+
+	/** Adopt a newly constructed list that no caller can still mutate. */
+	protected adoptChildren(children: Component[]): void {
+		this.childList = children;
+		this.childrenExposed = false;
+		this.noteChildrenUsed();
+	}
+
+	protected spliceChildren(index: number, count: number, ...insert: Component[]): void {
+		this.ownChildren().splice(index, count, ...insert);
+		this.noteChildrenUsed();
+	}
+
+	/**
+	 * The children, without reporting a use: a subclass that defines `children` as a property of its own (a class field in
+	 * JavaScript) has its array read, and is then rendered as one that does not report its changes.
+	 */
+	private ownChildren(): Component[] {
+		return Object.hasOwn(this, "children") ? (this as { children: Component[] }).children : this.childList;
+	}
+
+	/** Inspect the current children without handing out a mutable list or invalidating the rendered layout. */
+	protected get childView(): readonly Component[] {
+		return this.ownChildren();
+	}
+
+	/**
+	 * The children, read-only, for a walk over the tree (the TUI's mount check). Unlike `children`, reading them reports
+	 * no change: the container keeps reporting its changes, and a subclass that builds children on demand need not
+	 * build them.
+	 */
+	childComponents(): readonly Component[] {
+		return this.ownChildren();
+	}
+
+	protected replaceChildAt(index: number, component: Component): void {
+		this.ownChildren()[index] = component;
+		this.noteChildrenUsed();
+	}
+
+	protected noteChildrenUsed(): void {
+		this.childrenUsed = true;
+		this.reportChange();
+	}
+
+	/** Tells the containers this is in that its lines may have changed, once until its next render. */
+	private reportChange(): void {
+		if (this.changeReported) return;
+		this.changeReported = true;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * For a renderShared() override that renders without super.renderShared() (or renderLiveChildren()): what this container
+	 * is told after it is reported to the containers it is in again (reportRenderChange()), as after a render.
+	 */
+	protected noteRendered(): void {
+		this.changeReported = false;
+	}
+
+	/**
+	 * Forgets what the children rendered to, telling neither them nor the containers this is in: for a subclass that keeps
+	 * the lines it last rendered and lets go of the components they were rendered from. The next render of the children
+	 * renders them as from nothing.
+	 */
+	protected forgetRendered(): void {
+		this.rendered = undefined;
+		this.sharedLines = undefined;
+		this.changedChildren = [];
+		this.changesUnlisted = false;
+	}
+
+	/** A child reported a change (reportRenderChange()). */
+	[CHILD_CHANGED](child: Component): void {
+		if (this.rendered !== undefined && !this.changesUnlisted) {
+			const changed = this.changedChildren;
+			if (changed[changed.length - 1] !== child) {
+				if (changed.length < LISTED_CHANGES) changed.push(child);
+				else this.changesUnlisted = true;
+			}
+		}
+		this.reportChange();
+	}
 
 	addChild(component: Component): void {
-		this.children.push(component);
+		this.ownChildren().push(component);
+		if (this.childrenExposed) this.noteChildrenUsed();
+		else this.reportChange();
 	}
 
 	removeChild(component: Component): void {
-		const index = this.children.indexOf(component);
+		const children = this.ownChildren();
+		const index = children.indexOf(component);
 		if (index !== -1) {
-			this.children.splice(index, 1);
+			children.splice(index, 1);
+			this.noteChildrenUsed();
 		}
 	}
 
 	clear(): void {
-		this.children = [];
+		if (Object.hasOwn(this, "children")) (this as { children: Component[] }).children = [];
+		else this.childList = [];
+		this.childrenExposed = false;
+		this.noteChildrenUsed();
 	}
 
 	invalidate(): void {
 		this.rendered = undefined;
-		for (const child of this.children) {
+		this.sharedLines = undefined;
+		this.changedChildren = [];
+		this.changesUnlisted = false;
+		for (const child of this.ownChildren()) {
 			child.invalidate?.();
 		}
+		this.reportChange();
 	}
+
+	/** Height from the most recent layout, when this child still occupies the same index at this width. */
+	protected renderedChildHeight(child: Component, index: number, width: number): number | undefined {
+		const rendered = this.rendered;
+		return rendered?.width === width && rendered.children[index] === child ? rendered.heights[index] : undefined;
+	}
+
+	/** Called when a child (or one of its descendants) handles a mouse event. */
+	protected onChildMouseHandled?(child: Component): void;
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		if (event.y < 0 || event.y >= event.height) return undefined;
 		// The children as last drawn, at their drawn heights.
 		const rendered = this.rendered?.width === event.width ? this.rendered : undefined;
-		const children = rendered?.children ?? this.children;
+		const children = rendered?.children ?? this.ownChildren();
 		let childY = 0;
 		for (let i = 0; i < children.length; i++) {
 			const child = children[i]!;
@@ -526,6 +1024,7 @@ export class Container implements Component {
 					y: event.y - childY,
 					height: childHeight,
 				});
+				if (result) this.onChildMouseHandled?.(child);
 				if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
 				return result;
 			}
@@ -535,19 +1034,260 @@ export class Container implements Component {
 	}
 
 	/**
+	 * The children's lines, joined, as LiveLines: changed in place from the first line that changed. Only these children are
+	 * rendered again: those that reported a change since the last render, those that do not report their changes
+	 * (reportsChanges()), and those from the first place where the children are not the ones rendered the last time; the
+	 * lines of the others are what they were, and are neither copied nor compared. Of those rendered, a child's lines are
+	 * unchanged as childChangedFrom() says. The lines from the first one changed on are joined again: while a reply streams
+	 * in at the end of the transcript, those are the last lines of the reply. So a frame costs time in proportion to what
+	 * changed, not to the number of children.
+	 */
+	protected renderLiveChildren(width: number): LiveLineArray {
+		this.changeReported = false;
+		const children = this.ownChildren();
+		const shadowed = children !== this.childList;
+		const count = children.length;
+		let state = this.rendered;
+		if (state === undefined || state.width !== width) {
+			state = emptyContainerLines(width);
+			this.rendered = state;
+		}
+		const before = state;
+		const joined = before.live.lines;
+		const beforeCount = before.children.length;
+		// (Reports made while this renders are for the next render.)
+		const changed = this.changedChildren;
+		if (changed.length > 0) this.changedChildren = [];
+		const renderAll = this.changesUnlisted || shadowed;
+		this.changesUnlisted = false;
+
+		// From `tail` on, the children may not be those rendered at the same places.
+		let tail = count;
+		if (this.childrenUsed || renderAll || this.childrenExposed) {
+			this.childrenUsed = false;
+			const common = Math.min(count, beforeCount);
+			let index = 0;
+			while (index < common && children[index] === before.children[index]) index++;
+			if (index < common || count !== beforeCount) tail = index;
+		} else if (count > beforeCount) {
+			// Only addChild() can extend the private list without flagging an arbitrary edit.
+			tail = beforeCount;
+		}
+
+		// The children before `tail` to render again: those reported, and those that do not report their changes.
+		let again: number[];
+		if (renderAll) {
+			again = [];
+			for (let i = 0; i < tail; i++) again.push(i);
+		} else {
+			again = [];
+			// (Indexed loops: for-of goes through the array iterator in compiled code, and this runs for every container on
+			// every frame.)
+			for (let i = 0; i < changed.length; i++) {
+				const child = changed[i]!;
+				if (!listChangedChild(before, child, tail, again)) dropRenderOwner(child, this);
+			}
+			const unreported = before.unreported;
+			for (let i = 0; i < unreported.length; i++) {
+				const index = unreported[i]!;
+				if (index >= tail) break;
+				again.push(index);
+			}
+			if (again.length > 1) {
+				again.sort((a, b) => a - b);
+				again = again.filter((index, i) => i === 0 || index !== again[i - 1]);
+			}
+		}
+
+		let changeAt = Number.POSITIVE_INFINITY;
+		let replacements: { index: number; from: number }[] | undefined;
+		/** The first child whose recorded lines or height may differ from those of the render before. */
+		let firstChanged = tail;
+		let reportsChangedFrom = Number.POSITIVE_INFINITY;
+		for (let i = 0; i < again.length; i++) {
+			const index = again[i]!;
+			const child = children[index]!;
+			const rendered = renderChildForContainer(this, child, width);
+			const changedFrom = childChangedFrom(before, index, child, rendered, joined, before.offsets[index]!);
+			if (changedFrom !== Number.POSITIVE_INFINITY) {
+				if (index < firstChanged && index + 1 < count && rendered.lines.length === before.heights[index]) {
+					replacements ??= [];
+					replacements.push({ index, from: changedFrom });
+				} else {
+					changeAt = Math.min(changeAt, before.offsets[index]! + changedFrom);
+				}
+			}
+			if (rendered.lines.length !== before.heights[index]) firstChanged = Math.min(firstChanged, index);
+			before.arrays[index] = rendered.lines;
+			before.lives[index] = rendered.live;
+			before.revisions[index] = rendered.revision;
+			before.heights[index] = rendered.lines.length;
+			const reports = reportsChanges(child);
+			if (reports !== before.reports[index]) {
+				before.reports[index] = reports;
+				reportsChangedFrom = Math.min(reportsChangedFrom, index);
+			}
+		}
+
+		if (tail < count || tail < beforeCount) {
+			// The children from `tail` on: the ones rendered before (somewhere after `tail`) that reported no change are taken
+			// as they were, the others rendered. While nothing before changed, each is compared with what was at its place.
+			const moved = new Map<Component, number>();
+			for (let i = beforeCount - 1; i >= tail; i--) moved.set(before.children[i]!, i);
+			const changedSet = changed.length > 0 ? new Set(changed) : undefined;
+			const tailChildren: Component[] = [];
+			const tailLines: ChildLines[] = [];
+			const tailReports: boolean[] = [];
+			let offset =
+				tail < beforeCount
+					? before.offsets[tail]!
+					: tail === 0
+						? 0
+						: before.offsets[tail - 1]! + before.heights[tail - 1]!;
+			for (let i = tail; i < count; i++) {
+				const child = children[i]!;
+				const from = moved.get(child);
+				let rendered: ChildLines;
+				let reports: boolean;
+				const live = from === undefined ? undefined : before.lives[from];
+				if (
+					from !== undefined &&
+					!renderAll &&
+					before.reports[from] === true &&
+					changedSet?.has(child) !== true &&
+					(live === undefined || live.revision === before.revisions[from])
+				) {
+					moved.delete(child);
+					rendered = { lines: before.arrays[from]!, live, revision: before.revisions[from]! };
+					reports = true;
+				} else {
+					if (from !== undefined) moved.delete(child);
+					rendered = renderChildForContainer(this, child, width);
+					reports = reportsChanges(child);
+				}
+				if (changeAt === Number.POSITIVE_INFINITY) {
+					const changedFrom = childChangedFrom(before, i, child, rendered, joined, offset);
+					if (changedFrom !== Number.POSITIVE_INFINITY) changeAt = offset + changedFrom;
+				}
+				tailChildren.push(child);
+				tailLines.push(rendered);
+				tailReports.push(reports);
+				offset += rendered.lines.length;
+			}
+			if (changeAt === Number.POSITIVE_INFINITY && count !== beforeCount) changeAt = offset;
+			if (before.positions && tail < before.positions.end) before.positions = undefined;
+			before.children.length = tail;
+			before.arrays.length = tail;
+			before.lives.length = tail;
+			before.revisions.length = tail;
+			before.heights.length = tail;
+			before.offsets.length = tail;
+			before.reports.length = tail;
+			for (let i = 0; i < tailChildren.length; i++) {
+				const rendered = tailLines[i]!;
+				before.children.push(tailChildren[i]!);
+				before.arrays.push(rendered.lines);
+				before.lives.push(rendered.live);
+				before.revisions.push(rendered.revision);
+				before.heights.push(rendered.lines.length);
+				before.offsets.push(0);
+				before.reports.push(tailReports[i]!);
+			}
+			reportsChangedFrom = Math.min(reportsChangedFrom, tail);
+		}
+
+		let firstReplacement = Number.POSITIVE_INFINITY;
+		if (replacements) {
+			// Render siblings before writing, so comparisons above always see the previous frame.
+			for (const { index, from } of replacements) {
+				const offset = before.offsets[index]!;
+				const live = before.lives[index];
+				if (live && live.revision !== before.revisions[index]) {
+					// Another owner rendered the same live child. Restore its width and offsets in the suffix pass.
+					changeAt = Math.min(changeAt, offset);
+					firstChanged = Math.min(firstChanged, index);
+					break;
+				}
+				const lines = before.arrays[index]!;
+				for (let j = from; j < lines.length; j++) joined[offset + j] = lines[j]!;
+				firstReplacement = Math.min(firstReplacement, offset + from);
+			}
+		}
+		if (changeAt !== Number.POSITIVE_INFINITY) {
+			// The first child whose lines are joined again: the one changeAt is in (or the first after it).
+			let first = Math.min(firstChanged, count);
+			while (first > 0 && before.offsets[first - 1]! + before.heights[first - 1]! > changeAt) first--;
+			while (first < count && first < firstChanged && before.offsets[first]! + before.heights[first]! <= changeAt) {
+				first++;
+			}
+			firstChanged = Math.min(firstChanged, first);
+		}
+		if (firstChanged < count) {
+			// The lines of a child that renders live lines and was not rendered again here are what the array holds now only if it
+			// is at the revision recorded: rendered again if not (someone else rendered it, at another width).
+			let offset = firstChanged === 0 ? 0 : before.offsets[firstChanged - 1]! + before.heights[firstChanged - 1]!;
+			for (let i = firstChanged; i < count; i++) {
+				const live = before.lives[i];
+				if (live !== undefined && live.revision !== before.revisions[i] && changeAt <= offset) {
+					const rendered = renderChildForContainer(this, children[i]!, width);
+					before.arrays[i] = rendered.lines;
+					before.lives[i] = rendered.live;
+					before.revisions[i] = rendered.revision;
+					before.heights[i] = rendered.lines.length;
+				}
+				before.offsets[i] = offset;
+				offset += before.heights[i]!;
+			}
+		}
+		const firstEdit = Math.min(firstReplacement, changeAt);
+		if (firstEdit !== Number.POSITIVE_INFINITY) before.live.markEdited(firstEdit);
+		if (changeAt !== Number.POSITIVE_INFINITY) {
+			joined.length = Math.min(joined.length, changeAt);
+			for (let i = firstChanged; i < count; i++) {
+				const end = before.offsets[i]! + before.heights[i]!;
+				if (end <= changeAt) continue;
+				const lines = before.arrays[i]!;
+				for (let j = Math.max(0, changeAt - before.offsets[i]!); j < lines.length; j++) joined.push(lines[j]!);
+			}
+		}
+		if (reportsChangedFrom !== Number.POSITIVE_INFINITY) {
+			// The indexes are sorted. Appending a row preserves every earlier reporting decision.
+			const unreported = before.unreported;
+			while (unreported.length && unreported[unreported.length - 1]! >= reportsChangedFrom) unreported.pop();
+			for (let i = reportsChangedFrom; i < count; i++) if (!before.reports[i]) unreported.push(i);
+		}
+		setSubtreeReportsChanges(this, !this.childrenExposed && !shadowed && before.unreported.length === 0);
+		return before.live;
+	}
+
+	/**
 	 * The children's lines, kept from one call to the next: the same array while no child's lines changed. The caller
 	 * must not modify it; render() returns a copy. A subclass that adds to the children's lines overrides this, not
 	 * render(), and keeps the same contract: it returns the same array again only when its lines are unchanged.
 	 */
 	renderShared(width: number): string[] {
-		this.rendered = renderChildren(this.children, width, this.rendered);
-		return this.rendered.lines;
+		const live = this.renderLiveChildren(width);
+		const shared = this.sharedLines;
+		if (shared?.live === live && shared.revision === live.revision) return shared.lines;
+		const lines = live.lines.slice();
+		this.sharedLines = { live, revision: live.revision, lines };
+		return lines;
 	}
 
-	render(width: number): string[] {
+	render(width: number): readonly string[] {
 		return this.renderShared(width).slice();
 	}
+
+	/** renderLiveLines() for a Container that does not override render() or renderShared(). */
+	static renderLive(container: Container, width: number): LiveLines {
+		return container.renderLiveChildren(width);
+	}
 }
+
+markLiveRender(Container.prototype.renderShared, function (this: Component, width: number) {
+	return Container.renderLive(this as Container, width);
+});
+markReportsChanges(Container);
 
 /**
  * TUI - Main class for managing terminal UI with differential rendering
@@ -586,6 +1326,33 @@ export function compositeTuiLine(
 	return visibleWidth(result) <= totalWidth ? result : sliceByColumn(result, 0, totalWidth, true);
 }
 
+/**
+ * Drop image placements that intersect an overlay rectangle (`row` is viewport-relative).
+ * Terminals draw images above text, so an overlay cannot paint over them. The renderers delete a
+ * placement once its line changes and draw it again when the overlay no longer covers it.
+ * Images beside the overlay stay; on the row holding such an image's sequence the overlay is not
+ * drawn, because `compositeTuiLine` passes image lines through.
+ */
+function hideImagesUnderOverlay(lines: string[], overlay: OverlayBounds, viewportStart: number): void {
+	if (overlay.height === 0) return;
+	// Kitty images extend downward, so an image line above the viewport can still reach into it.
+	for (let index = Math.max(0, viewportStart - getMaxKittyImageRows()); index < lines.length; index++) {
+		const line = lines[index]!;
+		const extent = getImageLineExtent(line);
+		if (!extent) continue;
+		const firstRow = index + extent.firstRow - viewportStart;
+		const lastRow = index + extent.lastRow - viewportStart;
+		if (
+			firstRow < overlay.row + overlay.height &&
+			lastRow >= overlay.row &&
+			extent.startCol < overlay.col + overlay.width &&
+			extent.endCol > overlay.col
+		) {
+			lines[index] = stripImageSequences(line);
+		}
+	}
+}
+
 export type TuiMode = "regular" | "fullscreen";
 
 export interface TuiStopOptions {
@@ -614,10 +1381,26 @@ export interface TUI extends Component {
 	stop(options?: TuiStopOptions): void;
 	renderNow(force?: boolean): void;
 	requestRender(force?: boolean): void;
+	/**
+	 * A frame within `delayMs`: when any frame is drawn in that time it draws the change, and only when none is is one asked
+	 * for (requestRender()) once the time is up. For a change that need not be drawn at once, such as a spinner's next step.
+	 */
+	requestRenderWithin?(delayMs: number): void;
+	/**
+	 * A frame on the next tick, not held by MIN_RENDER_INTERVAL_MS or the spacing of slow frames, as for a key: for a change
+	 * someone waits to see, such as the end of a model's answer.
+	 */
+	requestImmediateRender?(): void;
 	addInputListener(listener: TuiInputListener): () => void;
 	removeInputListener(listener: TuiInputListener): void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
 	setTerminalColorSchemeNotifications(enabled: boolean): void;
+	/**
+	 * Sets the handler called on SIGTSTP while this TUI owns the terminal (from start() until stop()),
+	 * or clears it with undefined.
+	 * The listener is removed on stop(), so a child that owns the terminal afterwards is suspended normally.
+	 */
+	setSuspendSignalHandler(handler: (() => void) | undefined): void;
 	queryTerminalColors(options: {
 		timeoutMs: number;
 		onLateReply?: (colors: TerminalColors) => void;
@@ -643,11 +1426,39 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	public onDebug?: () => void;
+	private suspendSignalHandler: (() => void) | undefined;
+	private readonly suspendSignalListener = (): void => this.suspendSignalHandler?.();
+	// From start() until stop(). Unlike `stopped`, false before the first start().
+	private ownsTerminal = false;
+	private suspendSignalListening = false;
 	private renderRequested = false;
+	/**
+	 * Whether a render request since the last frame may have changed component output. Only
+	 * `requestViewRender()` leaves it false, so a renderer may reuse the previous frame's output.
+	 */
+	protected contentChanged = true;
 	private immediateRenderScheduled = false;
 	private renderTimer: NodeJS.Timeout | undefined;
+	/** The timer of requestRenderWithin(), until a frame is drawn: that frame draws the changes it was set for. */
+	private deferredRenderTimer: NodeJS.Timeout | undefined;
+	/** When the deferredRenderTimer fires (renderClock()): a call with an earlier deadline starts a shorter timer. */
+	private deferredRenderDeadline = 0;
 	private lastRenderAt = 0;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
+	/** How long the last frame took to draw (FRAME_SPACING_FACTOR). */
+	private lastFrameDuration = 0;
+	/**
+	 * The next frame is not spaced by the last one's duration, and its own does not space the one after it: the first frame,
+	 * a resize's and a forced redraw's, which draw everything again, are drawn as soon as before.
+	 */
+	private nextFrameUnspaced = true;
+	/**
+	 * The next frame was asked for by input: it is not spaced by the last one's duration (its own duration spaces the frames
+	 * after it, so a typist cannot keep the thread busy with frames the stream asked for).
+	 */
+	private nextFrameForInput = false;
+	/** Terminal input is being handled: frames asked for meanwhile are for input. */
+	private handlingInput = false;
 	/** Frames still to trace (PI_TTI_TRACE); 0 when tracing is off. */
 	private framesToTrace = 0;
 	private framesTraced = 0;
@@ -688,7 +1499,15 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Render a frame; with PI_TTI_TRACE set, record when the first frames were handed to the terminal. */
 	private renderFrame(): void {
+		const start = renderClock();
+		if (this.deferredRenderTimer) {
+			clearTimeout(this.deferredRenderTimer);
+			this.deferredRenderTimer = undefined;
+		}
 		this.doRender();
+		this.lastFrameDuration = this.nextFrameUnspaced ? 0 : renderClock() - start;
+		this.nextFrameUnspaced = false;
+		this.nextFrameForInput = false;
 		if (this.framesToTrace > 0 && !this.stopped) {
 			this.framesToTrace--;
 			ttiTrace("frame.written", String(++this.framesTraced));
@@ -704,6 +1523,29 @@ export abstract class TuiBase extends Container implements TUI {
 	protected beforeTerminalStop(_options: TuiStopOptions): void {}
 
 	protected afterTerminalStop(_options: TuiStopOptions): void {}
+
+	/** Mode resets written before the terminal's own resets when the process exits without stop(). */
+	protected getExitRestorePrefix(): string {
+		return `${this.terminalColorSchemeNotificationsEnabled ? "\x1b[?2031l" : ""}\x1b[?25h`;
+	}
+
+	/** Mode resets written after the terminal's own resets when the process exits without stop(). */
+	protected getExitRestoreSuffix(): string {
+		return "";
+	}
+
+	/**
+	 * Last-resort restore for exit paths that skip stop(), e.g. a direct process.exit() (#11170).
+	 * Hard kills and native aborts run no JavaScript and cannot be covered.
+	 */
+	private readonly exitRestoreHandler = (): void => {
+		if (this.stopped) return;
+		try {
+			this.terminal.restoreOnExit?.(this.getExitRestorePrefix(), this.getExitRestoreSuffix());
+		} catch {
+			// Never throw from an exit handler.
+		}
+	};
 
 	get fullRedraws(): number {
 		return this.fullRedrawCount;
@@ -750,6 +1592,8 @@ export abstract class TuiBase extends Container implements TUI {
 		component: Component | null;
 		overlayFocusRestore: OverlayFocusRestorePolicy;
 	}): void {
+		// Focused components draw a cursor, so a focus change must not reuse earlier output.
+		this.contentChanged = true;
 		const previousFocus = this.focusedComponent;
 		let nextFocus = component;
 		const previousFocusedOverlay = previousFocus
@@ -863,7 +1707,9 @@ export abstract class TuiBase extends Container implements TUI {
 	private containsComponent(root: Component, target: Component): boolean {
 		if (root === target) return true;
 		if (!(root instanceof Container)) return false;
-		return root.children.some((child) => this.containsComponent(child, target));
+		// Claim T1: `children` would mark every walked container as exposed (rendered again on every frame) and build
+		// the whole fullscreen transcript.
+		return root.childComponents().some((child) => this.containsComponent(child, target));
 	}
 
 	/**
@@ -1072,14 +1918,30 @@ export abstract class TuiBase extends Container implements TUI {
 
 	start(): void {
 		this.stopped = false;
+		this.nextFrameUnspaced = true;
+		process.off("exit", this.exitRestoreHandler);
+		process.on("exit", this.exitRestoreHandler);
 		if (isTtiTraceEnabled()) {
 			ttiTrace("tui.start", this.mode);
 			this.framesToTrace = TTI_TRACED_FRAMES;
 		}
+		this.ownsTerminal = true;
+		this.updateSuspendSignalListener();
 		this.beforeTerminalStart();
 		this.terminal.start(
-			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
+			(data) => {
+				this.handlingInput = true;
+				try {
+					this.handleTerminalInput(data);
+				} finally {
+					this.handlingInput = false;
+				}
+			},
+			() => {
+				// (A resize is drawn as soon as before, however slow frames are.)
+				this.nextFrameUnspaced = true;
+				this.requestRender();
+			},
 		);
 		this.afterTerminalStart();
 		this.terminal.hideCursor();
@@ -1118,6 +1980,23 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 	}
 
+	setSuspendSignalHandler(handler: (() => void) | undefined): void {
+		this.suspendSignalHandler = handler;
+		this.updateSuspendSignalListener();
+	}
+
+	// Listen only while the TUI owns the terminal. After stop(), a child (external editor,
+	// interactive command) owns it, and a listener would keep SIGTSTP from stopping the process.
+	// Only real changes touch the listener: removing the last one restores the default action,
+	// so an off/on pair would let a SIGTSTP in between stop the process with the TUI running.
+	private updateSuspendSignalListener(): void {
+		const listen = this.ownsTerminal && this.suspendSignalHandler !== undefined;
+		if (listen === this.suspendSignalListening) return;
+		this.suspendSignalListening = listen;
+		if (listen) process.on("SIGTSTP", this.suspendSignalListener);
+		else process.off("SIGTSTP", this.suspendSignalListener);
+	}
+
 	private queryCellSize(): void {
 		// Only query if terminal supports images (cell size is only used for image rendering)
 		if (!getCapabilities().images) {
@@ -1130,7 +2009,12 @@ export abstract class TuiBase extends Container implements TUI {
 
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
+		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
+		if (this.deferredRenderTimer) {
+			clearTimeout(this.deferredRenderTimer);
+			this.deferredRenderTimer = undefined;
+		}
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031l");
 		}
@@ -1138,28 +2022,69 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminal.showCursor();
 		this.terminal.stop();
 		this.afterTerminalStop(options);
+		// Last, so a SIGTSTP during the restore above is caught (and dropped when the listener
+		// goes) instead of stopping the process with the terminal half restored.
+		this.ownsTerminal = false;
+		this.updateSuspendSignalListener();
 	}
 
 	renderNow(force = false): void {
 		if (force) this.resetRenderState();
+		this.contentChanged = true;
 		this.renderRequested = false;
 		this.cancelRenderTimer();
-		this.lastRenderAt = performance.now();
+		this.lastRenderAt = renderClock();
 		this.renderFrame();
 	}
 
 	requestRender(force = false): void {
 		if (force) {
 			this.resetRenderState();
+			this.nextFrameUnspaced = true;
 			this.requestImmediateRender();
 			return;
+		}
+		this.contentChanged = true;
+		this.requestViewRender();
+	}
+
+	/** Request a frame for a change that leaves component output unchanged, such as a scroll position. */
+	protected requestViewRender(): void {
+		if (this.handlingInput && !this.nextFrameForInput) {
+			// A frame for input: not held by the spacing of slow frames (FRAME_SPACING_FACTOR), also when one waits already.
+			this.nextFrameForInput = true;
+			if (this.renderTimer) {
+				this.cancelRenderTimer();
+				process.nextTick(() => this.scheduleRender());
+			}
 		}
 		if (this.renderRequested) return;
 		this.renderRequested = true;
 		process.nextTick(() => this.scheduleRender());
 	}
 
-	private requestImmediateRender(): void {
+	requestRenderWithin(delayMs: number): void {
+		if (this.stopped) return;
+		// The components changed: the next frame renders them again, also one asked for a view change (a scroll), which
+		// would otherwise reuse their output and drop the change. (A frame asked for already draws the change, and so does
+		// one asked for within the time already.)
+		this.contentChanged = true;
+		if (this.renderRequested) return;
+		const deadline = renderClock() + delayMs;
+		if (this.deferredRenderTimer) {
+			// Claim T4: a pending longer timer must not hold back a change asked for within a shorter time.
+			if (deadline >= this.deferredRenderDeadline) return;
+			clearTimeout(this.deferredRenderTimer);
+		}
+		this.deferredRenderDeadline = deadline;
+		this.deferredRenderTimer = setTimeout(() => {
+			this.deferredRenderTimer = undefined;
+			this.requestRender();
+		}, delayMs);
+	}
+
+	requestImmediateRender(): void {
+		this.contentChanged = true;
 		this.cancelRenderTimer();
 		this.renderRequested = true;
 		if (this.immediateRenderScheduled) return;
@@ -1171,7 +2096,7 @@ export abstract class TuiBase extends Container implements TUI {
 			// callback runs. User input must preempt that throttled frame.
 			this.cancelRenderTimer();
 			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
+			this.lastRenderAt = renderClock();
 			this.renderFrame();
 		});
 	}
@@ -1186,20 +2111,25 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.stopped || this.renderTimer || !this.renderRequested) {
 			return;
 		}
-		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
-		this.renderTimer = setTimeout(() => {
-			this.renderTimer = undefined;
-			if (this.stopped || !this.renderRequested) {
-				return;
-			}
-			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
-			this.renderFrame();
-			if (this.renderRequested) {
-				this.scheduleRender();
-			}
-		}, delay);
+		const elapsed = renderClock() - this.lastRenderAt;
+		const spacing =
+			this.nextFrameUnspaced || this.nextFrameForInput ? 0 : FRAME_SPACING_FACTOR * this.lastFrameDuration;
+		const delay = Math.max(0, Math.max(TuiBase.MIN_RENDER_INTERVAL_MS, spacing) - elapsed);
+		this.renderTimer = setTimeout(() => this.renderTimedFrame(), delay);
+	}
+
+	/** A frame from the timer of scheduleRender(), and the next one scheduled if more was requested meanwhile. */
+	private renderTimedFrame(): void {
+		this.renderTimer = undefined;
+		if (this.stopped || !this.renderRequested) {
+			return;
+		}
+		this.renderRequested = false;
+		this.lastRenderAt = renderClock();
+		this.renderFrame();
+		if (this.renderRequested) {
+			this.scheduleRender();
+		}
 	}
 
 	private handleTerminalInput(data: string): void {
@@ -1498,12 +2428,12 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	/** Composite all overlays into content lines (sorted by focusOrder, higher = on top). */
-	protected compositeOverlays(lines: string[], termWidth: number, termHeight: number): string[] {
+	protected compositeOverlays(lines: string[], termWidth: number, termHeight: number, inPlace = false): string[] {
 		if (this.overlayStack.length === 0) {
 			this.renderedOverlayLayouts = [];
 			return lines;
 		}
-		const result = [...lines];
+		const result = inPlace ? lines : [...lines];
 
 		for (const entry of this.overlayStack) entry.bounds = undefined;
 
@@ -1555,8 +2485,9 @@ export abstract class TuiBase extends Container implements TUI {
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
 
-		// Composite each overlay
+		// Composite each overlay, back to front. Hiding images per overlay also hides images drawn by overlays below it.
 		for (const { overlayLines, row, col, w } of rendered) {
+			hideImagesUnderOverlay(result, { row, col, width: w, height: overlayLines.length }, viewportStart);
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = viewportStart + row + i;
 				if (idx >= 0 && idx < result.length) {
@@ -1576,8 +2507,13 @@ export abstract class TuiBase extends Container implements TUI {
 		const reset = SEGMENT_RESET;
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
-			if (!isImageLine(line)) {
+			if (!line) {
+				lines[i] = reset;
+			} else if (!line.includes("\x1b")) {
 				lines[i] = normalizeTerminalOutput(line) + reset;
+			} else if (!isImageLine(line)) {
+				// Cursor markers are internal render metadata and must never reach terminal output.
+				lines[i] = normalizeTerminalOutput(line.replaceAll(CURSOR_MARKER, "")) + reset;
 			}
 		}
 		return lines;
@@ -1612,8 +2548,9 @@ export abstract class TuiBase extends Container implements TUI {
 				const beforeMarker = line.slice(0, markerIndex);
 				const col = visibleWidth(beforeMarker);
 
-				// Strip marker from the line
-				lines[row] = line.slice(0, markerIndex) + line.slice(markerIndex + CURSOR_MARKER.length);
+				// Strip all markers from the selected line. The first marker determines the
+				// hardware cursor position; any others are stale internal sentinels.
+				lines[row] = line.replaceAll(CURSOR_MARKER, "");
 
 				return { row, col };
 			}
@@ -1626,12 +2563,14 @@ export abstract class TuiBase extends Container implements TUI {
 	 * directly after CURSOR_MARKER is dropped because the terminal cursor is drawn there. Fake cursors
 	 * of components without focus have no CURSOR_MARKER and stay visible.
 	 */
-	protected resolveFakeCursors(lines: string[]): string[] {
-		return lines.map((line) => {
-			if (!line.includes(FAKE_CURSOR_START)) return line;
-			const resolved = this.showHardwareCursor ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2") : line;
-			return resolved.replaceAll(FAKE_CURSOR_START, "\x1b[7m").replaceAll(FAKE_CURSOR_END, "\x1b[27m");
-		});
+	protected resolveFakeCursors(lines: readonly string[]): string[] {
+		return lines.map((line) => this.resolveFakeCursorLine(line));
+	}
+
+	protected resolveFakeCursorLine(line: string): string {
+		if (!line.includes(FAKE_CURSOR_START)) return line;
+		const resolved = this.showHardwareCursor ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2") : line;
+		return resolved.replaceAll(FAKE_CURSOR_START, "\x1b[7m").replaceAll(FAKE_CURSOR_END, "\x1b[27m");
 	}
 
 	/**

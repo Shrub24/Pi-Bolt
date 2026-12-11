@@ -1,15 +1,16 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
-import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { PIBOLT } from "../pi-bolt.ts";
+import { waitForLockRetry } from "../utils/lock-retry.ts";
 import { getFileRevision, normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
+import type { CompactionSettings as ResolvedCompactionSettings } from "./compaction/compaction.ts";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, MAX_TIMER_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { getPackageIdentity, resolvePackageOverlay } from "./package-source.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
@@ -18,8 +19,10 @@ import type {
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
+	NoticeSettings,
 	PackageSource,
 	QuietStartup,
+	RemoteControlSettings,
 	SessionShareDestination,
 	Settings,
 	ThinkingBudgetsSettings,
@@ -40,6 +43,7 @@ export type {
 	ImageSettings,
 	MarkdownSettings,
 	MermaidRenderingMode,
+	NoticeSettings,
 	PackageSource,
 	ProviderRetrySettings,
 	QuietStartup,
@@ -55,10 +59,19 @@ export type {
 /** Cache-warming profile. "idle" also warms between agent runs. */
 export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
 
-const DEFAULT_COMPACTION_TOKEN_SETTINGS: Required<CompactionModelOverride> = {
-	reserveTokens: SETTINGS_DEFAULTS.compaction.reserveTokens,
-	keepRecentTokens: SETTINGS_DEFAULTS.compaction.keepRecentTokens,
+/** Valid range of each compaction token setting, for its ordinary value and model overrides. */
+const COMPACTION_SETTING_RANGES: Record<keyof CompactionModelOverride, { min: number; max: number }> = {
+	reserveTokens: { min: 0, max: Number.MAX_SAFE_INTEGER },
+	keepRecentTokens: { min: 0, max: Number.MAX_SAFE_INTEGER },
+	thresholdPercent: { min: 1, max: 100 },
+	summaryMaxTokens: { min: 1, max: Number.MAX_SAFE_INTEGER },
 };
+
+/** Share of the context window kept as recent context when keepRecentTokens is unset, in percent. */
+const KEEP_RECENT_WINDOW_PERCENT = 5;
+
+/** A model whose compaction settings are resolved: its key for model overrides and its context window. */
+type CompactionSettingsModel = Pick<Model<string>, "provider" | "id"> & Partial<Pick<Model<string>, "contextWindow">>;
 
 function isMergeableObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -165,7 +178,8 @@ function deepMergeSettings(base: Settings, overrides: Settings): Settings {
 function parseTimeoutSetting(value: unknown, settingName: string): number | undefined {
 	const timeoutMs = parseHttpIdleTimeoutMs(value);
 	if (timeoutMs !== undefined) {
-		return timeoutMs;
+		// Clients time requests out with setTimeout(), which fires a longer timer after 1 ms: no timeout (0) instead.
+		return timeoutMs > MAX_TIMER_MS ? 0 : timeoutMs;
 	}
 	if (value !== undefined) {
 		throw new Error(`Invalid ${settingName} setting: ${String(value)}`);
@@ -201,14 +215,16 @@ function toSettingsError(scope: SettingsScope, error: unknown, path?: string): S
 	};
 }
 
-// What each settings file held when it was last read under its lock, with the file's revision at that time. A start reads
-// settings.json four times (three SettingsManagers and a reload), and every read took the lock: a directory made and
-// removed beside the file. An unchanged file is now read once.
-const settingsFileReads = new Map<string, { revision: string; content: string }>();
+type SettingsFileRead = { path: string; revision: string; content: string };
+
+// Consecutive managers at startup share the last file read in each scope. A live manager
+// also keeps its own reads so switching between projects does not force it to take the lock.
+const lastSettingsFileRead: Partial<Record<SettingsScope, SettingsFileRead>> = {};
 
 export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string;
+	private readonly reads: Partial<Record<SettingsScope, SettingsFileRead>> = {};
 
 	constructor(cwd: string, agentDir: string) {
 		const resolvedCwd = resolvePath(cwd);
@@ -234,10 +250,7 @@ export class FileSettingsStorage implements SettingsStorage {
 					throw error;
 				}
 				lastError = error;
-				const start = Date.now();
-				while (Date.now() - start < delayMs) {
-					// Sleep synchronously to avoid changing callers to async.
-				}
+				waitForLockRetry(delayMs);
 			}
 		}
 
@@ -248,7 +261,8 @@ export class FileSettingsStorage implements SettingsStorage {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		const revision = getFileRevision(path);
 		if (revision === undefined) {
-			settingsFileReads.delete(path);
+			delete this.reads[scope];
+			if (lastSettingsFileRead[scope]?.path === path) delete lastSettingsFileRead[scope];
 			// A failed stat is not necessarily an absent file (for example, EACCES or a symlink loop).
 			try {
 				return readFileSync(path, "utf-8");
@@ -257,9 +271,12 @@ export class FileSettingsStorage implements SettingsStorage {
 				throw error;
 			}
 		}
-		const cached = settingsFileReads.get(path);
-		if (cached?.revision === revision) {
-			return cached.content;
+		const local = this.reads[scope];
+		if (local?.revision === revision) return local.content;
+		const shared = lastSettingsFileRead[scope];
+		if (shared?.path === path && shared.revision === revision) {
+			this.reads[scope] = shared;
+			return shared.content;
 		}
 		let content: string | undefined;
 		this.withLock(scope, (current) => {
@@ -268,9 +285,10 @@ export class FileSettingsStorage implements SettingsStorage {
 		});
 		// Kept only if the file is what it was before it was read.
 		if (content !== undefined && getFileRevision(path) === revision) {
-			settingsFileReads.set(path, { revision, content });
+			this.reads[scope] = lastSettingsFileRead[scope] = { path, revision, content };
 		} else {
-			settingsFileReads.delete(path);
+			delete this.reads[scope];
+			if (lastSettingsFileRead[scope]?.path === path) delete lastSettingsFileRead[scope];
 		}
 		return content;
 	}
@@ -281,21 +299,22 @@ export class FileSettingsStorage implements SettingsStorage {
 
 		let release: (() => void) | undefined;
 		try {
-			// Only create directory and lock if file exists or we need to write
-			const fileExists = existsSync(path);
-			if (fileExists) {
+			// Lock before reading whenever the directory exists, also while the file does not: a second process
+			// that created the file between an unlocked "no file" read and our locked write lost its write (claim A10).
+			// The lock works on a path that does not exist yet (realpath: false). Without the directory there is
+			// nothing to read, and the directory is created only to write.
+			if (existsSync(dir)) {
 				release = this.acquireLockSyncWithRetry(path);
 			}
-			const current = fileExists ? readFileSync(path, "utf-8") : undefined;
-			const next = fn(current);
+			const current = existsSync(path) ? readFileSync(path, "utf-8") : undefined;
+			let next = fn(current);
+			if (next !== undefined && !release) {
+				mkdirSync(dir, { recursive: true });
+				release = this.acquireLockSyncWithRetry(path);
+				// Another process may have created the directory and the file meanwhile: merge into what it wrote.
+				if (existsSync(path)) next = fn(readFileSync(path, "utf-8"));
+			}
 			if (next !== undefined) {
-				// Only create directory when we actually need to write
-				if (!existsSync(dir)) {
-					mkdirSync(dir, { recursive: true });
-				}
-				if (!release) {
-					release = this.acquireLockSyncWithRetry(path);
-				}
 				writeFileSync(path, next, "utf-8");
 			}
 		} finally {
@@ -611,6 +630,20 @@ export class SettingsManager {
 			delete settings.websockets;
 		}
 
+		// Migrate showCacheMissNotices -> notices.*; keys already set in notices win
+		if (typeof settings.showCacheMissNotices === "boolean") {
+			const shown = settings.showCacheMissNotices;
+			const notices = typeof settings.notices === "object" && settings.notices !== null ? settings.notices : {};
+			settings.notices = {
+				cacheMisses: shown,
+				cacheWarming: shown,
+				compactionCosts: shown,
+				reasoningDrops: shown,
+				...notices,
+			};
+		}
+		delete settings.showCacheMissNotices;
+
 		// Migrate old skills object format to new array format
 		if (
 			"skills" in settings &&
@@ -667,6 +700,11 @@ export class SettingsManager {
 	/** Raw global declarations, including separate shared and Pi-Bolt package lists. */
 	getGlobalSettings(): Settings {
 		return structuredClone(this.globalSettings);
+	}
+
+	/** The HTTP proxy comes exclusively from global settings. */
+	getGlobalHttpProxy(): string | undefined {
+		return this.globalSettings.httpProxy;
 	}
 
 	/** Raw trusted project declarations. Untrusted projects return empty settings. */
@@ -899,6 +937,19 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getExtensionChangelogVersion(key: string): string | undefined {
+		return this.settings.extensionChangelogVersions?.[key];
+	}
+
+	setExtensionChangelogVersion(key: string, version: string): void {
+		this.globalSettings.extensionChangelogVersions = {
+			...(this.globalSettings.extensionChangelogVersions ?? {}),
+			[key]: version,
+		};
+		this.markModified("extensionChangelogVersions", key);
+		this.save();
+	}
+
 	getSessionDir(): string | undefined {
 		const sessionDir = this.settings.sessionDir;
 		return sessionDir ? normalizePath(sessionDir) : sessionDir;
@@ -1023,6 +1074,58 @@ export class SettingsManager {
 			: SETTINGS_DEFAULTS.sessionShareDestination;
 	}
 
+	getRemoteControlSettings(): RemoteControlSettings {
+		const value = this.settings.remoteControl;
+		return value && typeof value === "object" ? value : {};
+	}
+
+	/** `remoteControl.enabled`, from the global settings only: a project's settings cannot turn remote control on. */
+	getRemoteControlEnabled(): boolean {
+		const value = this.globalSettings.remoteControl;
+		return value !== null && typeof value === "object" && value.enabled === true;
+	}
+
+	setRemoteControlEnabled(enabled: boolean): void {
+		const current = this.globalSettings.remoteControl;
+		this.globalSettings.remoteControl = { ...(current && typeof current === "object" ? current : {}), enabled };
+		this.markModified("remoteControl", "enabled");
+		this.save();
+	}
+
+	/**
+	 * `piBolt.autoUpdate`, from the global settings only: a project's settings cannot make Pi-Bolt install a release
+	 * (pi-bolt-auto-update.ts).
+	 */
+	getPiBoltAutoUpdate(): boolean {
+		return this.globalSettings.piBolt?.autoUpdate === true;
+	}
+
+	setPiBoltAutoUpdate(enabled: boolean): void {
+		this.globalSettings.piBolt = { ...this.globalSettings.piBolt, autoUpdate: enabled };
+		this.markModified("piBolt", "autoUpdate");
+		this.save();
+	}
+
+	/** "Don't ask again" for /remote-control's offer to install cloudflared. */
+	setRemoteControlAskCloudflared(ask: boolean): void {
+		const current = this.globalSettings.remoteControl;
+		this.globalSettings.remoteControl = {
+			...(current && typeof current === "object" ? current : {}),
+			askCloudflared: ask,
+		};
+		this.markModified("remoteControl", "askCloudflared");
+		this.save();
+	}
+
+	/** The background service's tunnel (`pi-bolt service install --no-tunnel` sets "off"). */
+	setRemoteControlServiceTunnel(tunnel: NonNullable<RemoteControlSettings["tunnel"]>): void {
+		const current = this.globalSettings.remoteControl;
+		const remoteControl = current && typeof current === "object" ? current : {};
+		this.globalSettings.remoteControl = { ...remoteControl, service: { ...remoteControl.service, tunnel } };
+		this.markModified("remoteControl", "service");
+		this.save();
+	}
+
 	setSessionShareDestination(destination: SessionShareDestination): void {
 		this.globalSettings.sessionShareDestination = destination;
 		this.markModified("sessionShareDestination");
@@ -1042,16 +1145,22 @@ export class SettingsManager {
 		this.save();
 	}
 
-	private getCompactionTokenSetting(
+	/** The compaction setting the user set, from the model override or the ordinary setting, if any. */
+	private getExplicitCompactionSetting(
 		field: keyof CompactionModelOverride,
 		model?: Pick<Model<string>, "provider" | "id">,
-	): number {
+	): number | undefined {
+		const { min, max } = COMPACTION_SETTING_RANGES[field];
+		const range =
+			min === 0 && max === Number.MAX_SAFE_INTEGER
+				? "a non-negative safe integer"
+				: `an integer from ${min} to ${max}`;
+		const isValid = (value: unknown): value is number =>
+			typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 		const compaction = this.settings.compaction;
 		const ordinary = compaction?.[field];
-		if (ordinary !== undefined && (typeof ordinary !== "number" || !Number.isSafeInteger(ordinary) || ordinary < 0)) {
-			throw new Error(
-				`Invalid compaction.${field} setting: ${String(ordinary)}. Expected a non-negative safe integer.`,
-			);
+		if (ordinary !== undefined && !isValid(ordinary)) {
+			throw new Error(`Invalid compaction.${field} setting: ${String(ordinary)}. Expected ${range}.`);
 		}
 
 		const modelKey = model ? `${model.provider}/${model.id}` : undefined;
@@ -1062,32 +1171,54 @@ export class SettingsManager {
 			);
 		}
 		const override = entry?.[field];
-		if (override !== undefined && (typeof override !== "number" || !Number.isSafeInteger(override) || override < 0)) {
+		if (override !== undefined && !isValid(override)) {
 			throw new Error(
-				`Invalid compaction.modelOverrides["${modelKey}"].${field} setting: ${String(override)}. Expected a non-negative safe integer.`,
+				`Invalid compaction.modelOverrides["${modelKey}"].${field} setting: ${String(override)}. Expected ${range}.`,
 			);
 		}
-		return override ?? ordinary ?? DEFAULT_COMPACTION_TOKEN_SETTINGS[field];
+		return override ?? ordinary;
 	}
 
 	getCompactionReserveTokens(model?: Pick<Model<string>, "provider" | "id">): number {
-		return this.getCompactionTokenSetting("reserveTokens", model);
+		return this.getExplicitCompactionSetting("reserveTokens", model) ?? SETTINGS_DEFAULTS.compaction.reserveTokens;
 	}
 
-	getCompactionKeepRecentTokens(model?: Pick<Model<string>, "provider" | "id">): number {
-		return this.getCompactionTokenSetting("keepRecentTokens", model);
+	/** Explicit keepRecentTokens, else the larger of the default and 5% of the context window. */
+	getCompactionKeepRecentTokens(model?: CompactionSettingsModel, contextWindow = model?.contextWindow ?? 0): number {
+		return (
+			this.getExplicitCompactionSetting("keepRecentTokens", model) ??
+			Math.max(
+				SETTINGS_DEFAULTS.compaction.keepRecentTokens,
+				Math.floor((Math.max(contextWindow, 0) * KEEP_RECENT_WINDOW_PERCENT) / 100),
+			)
+		);
 	}
 
-	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
-	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
-		enabled: boolean;
-		reserveTokens: number;
-		keepRecentTokens: number;
-	} {
+	/**
+	 * Resolve each setting through model override, ordinary setting, then built-in default. Unset
+	 * defaults scale with `contextWindow` (default: the model's): the threshold is also capped at
+	 * thresholdPercent of the window, keepRecentTokens grows to 5% of it, and the summary cap to 3.2%
+	 * of the summarizer's window. An explicit reserveTokens keeps the threshold and summary cap derived
+	 * from reserveTokens alone, unless thresholdPercent or summaryMaxTokens is set too.
+	 */
+	getCompactionSettings(
+		model?: CompactionSettingsModel,
+		contextWindow = model?.contextWindow ?? 0,
+	): ResolvedCompactionSettings {
+		const explicitReserveTokens = this.getExplicitCompactionSetting("reserveTokens", model);
+		const thresholdPercent =
+			this.getExplicitCompactionSetting("thresholdPercent", model) ??
+			(explicitReserveTokens === undefined ? SETTINGS_DEFAULTS.compaction.thresholdPercent : undefined);
+		const summaryMaxTokens = this.getExplicitCompactionSetting("summaryMaxTokens", model);
 		return {
 			enabled: this.getCompactionEnabled(),
-			reserveTokens: this.getCompactionReserveTokens(model),
-			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
+			reserveTokens: explicitReserveTokens ?? SETTINGS_DEFAULTS.compaction.reserveTokens,
+			keepRecentTokens: this.getCompactionKeepRecentTokens(model, contextWindow),
+			...(thresholdPercent === undefined ? {} : { thresholdPercent }),
+			...(summaryMaxTokens === undefined ? {} : { summaryMaxTokens }),
+			...(explicitReserveTokens === undefined && summaryMaxTokens === undefined
+				? { scaleSummaryWithContextWindow: true }
+				: {}),
 		};
 	}
 
@@ -1166,8 +1297,8 @@ export class SettingsManager {
 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
-	getShowCacheMissNotices(): boolean {
-		return this.settings.showCacheMissNotices ?? SETTINGS_DEFAULTS.showCacheMissNotices;
+	getShadedCodeBlocks(): boolean {
+		return this.settings.shadedCodeBlocks ?? SETTINGS_DEFAULTS.shadedCodeBlocks;
 	}
 
 	getExternalEditorCommand(): string {
@@ -1188,9 +1319,9 @@ export class SettingsManager {
 		this.save();
 	}
 
-	setShowCacheMissNotices(show: boolean): void {
-		this.globalSettings.showCacheMissNotices = show;
-		this.markModified("showCacheMissNotices");
+	setShadedCodeBlocks(shaded: boolean): void {
+		this.globalSettings.shadedCodeBlocks = shaded;
+		this.markModified("shadedCodeBlocks");
 		this.save();
 	}
 
@@ -1257,16 +1388,6 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getEnableInstallTelemetry(): boolean {
-		return this.settings.enableInstallTelemetry ?? SETTINGS_DEFAULTS.enableInstallTelemetry;
-	}
-
-	setEnableInstallTelemetry(enabled: boolean): void {
-		this.globalSettings.enableInstallTelemetry = enabled;
-		this.markModified("enableInstallTelemetry");
-		this.save();
-	}
-
 	getEnableAnalytics(): boolean {
 		return this.settings.enableAnalytics ?? SETTINGS_DEFAULTS.enableAnalytics;
 	}
@@ -1280,7 +1401,7 @@ export class SettingsManager {
 		this.globalSettings.enableAnalytics = enabled;
 		this.markModified("enableAnalytics");
 		if (enabled && !this.globalSettings.trackingId) {
-			this.globalSettings.trackingId = randomUUID();
+			this.globalSettings.trackingId = crypto.randomUUID();
 			this.markModified("trackingId");
 		}
 		this.save();
@@ -1293,7 +1414,7 @@ export class SettingsManager {
 	 */
 	getOrCreateDeviceId(): string {
 		if (!this.globalSettings.deviceId) {
-			this.globalSettings.deviceId = randomUUID();
+			this.globalSettings.deviceId = crypto.randomUUID();
 			this.markModified("deviceId");
 			this.save();
 		}
@@ -1747,6 +1868,18 @@ export class SettingsManager {
 	setWarnings(warnings: WarningSettings): void {
 		this.globalSettings.warnings = { ...warnings };
 		this.markModified("warnings");
+		this.save();
+	}
+
+	/** Which transcript notices to show, with defaults filled in. */
+	getNotices(): Required<NoticeSettings> {
+		return { ...SETTINGS_DEFAULTS.notices, ...this.settings.notices };
+	}
+
+	/** Show or hide one transcript notice. Writes only that key, so the other notices keep following their defaults. */
+	setNotice(key: keyof NoticeSettings, shown: boolean): void {
+		this.globalSettings.notices = { ...this.globalSettings.notices, [key]: shown };
+		this.markModified("notices", key);
 		this.save();
 	}
 }

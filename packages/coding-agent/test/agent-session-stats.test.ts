@@ -15,7 +15,7 @@ import { getUsageCostBreakdown } from "../src/core/usage-totals.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
-const model = getModel("anthropic", "claude-sonnet-4-5")!;
+const model = getModel("anthropic", "claude-sonnet-4-6")!;
 
 function createUsage(totalTokens: number): Usage {
 	return {
@@ -96,6 +96,27 @@ async function createSession() {
 function syncAgentMessages(session: AgentSession, sessionManager: SessionManager): void {
 	session.agent.state.messages = sessionManager.buildSessionContext().messages;
 }
+
+describe("AgentSession.getLastAssistantText", () => {
+	it("stops at the most recent eligible assistant, skipping an empty abort", async () => {
+		const { session } = await createSession();
+		try {
+			session.agent.state.messages = [
+				createUserMessage("first", 1),
+				createAssistantMessage("  answer  ", 10, 2),
+				{ ...createAssistantMessage("", 0, 3), content: [], stopReason: "aborted" },
+			];
+			Object.defineProperty(session.agent.state.messages, 0, {
+				get() {
+					throw new Error("read before the selected answer");
+				},
+			});
+			expect(session.getLastAssistantText()).toBe("answer");
+		} finally {
+			session.dispose();
+		}
+	});
+});
 
 describe("AgentSession.getSessionStats", () => {
 	it("exposes the current context usage alongside token totals", async () => {

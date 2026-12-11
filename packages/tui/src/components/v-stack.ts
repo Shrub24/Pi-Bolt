@@ -1,6 +1,13 @@
 import type { LayoutViewport } from "../layout-node.ts";
 import type { Component } from "../tui.ts";
-import { allocateStackSizes, Stack, type StackChild, type StackOptions, visibleStackEntries } from "./stack.ts";
+import {
+	allocateStackSizes,
+	resolveStackSize,
+	Stack,
+	type StackChild,
+	type StackOptions,
+	visibleStackEntries,
+} from "./stack.ts";
 
 export class VStack extends Stack {
 	protected readonly layoutType = "vstack" as const;
@@ -39,14 +46,12 @@ export class VStack extends Stack {
 	measureHeight(width: number, heightOf: (component: Component, width: number) => number): number {
 		const viewport: LayoutViewport = { width: Math.max(1, width), height: Number.MAX_SAFE_INTEGER };
 		const entries = visibleStackEntries(this.entries, viewport);
-		const sizes = allocateStackSizes(
-			entries,
-			entries.map((entry) => (typeof entry.basis === "number" ? 0 : heightOf(entry.component, viewport.width))),
-			undefined,
-			this.gap,
-		);
 		let height = Math.max(0, entries.length - 1) * this.gap;
-		for (const size of sizes) height += size;
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index]!;
+			const intrinsicHeight = typeof entry.basis === "number" ? 0 : heightOf(entry.component, viewport.width);
+			height += resolveStackSize(entry, intrinsicHeight);
+		}
 		return height;
 	}
 }

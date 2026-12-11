@@ -5,6 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ToolRenderContext } from "../src/core/extensions/types.ts";
 import { codemodeRenderers } from "../src/extensions/codemode/renderer.ts";
 import type { CodemodeToolDetails } from "../src/extensions/codemode/tool.ts";
+import { keyHint, keyText } from "../src/modes/interactive/components/keybinding-hints.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -29,6 +30,8 @@ function render(
 		isError,
 		durationMs: undefined,
 		outputPad: 1,
+		keyText,
+		keyHint,
 	} satisfies ToolRenderContext;
 	const component = codemodeRenderers.renderResult?.(
 		result,
@@ -77,6 +80,23 @@ describe("codemode renderer", () => {
 				"✓ models.classify scorer/judge 5ms",
 				"Model calls: $0.02",
 			].join("\n"),
+		);
+	});
+
+	it("counts omitted calls and includes their cost in the total", () => {
+		const call = { name: "models.classify", args: "scorer/judge", status: "ok" as const, durationMs: 5 };
+		const text = render({
+			content: [{ type: "text", text: "Script completed\nWall time 0.1 seconds\nOutput:\n" }],
+			details: {
+				calls: [{ ...call, id: "call/models.classify/1", cost: 0.02 }],
+				omittedCalls: 3,
+				omittedCost: 0.03,
+			},
+		});
+		expect(text).toBe(
+			["✓ models.classify scorer/judge 5ms $0.02", "... (3 later calls not listed)", "Model calls: $0.05"].join(
+				"\n",
+			),
 		);
 	});
 

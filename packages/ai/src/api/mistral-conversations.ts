@@ -14,12 +14,15 @@ import type {
 	TranscriptContext,
 } from "../types.ts";
 import { combineAbortSignals } from "../utils/abort-signals.ts";
+import { truncateErrorText } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
-import { parseStreamingJson, parseStreamingJsonWhileStreaming, parseToolCallArguments } from "../utils/json-parse.ts";
-import { getPiUserAgent } from "../utils/pi-user-agent.ts";
+import { getIdentityHeaders } from "../utils/identity.ts";
+import { cacheJsonSerialization } from "../utils/json-body.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { SseDecoder } from "../utils/sse.ts";
+import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import { getCurrentTools, resolveTranscript } from "../utils/transcript.ts";
 import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
@@ -127,7 +130,7 @@ export const stream: StreamFunction<"mistral-conversations", MistralOptions> = (
 	context: TranscriptContext,
 	options?: MistralOptions,
 ): AssistantMessageEventStream => {
-	const stream = new AssistantMessageEventStream();
+	const stream = new AssistantMessageEventStream(options);
 	const normalizedContext = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages);
 
 	(async () => {
@@ -167,15 +170,6 @@ export const stream: StreamFunction<"mistral-conversations", MistralOptions> = (
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
-			for (const block of output.content) {
-				// A tool call cut off mid-stream keeps all the arguments that arrived.
-				const partialArgs = (block as { partialArgs?: string }).partialArgs;
-				if (block.type === "toolCall" && partialArgs !== undefined) {
-					block.arguments = parseStreamingJson<ToolCall["arguments"]>(partialArgs);
-				}
-				// partialArgs is only a streaming scratch buffer; never persist it.
-				delete (block as { partialArgs?: string }).partialArgs;
-			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatMistralError(error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -286,11 +280,6 @@ function formatMistralError(error: unknown): string {
 	return safeJsonStringify(error);
 }
 
-function truncateErrorText(text: string, maxChars: number): string {
-	if (text.length <= maxChars) return text;
-	return `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars]`;
-}
-
 function safeJsonStringify(value: unknown): string {
 	try {
 		const serialized = JSON.stringify(value);
@@ -320,7 +309,7 @@ async function requestMistralStream(
 		response = await (options?.fetch ?? globalThis.fetch)(url, {
 			method: "POST",
 			headers,
-			body: JSON.stringify(toMistralWirePayload(payload)),
+			body: JSON.stringify(toMistralWirePayload(payload, options?.sessionId)),
 			signal: combinedSignal.signal,
 		});
 	} catch (error) {
@@ -359,7 +348,7 @@ class MistralHttpError extends Error {
 
 function buildMistralHeaders(model: Model<"mistral-conversations">, apiKey: string, options?: MistralOptions): Headers {
 	const headers = new Headers({
-		"User-Agent": getPiUserAgent(),
+		...getIdentityHeaders(model, options?.identity),
 		accept: "text/event-stream",
 		authorization: `Bearer ${apiKey}`,
 		"content-type": "application/json",
@@ -388,7 +377,7 @@ function hasMistralHeaderOverride(overrides: Record<string, string | null> | und
 	return !!overrides && Object.keys(overrides).some((name) => name.toLowerCase() === target);
 }
 
-function toMistralWirePayload(payload: MistralChatPayload): Record<string, unknown> {
+function toMistralWirePayload(payload: MistralChatPayload, sessionId?: string): Record<string, unknown> {
 	const wirePayload: Record<string, unknown> = { ...payload };
 	for (const [source, target] of [
 		["topP", "top_p"],
@@ -407,6 +396,7 @@ function toMistralWirePayload(payload: MistralChatPayload): Record<string, unkno
 		remapMistralProperty(wirePayload, source, target);
 	}
 	wirePayload.messages = payload.messages.map((message) => toMistralWireMessage(message));
+	cacheJsonSerialization(wirePayload.messages, sessionId);
 
 	const responseFormat = wirePayload.response_format;
 	if (isMistralRecord(responseFormat)) {
@@ -466,8 +456,7 @@ async function* readMistralEvents(
 	signal: AbortSignal | undefined,
 ): AsyncGenerator<MistralCompletionEvent> {
 	const reader = body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
+	const sse = new SseDecoder();
 	const onAbort = () => {
 		void reader.cancel().catch(() => {});
 	};
@@ -478,23 +467,15 @@ async function* readMistralEvents(
 			if (signal?.aborted) throw signal.reason;
 			const { done, value } = await reader.read();
 			if (signal?.aborted) throw signal.reason;
-			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+			const events = done ? sse.end() : sse.push(value);
 
-			let boundary = findMistralEventBoundary(buffer);
-			while (boundary) {
-				const event = parseMistralEvent(buffer.slice(0, boundary.index));
-				buffer = buffer.slice(boundary.index + boundary.length);
+			for (const { data } of events) {
+				const event = parseMistralEvent(data.trim());
 				if (event === MISTRAL_STREAM_DONE) return;
 				if (event) yield event;
-				boundary = findMistralEventBoundary(buffer);
 			}
 
 			if (done) break;
-		}
-
-		if (buffer.trim()) {
-			const event = parseMistralEvent(buffer);
-			if (event !== MISTRAL_STREAM_DONE && event) yield event;
 		}
 	} finally {
 		signal?.removeEventListener("abort", onAbort);
@@ -507,18 +488,7 @@ async function* readMistralEvents(
 	}
 }
 
-function findMistralEventBoundary(buffer: string): { index: number; length: number } | undefined {
-	const match = /\r\n\r\n|\r\n\r|\r\n\n|\r\r\n|\n\r\n|\r\r|\n\r|\n\n/u.exec(buffer);
-	return match?.index === undefined ? undefined : { index: match.index, length: match[0].length };
-}
-
-function parseMistralEvent(raw: string): MistralCompletionEvent | typeof MISTRAL_STREAM_DONE | undefined {
-	const data = raw
-		.split(/\r\n|\r|\n/u)
-		.filter((line) => line.startsWith("data:"))
-		.map((line) => line.slice(5).trimStart())
-		.join("\n")
-		.trim();
+function parseMistralEvent(data: string): MistralCompletionEvent | typeof MISTRAL_STREAM_DONE | undefined {
 	if (!data) return undefined;
 	if (data === "[DONE]") return MISTRAL_STREAM_DONE;
 
@@ -542,7 +512,9 @@ function buildChatPayload(
 	};
 
 	const currentTools = getCurrentTools(context.messages);
-	if (currentTools.length > 0) payload.tools = toFunctionTools(currentTools);
+	// Strict tools are opt-in: Mistral Large 4 can go silent for minutes before a strict tool call (#12148).
+	if (currentTools.length > 0)
+		payload.tools = toFunctionTools(currentTools, model.compat?.supportsStrictMode ?? false);
 	if (options?.temperature !== undefined) payload.temperature = options.temperature;
 	if (options?.maxTokens !== undefined) payload.maxTokens = options.maxTokens;
 	if (options?.toolChoice) payload.toolChoice = mapToolChoice(options.toolChoice);
@@ -588,7 +560,8 @@ async function consumeChatStream(
 	let currentBlock: TextContent | ThinkingContent | null = null;
 	const blocks = output.content;
 	const blockIndex = () => blocks.length - 1;
-	const toolBlocksByKey = new Map<string | number, number>();
+	// Stream state per Mistral tool call, kept off the content blocks so it never reaches partials.
+	const toolCallsByKey = new Map<string | number, { contentIndex: number; arguments: ToolCallArgumentsStream }>();
 
 	const finishCurrentBlock = (block?: typeof currentBlock) => {
 		if (!block) return;
@@ -723,43 +696,22 @@ async function consumeChatStream(
 					? toolCall.id
 					: deriveMistralToolCallId(`toolcall:${toolCall.index ?? 0}`, 0);
 			const key = toolCall.index ?? callId;
-			const existingIndex = toolBlocksByKey.get(key);
-			let block: (ToolCall & { partialArgs?: string }) | undefined;
-
-			if (existingIndex !== undefined) {
-				const existing = output.content[existingIndex];
-				if (existing?.type === "toolCall") {
-					block = existing as ToolCall & { partialArgs?: string };
-				}
-			}
-
-			if (!block) {
-				block = {
-					type: "toolCall",
-					id: callId,
-					name: toolCall.function.name,
-					arguments: {},
-					partialArgs: "",
-				};
-				output.content.push(block);
-				toolBlocksByKey.set(key, output.content.length - 1);
-				stream.push({ type: "toolcall_start", contentIndex: output.content.length - 1, partial: output });
+			let open = toolCallsByKey.get(key);
+			if (!open) {
+				output.content.push({ type: "toolCall", id: callId, name: toolCall.function.name, arguments: {} });
+				open = { contentIndex: output.content.length - 1, arguments: new ToolCallArgumentsStream(stream) };
+				toolCallsByKey.set(key, open);
+				stream.push({ type: "toolcall_start", contentIndex: open.contentIndex, partial: output });
 			}
 
 			const argsDelta =
 				typeof toolCall.function.arguments === "string"
 					? toolCall.function.arguments
 					: JSON.stringify(toolCall.function.arguments || {});
-			block.partialArgs = (block.partialArgs || "") + argsDelta;
-			// The final arguments are parsed once below, after the stream ends.
-			block.arguments = parseStreamingJsonWhileStreaming<ToolCall["arguments"]>(
-				block,
-				block.partialArgs,
-				block.arguments,
-			);
+			open.arguments.appendTo(output.content[open.contentIndex] as ToolCall, argsDelta);
 			stream.push({
 				type: "toolcall_delta",
-				contentIndex: toolBlocksByKey.get(key)!,
+				contentIndex: open.contentIndex,
 				delta: argsDelta,
 				partial: output,
 			});
@@ -767,26 +719,21 @@ async function consumeChatStream(
 	}
 
 	finishCurrentBlock(currentBlock);
-	for (const index of toolBlocksByKey.values()) {
-		const block = output.content[index];
-		if (block.type !== "toolCall") continue;
-		const toolBlock = block as ToolCall & { partialArgs?: string };
-		Object.assign(toolBlock, parseToolCallArguments(toolBlock.partialArgs));
-		// Finalize in-place and strip the scratch buffer so replay only
-		// carries parsed arguments.
-		delete toolBlock.partialArgs;
+	for (const open of toolCallsByKey.values()) {
+		const block = output.content[open.contentIndex] as ToolCall;
+		Object.assign(block, open.arguments.finish());
 		stream.push({
 			type: "toolcall_end",
-			contentIndex: index,
-			toolCall: toolBlock,
+			contentIndex: open.contentIndex,
+			toolCall: block,
 			partial: output,
 		});
 	}
 }
 
-function toFunctionTools(tools: Tool[]): MistralFunctionTool[] {
+function toFunctionTools(tools: Tool[], supportsStrictMode: boolean): MistralFunctionTool[] {
 	return tools.map((tool) => {
-		const strict = resolveJsonSchemaStrictSampling(tool, true);
+		const strict = resolveJsonSchemaStrictSampling(tool, supportsStrictMode);
 		return {
 			type: "function",
 			function: {
@@ -953,9 +900,6 @@ function mapChatStopReason(reason: string | null): { stopReason: StopReason; err
 			return { stopReason: "length" };
 		case "tool_calls":
 			return { stopReason: "toolUse" };
-		case "error":
-			// Mistral reports transient server failures this way; "server error" makes the message retryable.
-			return { stopReason: "error", errorMessage: "Provider stopped with: error (server error)" };
 		default:
 			return { stopReason: "error", errorMessage: `Provider stopped with: ${reason}` };
 	}

@@ -25,9 +25,6 @@ import {
 import { findWordBackward, findWordForward } from "../word-navigation.ts";
 import { SelectList, type SelectListLayoutOptions, type SelectListTheme } from "./select-list.ts";
 
-const graphemeSegmenter = getGraphemeSegmenter();
-const wordSegmenter = getWordSegmenter();
-
 /** Regex matching paste markers like `[paste #1 +123 lines]` or `[paste #2 1234 chars]`. */
 const PASTE_MARKER_REGEX = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
 
@@ -101,6 +98,24 @@ function segmentWithMarkers(
 }
 
 /**
+ * The grapheme of `text` that contains code unit `index` (undefined outside the text), without segmenting the rest of
+ * the text. On the first code unit of a surrogate pair it asks for the second, which is always in the same grapheme:
+ * JSC's Segments.containing() returns the previous grapheme joined to the right one for the first (for "b👍" and
+ * index 1, "b👍" at 0).
+ */
+function graphemeAt(text: string, index: number): Intl.SegmentData | undefined {
+	const code = text.charCodeAt(index);
+	if (code >= 0xd800 && code <= 0xdbff) {
+		const next = text.charCodeAt(index + 1);
+		if (next >= 0xdc00 && next <= 0xdfff)
+			return getGraphemeSegmenter()
+				.segment(text)
+				.containing(index + 1);
+	}
+	return getGraphemeSegmenter().segment(text).containing(index);
+}
+
+/**
  * Represents a chunk of text for word-wrap layout.
  * Tracks both the text content and its position in the original line.
  */
@@ -126,13 +141,20 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		return [{ text: "", startIndex: 0, endIndex: 0 }];
 	}
 
+	if (!preSegmented) {
+		const standaloneWidth = standaloneTextWidth(line);
+		if (canWrapStandalone(line, standaloneWidth, maxWidth)) {
+			return wordWrapStandaloneLine(line, maxWidth, standaloneWidth);
+		}
+	}
+
 	const lineWidth = visibleWidth(line);
 	if (lineWidth <= maxWidth) {
 		return [{ text: line, startIndex: 0, endIndex: line.length }];
 	}
 
 	const chunks: TextChunk[] = [];
-	const segments = preSegmented ?? [...graphemeSegmenter.segment(line)];
+	const segments = preSegmented ?? [...getGraphemeSegmenter().segment(line)];
 
 	let currentWidth = 0;
 	let chunkStart = 0;
@@ -215,6 +237,142 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 	// Push final chunk.
 	chunks.push({ text: line.slice(chunkStart), startIndex: chunkStart, endIndex: line.length });
 
+	return chunks;
+}
+
+/**
+ * The width of a UTF-16 code unit that is always a grapheme of its own, whatever is beside it, or 0 for any other:
+ *
+ * - 1: printable ASCII, Latin-1 and Latin Extended letters and signs (not the soft hyphen), typographic punctuation,
+ *   arrows and mathematical operators, box drawing, block elements and geometric shapes (the set visibleWidth()
+ *   measures without segmenting);
+ * - 2: CJK ideographs, kana, Hangul syllables, CJK punctuation and fullwidth forms.
+ *
+ * Anything that could join one of these into a larger grapheme, such as a combining mark (the kana voicing marks
+ * included), a Hangul jamo, a zero-width joiner or a variation selector, is outside the set.
+ */
+function standaloneCharWidth(code: number): number {
+	if (code < 0x3000) {
+		return (code >= 0x20 && code <= 0x7e) ||
+			(code >= 0xa0 && code <= 0x2ff && code !== 0xad) ||
+			(code >= 0x2010 && code <= 0x2027) ||
+			(code >= 0x2190 && code <= 0x22ff) ||
+			(code >= 0x2500 && code <= 0x25fc)
+			? 1
+			: 0;
+	}
+	return code <= 0x3029 ||
+		(code >= 0x3041 && code <= 0x3096) ||
+		(code >= 0x309d && code <= 0x309f) ||
+		(code >= 0x30a1 && code <= 0x30ff) ||
+		(code >= 0x3400 && code <= 0x4dbf) ||
+		(code >= 0x4e00 && code <= 0x9fff) ||
+		(code >= 0xac00 && code <= 0xd7a3) ||
+		(code >= 0xff01 && code <= 0xff60) ||
+		(code >= 0xffe0 && code <= 0xffe6)
+		? 2
+		: 0;
+}
+
+/** The width of `text` when every character of it is a grapheme of its own (standaloneCharWidth()), else -1. */
+function standaloneTextWidth(text: string): number {
+	let width = 0;
+	for (let i = 0; i < text.length; i++) {
+		const charWidth = standaloneCharWidth(text.charCodeAt(i));
+		if (charWidth === 0) return -1;
+		width += charWidth;
+	}
+	return width;
+}
+
+/**
+ * Whether wordWrapStandaloneLine() wraps `line` at `maxWidth`: its characters are graphemes of their own, and none is
+ * wider than `maxWidth` (wordWrapLine() splits such a grapheme specially).
+ */
+function canWrapStandalone(line: string, lineWidth: number, maxWidth: number): boolean {
+	return lineWidth >= 0 && (maxWidth >= 2 || lineWidth === line.length);
+}
+
+/**
+ * visibleWidth() of an editor line: for a line of standalone characters, their widths added up, without segmenting it
+ * (visibleWidth() segments any line with a character it does not measure directly, such as CJK, every time).
+ */
+function editorLineWidth(line: string): number {
+	const width = standaloneTextWidth(line);
+	return width >= 0 ? width : visibleWidth(line);
+}
+
+/** isWhitespaceChar() for a standalone character, by its code. */
+function isStandaloneWhitespace(line: string, i: number, code: number): boolean {
+	return code === 0x20 || (code > 0x7e && isWhitespaceChar(line[i]!));
+}
+
+/**
+ * wordWrapLine() for a line whose characters are graphemes of their own (canWrapStandalone()), without segmenting it:
+ * the same greedy algorithm runs on character codes, with each character's width from standaloneCharWidth(). A long
+ * prompt line is wrapped again on every keystroke, and segmenting it cost O(line) Intl.Segmenter work per key (0.24 ms
+ * at 2,000 characters).
+ */
+function wordWrapStandaloneLine(line: string, maxWidth: number, lineWidth: number): TextChunk[] {
+	const length = line.length;
+	if (length === 0 || maxWidth <= 0) {
+		return [{ text: "", startIndex: 0, endIndex: 0 }];
+	}
+	if (lineWidth <= maxWidth) {
+		return [{ text: line, startIndex: 0, endIndex: length }];
+	}
+
+	const chunks: TextChunk[] = [];
+	let currentWidth = 0;
+	let chunkStart = 0;
+	let wrapOppIndex = -1;
+	let wrapOppWidth = 0;
+	let code = line.charCodeAt(0);
+	let isWs = isStandaloneWhitespace(line, 0, code);
+
+	for (let i = 0; i < length; i++) {
+		const charWidth = code < 0x3000 ? 1 : 2;
+
+		// Overflow check before advancing.
+		if (currentWidth + charWidth > maxWidth) {
+			if (wrapOppIndex >= 0 && currentWidth - wrapOppWidth + charWidth <= maxWidth) {
+				chunks.push({ text: line.slice(chunkStart, wrapOppIndex), startIndex: chunkStart, endIndex: wrapOppIndex });
+				chunkStart = wrapOppIndex;
+				currentWidth -= wrapOppWidth;
+			} else if (chunkStart < i) {
+				chunks.push({ text: line.slice(chunkStart, i), startIndex: chunkStart, endIndex: i });
+				chunkStart = i;
+				currentWidth = 0;
+			}
+			wrapOppIndex = -1;
+		}
+
+		currentWidth += charWidth;
+
+		// Wrap opportunity: after whitespace before non-whitespace, or between non-whitespace characters where
+		// either is CJK (no ASCII character is).
+		if (i + 1 < length) {
+			const nextCode = line.charCodeAt(i + 1);
+			const nextIsWs = isStandaloneWhitespace(line, i + 1, nextCode);
+			if (isWs) {
+				if (!nextIsWs) {
+					wrapOppIndex = i + 1;
+					wrapOppWidth = currentWidth;
+				}
+			} else if (
+				!nextIsWs &&
+				(code > 0x7e || nextCode > 0x7e) &&
+				(cjkBreakRegex.test(line[i]!) || cjkBreakRegex.test(line[i + 1]!))
+			) {
+				wrapOppIndex = i + 1;
+				wrapOppWidth = currentWidth;
+			}
+			code = nextCode;
+			isWs = nextIsWs;
+		}
+	}
+
+	chunks.push({ text: line.slice(chunkStart), startIndex: chunkStart, endIndex: length });
 	return chunks;
 }
 
@@ -324,6 +482,11 @@ export class Editor implements Component, Focusable {
 	/** Focusable interface - set by TUI when focus changes */
 	focused: boolean = false;
 
+	/** The open autocomplete menu receives fullscreen viewport keys, such as PageUp/PageDown. */
+	get capturesViewportInput(): boolean {
+		return this.autocompleteState !== null;
+	}
+
 	protected tui: TUI;
 	private theme: EditorTheme;
 	private paddingX: number = 0;
@@ -338,6 +501,9 @@ export class Editor implements Component, Focusable {
 
 	// Border color (can be changed dynamically)
 	public borderColor: (str: string) => string;
+	/** The unstyled border shared by the top and bottom rows when there is no overflow. */
+	private plainBorderWidth?: number;
+	private plainBorder = "";
 
 	// Autocomplete support
 	private autocompleteProvider?: AutocompleteProvider;
@@ -432,7 +598,12 @@ export class Editor implements Component, Focusable {
 	): TextChunk[] {
 		const known = cache[index];
 		if (known !== undefined && known.text === line) return known.chunks;
-		const chunks = wordWrapLine(line, width, [...this.segment(line, "grapheme")]);
+		// A line of standalone characters without paste markers wraps the same from its plain graphemes, which
+		// wordWrapStandaloneLine() does without segmenting it.
+		const standaloneWidth = this.hasNoPasteMarkers(line) ? standaloneTextWidth(line) : -1;
+		const chunks = canWrapStandalone(line, standaloneWidth, width)
+			? wordWrapStandaloneLine(line, width, standaloneWidth)
+			: wordWrapLine(line, width, [...this.segment(line, "grapheme")]);
 		cache[index] = { text: line, chunks };
 		return chunks;
 	}
@@ -444,7 +615,43 @@ export class Editor implements Component, Focusable {
 
 	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
 	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
-		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+		return segmentWithMarkers(
+			text,
+			mode === "word" ? getWordSegmenter() : getGraphemeSegmenter(),
+			this.validPasteIds(),
+		);
+	}
+
+	/** Whether this.segment(text, ...) is the plain Intl.Segmenter segmentation (segmentWithMarkers()'s fast path). */
+	private hasNoPasteMarkers(text: string): boolean {
+		return this.pastes.size === 0 || !text.includes("[paste #");
+	}
+
+	/**
+	 * The first grapheme of `text`, as [...this.segment(text, "grapheme")][0]. Without paste markers it is looked up
+	 * directly rather than by segmenting all of the text, which cost O(line) per keystroke on a long line.
+	 */
+	private firstGrapheme(text: string): Intl.SegmentData | undefined {
+		if (this.hasNoPasteMarkers(text)) return graphemeAt(text, 0);
+		return [...this.segment(text, "grapheme")][0];
+	}
+
+	/** The last grapheme of `text`, as [...this.segment(text, "grapheme")].at(-1) (see firstGrapheme()). */
+	private lastGrapheme(text: string): Intl.SegmentData | undefined {
+		if (this.hasNoPasteMarkers(text)) return graphemeAt(text, text.length - 1);
+		const graphemes = [...this.segment(text, "grapheme")];
+		return graphemes[graphemes.length - 1];
+	}
+
+	/** The grapheme of this.segment(text, "grapheme") that contains code unit `index`, if any (see firstGrapheme()). */
+	private graphemeContaining(text: string, index: number): Intl.SegmentData | undefined {
+		if (index < 0 || index >= text.length) return undefined;
+		if (this.hasNoPasteMarkers(text)) return graphemeAt(text, index);
+		for (const seg of this.segment(text, "grapheme")) {
+			if (seg.index > index) break;
+			if (index < seg.index + seg.segment.length) return seg;
+		}
+		return undefined;
 	}
 
 	getPaddingX(): number {
@@ -479,13 +686,14 @@ export class Editor implements Component, Focusable {
 
 	/**
 	 * Add a prompt to history for up/down arrow navigation.
-	 * Called after successful submission.
+	 * A prompt already in history moves to the most recent position instead of being added twice.
 	 */
 	addToHistory(text: string): void {
 		const trimmed = text.trim();
 		if (!trimmed) return;
-		// Don't add consecutive duplicates
-		if (this.history.length > 0 && this.history[0] === trimmed) return;
+		// Callers re-add prompts when re-rendering a session (tree navigation, fork, resume).
+		const existing = this.history.indexOf(trimmed);
+		if (existing !== -1) this.history.splice(existing, 1);
 		this.history.unshift(trimmed);
 		// Limit history size
 		if (this.history.length > 100) {
@@ -561,20 +769,102 @@ export class Editor implements Component, Focusable {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.renderedText = undefined;
 	}
 
 	protected renderTopBorder(width: number, hiddenLineCount: number): string {
-		const border = hiddenLineCount > 0 ? createScrollBorder("↑", hiddenLineCount, width) : "─".repeat(width);
+		const border = hiddenLineCount > 0 ? createScrollBorder("↑", hiddenLineCount, width) : this.plainBorderFor(width);
 		return this.borderColor(border);
 	}
 
 	protected renderBottomBorder(width: number, hiddenLineCount: number): string {
-		const border = hiddenLineCount > 0 ? createScrollBorder("↓", hiddenLineCount, width) : "─".repeat(width);
+		const border = hiddenLineCount > 0 ? createScrollBorder("↓", hiddenLineCount, width) : this.plainBorderFor(width);
 		return this.borderColor(border);
 	}
 
+	private plainBorderFor(width: number): string {
+		if (this.plainBorderWidth !== width) {
+			this.plainBorder = "─".repeat(width);
+			this.plainBorderWidth = width;
+		}
+		return this.plainBorder;
+	}
+
+	/**
+	 * The text lines (between the borders) render() drew last without an autocomplete list, and everything they were drawn
+	 * from: the editor's text, cursor and scroll position, width, padding, focus, the terminal's height and the paste IDs.
+	 * While a reply streams in, the editor is drawn on every frame and nothing of this changes: its lines are kept, and only
+	 * the borders, whose colors and status the editor does not own, are drawn again.
+	 */
+	private renderedText?: {
+		width: number;
+		layoutWidth: number;
+		paddingX: number;
+		terminalRows: number;
+		focused: boolean;
+		pasteIds: string;
+		lines: readonly string[];
+		cursorLine: number;
+		cursorCol: number;
+		/** The scroll position the lines were drawn at: render() adjusts it, and it is what it was set to then. */
+		scrollOffset: number;
+		visibleLineCount: number;
+		linesBelow: number;
+		textLines: readonly string[];
+		/** The lines render() returned, with the borders they were returned with. */
+		result: readonly string[];
+	};
+
+	/** Whether the text lines in `known` are what render() would draw now (renderedText). */
+	private isRenderedText(
+		known: NonNullable<Editor["renderedText"]>,
+		width: number,
+		terminalRows: number,
+		pasteIds: string,
+	): boolean {
+		const lines = this.state.lines;
+		if (
+			known.width !== width ||
+			known.paddingX !== this.paddingX ||
+			known.terminalRows !== terminalRows ||
+			known.focused !== this.focused ||
+			known.pasteIds !== pasteIds ||
+			known.cursorLine !== this.state.cursorLine ||
+			known.cursorCol !== this.state.cursorCol ||
+			known.scrollOffset !== this.scrollOffset ||
+			known.lines.length !== lines.length
+		) {
+			return false;
+		}
+		for (let i = 0; i < lines.length; i++) {
+			if (known.lines[i] !== lines[i]) return false;
+		}
+		return true;
+	}
+
 	render(width: number): string[] {
+		const terminalRows = this.tui.terminal.rows;
+		const showAutocomplete = Boolean(this.autocompleteState && this.autocompleteList);
+		const known = this.renderedText;
+		if (!showAutocomplete && known !== undefined) {
+			const pasteIds = this.pastes.size === 0 ? "" : [...this.pastes.keys()].join(",");
+			if (this.isRenderedText(known, width, terminalRows, pasteIds)) {
+				this.lastWidth = known.layoutWidth;
+				this.renderedVisibleLineCount = known.visibleLineCount;
+				this.renderedAutocompleteHeight = 0;
+				const top = this.renderTopBorder(width, this.scrollOffset);
+				const bottom = this.renderBottomBorder(width, known.linesBelow);
+				const result = known.result;
+				if (top === result[0] && bottom === result[result.length - 1]) {
+					return result.slice();
+				}
+				const lines = [top, ...known.textLines, bottom];
+				known.result = lines;
+				return lines.slice();
+			}
+		}
+		this.renderedText = undefined;
+
 		const maxPadding = Math.max(0, Math.floor((width - 1) / 2));
 		const paddingX = Math.min(this.paddingX, maxPadding);
 		const contentWidth = Math.max(1, width - paddingX * 2);
@@ -582,15 +872,12 @@ export class Editor implements Component, Focusable {
 		// Layout width: with padding the cursor can overflow into it,
 		// without padding we reserve 1 column for the cursor.
 		const layoutWidth = Math.max(1, contentWidth - (paddingX ? 0 : 1));
-
-		// Store for cursor navigation (must match wrapping width)
 		this.lastWidth = layoutWidth;
 
 		// Layout the text
 		const layoutLines = this.layoutText(layoutWidth);
 
 		// Calculate max visible lines: 30% of terminal height, minimum 5 lines
-		const terminalRows = this.tui.terminal.rows;
 		const maxVisibleLines = Math.max(5, Math.floor(terminalRows * 0.3));
 
 		// Find the cursor line index in layoutLines
@@ -641,8 +928,7 @@ export class Editor implements Component, Focusable {
 				if (after.length > 0) {
 					// Cursor is on a character (grapheme) - replace it with highlighted version
 					// Get the first grapheme from 'after'
-					const afterGraphemes = [...this.segment(after, "grapheme")];
-					const firstGrapheme = afterGraphemes[0]?.segment || "";
+					const firstGrapheme = this.firstGrapheme(after)?.segment || "";
 					const restAfter = after.slice(firstGrapheme.length);
 					const cursor = renderFakeCursor(firstGrapheme);
 					displayText = before + marker + cursor + restAfter;
@@ -670,6 +956,25 @@ export class Editor implements Component, Focusable {
 		// Render bottom border (with scroll indicator if more content below)
 		const linesBelow = layoutLines.length - (this.scrollOffset + visibleLines.length);
 		result.push(this.renderBottomBorder(width, linesBelow));
+
+		if (!showAutocomplete) {
+			this.renderedText = {
+				width,
+				layoutWidth,
+				paddingX: this.paddingX,
+				terminalRows,
+				focused: this.focused,
+				pasteIds: this.pastes.size === 0 ? "" : [...this.pastes.keys()].join(","),
+				lines: this.state.lines.slice(),
+				cursorLine: this.state.cursorLine,
+				cursorCol: this.state.cursorCol,
+				scrollOffset: this.scrollOffset,
+				visibleLineCount: visibleLines.length,
+				linesBelow,
+				textLines: result.slice(1, -1),
+				result: result.slice(),
+			};
+		}
 
 		// Add autocomplete list if active
 		this.renderedAutocompleteHeight = 0;
@@ -817,57 +1122,26 @@ export class Editor implements Component, Focusable {
 				return;
 			}
 
-			if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
+			if (
+				kb.matches(data, "tui.select.up") ||
+				kb.matches(data, "tui.select.down") ||
+				kb.matches(data, "tui.select.pageUp") ||
+				kb.matches(data, "tui.select.pageDown")
+			) {
 				this.autocompleteList.handleInput(data);
 				return;
 			}
 
 			if (kb.matches(data, "tui.input.tab")) {
-				const selected = this.autocompleteList.getSelectedItem();
-				if (selected && this.autocompleteProvider) {
-					this.pushUndoSnapshot();
-					this.lastAction = null;
-					const result = this.autocompleteProvider.applyCompletion(
-						this.state.lines,
-						this.state.cursorLine,
-						this.state.cursorCol,
-						selected,
-						this.autocompletePrefix,
-					);
-					this.state.lines = result.lines;
-					this.state.cursorLine = result.cursorLine;
-					this.setCursorCol(result.cursorCol);
-					this.cancelAutocomplete();
-					if (this.onChange) this.onChange(this.getText());
-				}
+				if (this.applySelectedCompletion() && this.onChange) this.onChange(this.getText());
 				return;
 			}
 
 			if (kb.matches(data, "tui.select.confirm")) {
-				const selected = this.autocompleteList.getSelectedItem();
-				if (selected && this.autocompleteProvider) {
-					this.pushUndoSnapshot();
-					this.lastAction = null;
-					const result = this.autocompleteProvider.applyCompletion(
-						this.state.lines,
-						this.state.cursorLine,
-						this.state.cursorCol,
-						selected,
-						this.autocompletePrefix,
-					);
-					this.state.lines = result.lines;
-					this.state.cursorLine = result.cursorLine;
-					this.setCursorCol(result.cursorCol);
-
-					if (this.autocompletePrefix.startsWith("/")) {
-						this.cancelAutocomplete();
-						// Fall through to submit
-					} else {
-						this.cancelAutocomplete();
-						if (this.onChange) this.onChange(this.getText());
-						return;
-					}
+				if (this.confirmAutocomplete() === "applied") {
+					return;
 				}
+				// "submit" or "none": fall through to submit
 			}
 		}
 
@@ -894,11 +1168,11 @@ export class Editor implements Component, Focusable {
 			this.deleteWordForward();
 			return;
 		}
-		if (kb.matches(data, "tui.editor.deleteCharBackward") || matchesKey(data, "shift+backspace")) {
+		if (kb.matches(data, "tui.editor.deleteCharBackward")) {
 			this.handleBackspace();
 			return;
 		}
-		if (kb.matches(data, "tui.editor.deleteCharForward") || matchesKey(data, "shift+delete")) {
+		if (kb.matches(data, "tui.editor.deleteCharForward")) {
 			this.handleForwardDelete();
 			return;
 		}
@@ -1069,7 +1343,7 @@ export class Editor implements Component, Focusable {
 		for (let i = 0; i < this.state.lines.length; i++) {
 			const line = this.state.lines[i] || "";
 			const isCurrentLine = i === this.state.cursorLine;
-			const lineVisibleWidth = visibleWidth(line);
+			const lineVisibleWidth = editorLineWidth(line);
 
 			if (lineVisibleWidth <= contentWidth) {
 				// Line fits in one layout line
@@ -1292,7 +1566,7 @@ export class Editor implements Component, Focusable {
 			else if (this.autocompleteTriggerCharacters.includes(char)) {
 				const currentLine = this.state.lines[this.state.cursorLine] || "";
 				const textBeforeCursor = currentLine.slice(0, this.state.cursorCol);
-				if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+				if (this.matchesAutocompleteTrigger(textBeforeCursor)) {
 					this.tryTriggerAutocomplete();
 				}
 			}
@@ -1305,7 +1579,7 @@ export class Editor implements Component, Focusable {
 					this.tryTriggerAutocomplete();
 				}
 				// Check if we're in a symbol-based completion context like @, #, or provider triggers
-				else if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+				else if (this.matchesAutocompleteTrigger(textBeforeCursor)) {
 					this.tryTriggerAutocomplete();
 				}
 			}
@@ -1446,14 +1720,13 @@ export class Editor implements Component, Focusable {
 			const beforeCursor = line.slice(0, this.state.cursorCol);
 
 			// Find the last grapheme in the text before cursor
-			const graphemes = [...this.segment(beforeCursor, "grapheme")];
-			const lastGrapheme = graphemes[graphemes.length - 1];
+			const lastGrapheme = this.lastGrapheme(beforeCursor)!;
 			const graphemeLength = lastGrapheme ? lastGrapheme.segment.length : 1;
 			const isPastedSegmented = PASTE_MARKER_SINGLE.exec(lastGrapheme.segment);
 
-			if (isPastedSegmented) {
-				// This contains the id part e.g 4 from [paste #4 +123 lines]
-				const targetId = Number(isPastedSegmented[1]);
+			// This contains the id part e.g 4 from [paste #4 +123 lines]
+			const targetId = isPastedSegmented ? Number(isPastedSegmented[1]) : 0;
+			if (isPastedSegmented && this.canDropPasteAndRenumber(targetId)) {
 				this.pastes.delete(targetId);
 				this.pasteCounter--;
 
@@ -1471,7 +1744,7 @@ export class Editor implements Component, Focusable {
 					line.replace(PASTE_MARKER_REGEX, (fullMatch, idGroup, suffixGroup) => {
 						const x = Number(idGroup);
 						if (x <= targetId) return fullMatch;
-						return `[paste #${x - 1}${suffixGroup}]`;
+						return `[paste #${x - 1}${suffixGroup ?? ""}]`;
 					}),
 				);
 			}
@@ -1513,10 +1786,33 @@ export class Editor implements Component, Focusable {
 				this.tryTriggerAutocomplete();
 			}
 			// Symbol-based completion context like @, #, or provider triggers
-			else if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+			else if (this.matchesAutocompleteTrigger(textBeforeCursor)) {
 				this.tryTriggerAutocomplete();
 			}
 		}
+	}
+
+	/**
+	 * Whether deleting the one marker for `pasteId` may drop its registry entry and renumber the higher ids.
+	 * Upstream #10351: a duplicated marker (a yank of a killed marker) or a marker in the kill ring still refers
+	 * to the entry, and renumbering would point kill-ring markers with higher ids at the wrong paste. In those
+	 * cases the registry stays as it is; it is cleared when the draft is submitted.
+	 */
+	private canDropPasteAndRenumber(pasteId: number): boolean {
+		let markersInText = 0;
+		for (const line of this.state.lines) {
+			if (!line.includes("[paste #")) continue;
+			for (const match of line.matchAll(PASTE_MARKER_REGEX)) {
+				if (Number(match[1]) === pasteId && ++markersInText > 1) return false;
+			}
+		}
+		return !this.killRing.some((entry) => {
+			if (!entry.includes("[paste #")) return false;
+			for (const match of entry.matchAll(PASTE_MARKER_REGEX)) {
+				if (Number(match[1]) >= pasteId) return true;
+			}
+			return false;
+		});
 	}
 
 	/**
@@ -1575,40 +1871,37 @@ export class Editor implements Component, Focusable {
 		// Snap cursor to atomic segment boundary (e.g. paste markers)
 		// so the cursor never lands in the middle of a multi-grapheme unit.
 		// Single-grapheme segments don't need snapping.
-		const segments = [...this.segment(logicalLine, "grapheme")];
-		for (const seg of segments) {
-			if (seg.index > this.state.cursorCol) break;
-			if (seg.segment.length <= 1) continue;
-			if (this.state.cursorCol < seg.index + seg.segment.length) {
-				const isContinuation = seg.index < targetVL.startCol;
-				const isMovingDown = targetVisualLine > currentVisualLine;
+		// (Only the grapheme that contains the cursor column can need it.)
+		const seg = this.graphemeContaining(logicalLine, this.state.cursorCol);
+		if (seg && seg.segment.length > 1) {
+			const isContinuation = seg.index < targetVL.startCol;
+			const isMovingDown = targetVisualLine > currentVisualLine;
 
-				if (isContinuation && isMovingDown) {
-					// The segment started on a previous visual line, and we
-					// already visited it on the way down. Skip all remaining
-					// continuation VLs and land on the first VL past it.
-					const segEnd = seg.index + seg.segment.length;
-					let next = targetVisualLine + 1;
-					while (
-						next < visualLines.length &&
-						visualLines[next].logicalLine === targetVL.logicalLine &&
-						visualLines[next].startCol < segEnd
-					) {
-						next++;
-					}
-					if (next < visualLines.length) {
-						this.moveToVisualLine(visualLines, currentVisualLine, next);
-						return;
-					}
+			if (isContinuation && isMovingDown) {
+				// The segment started on a previous visual line, and we
+				// already visited it on the way down. Skip all remaining
+				// continuation VLs and land on the first VL past it.
+				const segEnd = seg.index + seg.segment.length;
+				let next = targetVisualLine + 1;
+				while (
+					next < visualLines.length &&
+					visualLines[next].logicalLine === targetVL.logicalLine &&
+					visualLines[next].startCol < segEnd
+				) {
+					next++;
 				}
-
-				// Snap to the start of the segment so it gets highlighted.
-				// Store the pre-snap position so the next vertical move can
-				// resolve it to the correct visual column.
-				this.snappedFromCursorCol = this.state.cursorCol;
-				this.state.cursorCol = seg.index;
-				return;
+				if (next < visualLines.length) {
+					this.moveToVisualLine(visualLines, currentVisualLine, next);
+					return;
+				}
 			}
+
+			// Snap to the start of the segment so it gets highlighted.
+			// Store the pre-snap position so the next vertical move can
+			// resolve it to the correct visual column.
+			this.snappedFromCursorCol = this.state.cursorCol;
+			this.state.cursorCol = seg.index;
+			return;
 		}
 
 		// No snap occurred – we moved out of the atomic segment.
@@ -1846,8 +2139,7 @@ export class Editor implements Component, Focusable {
 			const afterCursor = currentLine.slice(this.state.cursorCol);
 
 			// Find the first grapheme at cursor
-			const graphemes = [...this.segment(afterCursor, "grapheme")];
-			const firstGrapheme = graphemes[0];
+			const firstGrapheme = this.firstGrapheme(afterCursor);
 			const graphemeLength = firstGrapheme ? firstGrapheme.segment.length : 1;
 
 			const before = currentLine.slice(0, this.state.cursorCol);
@@ -1877,7 +2169,7 @@ export class Editor implements Component, Focusable {
 				this.tryTriggerAutocomplete();
 			}
 			// Symbol-based completion context like @, #, or provider triggers
-			else if (this.autocompleteTriggerPattern.test(textBeforeCursor)) {
+			else if (this.matchesAutocompleteTrigger(textBeforeCursor)) {
 				this.tryTriggerAutocomplete();
 			}
 		}
@@ -1896,7 +2188,7 @@ export class Editor implements Component, Focusable {
 
 		for (let i = 0; i < this.state.lines.length; i++) {
 			const line = this.state.lines[i] || "";
-			const lineVisWidth = visibleWidth(line);
+			const lineVisWidth = editorLineWidth(line);
 			if (line.length === 0) {
 				// Empty line still takes one visual line
 				visualLines.push({ logicalLine: i, startCol: 0, length: 0 });
@@ -1969,8 +2261,7 @@ export class Editor implements Component, Focusable {
 				// Moving right - move by one grapheme (handles emojis, combining characters, etc.)
 				if (this.state.cursorCol < currentLine.length) {
 					const afterCursor = currentLine.slice(this.state.cursorCol);
-					const graphemes = [...this.segment(afterCursor, "grapheme")];
-					const firstGrapheme = graphemes[0];
+					const firstGrapheme = this.firstGrapheme(afterCursor);
 					this.setCursorCol(this.state.cursorCol + (firstGrapheme ? firstGrapheme.segment.length : 1));
 				} else if (this.state.cursorLine < this.state.lines.length - 1) {
 					// Wrap to start of next logical line
@@ -1987,8 +2278,7 @@ export class Editor implements Component, Focusable {
 				// Moving left - move by one grapheme (handles emojis, combining characters, etc.)
 				if (this.state.cursorCol > 0) {
 					const beforeCursor = currentLine.slice(0, this.state.cursorCol);
-					const graphemes = [...this.segment(beforeCursor, "grapheme")];
-					const lastGrapheme = graphemes[graphemes.length - 1];
+					const lastGrapheme = this.lastGrapheme(beforeCursor);
 					this.setCursorCol(this.state.cursorCol - (lastGrapheme ? lastGrapheme.segment.length : 1));
 				} else if (this.state.cursorLine > 0) {
 					// Wrap to end of previous logical line
@@ -2257,8 +2547,26 @@ export class Editor implements Component, Focusable {
 		return beforeCursor.trim() === "" || beforeCursor.trim() === "/";
 	}
 
+	/**
+	 * autocompleteTriggerPattern.test(textBeforeCursor). Every match has a trigger character (`@"` included), so text
+	 * without one is not tested: the anchored pattern is tried at each separator of the text, O(line) per keystroke.
+	 */
+	private matchesAutocompleteTrigger(textBeforeCursor: string): boolean {
+		const triggerCharacters = this.autocompleteTriggerCharacters;
+		for (let i = 0; i < triggerCharacters.length; i++) {
+			if (textBeforeCursor.includes(triggerCharacters[i]!))
+				return this.autocompleteTriggerPattern.test(textBeforeCursor);
+		}
+		return false;
+	}
+
 	private isInSlashCommandContext(textBeforeCursor: string): boolean {
 		return this.isSlashMenuAllowed() && textBeforeCursor.trimStart().startsWith("/");
+	}
+
+	// A slash command name is being typed: "/mo", not "/model cla" or "/open /tm".
+	private isInSlashCommandNameContext(textBeforeCursor: string): boolean {
+		return this.isInSlashCommandContext(textBeforeCursor) && !textBeforeCursor.trimStart().includes(" ");
 	}
 
 	// Autocomplete methods
@@ -2327,7 +2635,7 @@ export class Editor implements Component, Focusable {
 		const currentLine = this.state.lines[this.state.cursorLine] || "";
 		const beforeCursor = currentLine.slice(0, this.state.cursorCol);
 
-		if (this.isInSlashCommandContext(beforeCursor) && !beforeCursor.trimStart().includes(" ")) {
+		if (this.isInSlashCommandNameContext(beforeCursor)) {
 			this.handleSlashCommandCompletion();
 		} else {
 			this.forceFileAutocomplete(true);
@@ -2379,6 +2687,8 @@ export class Editor implements Component, Focusable {
 	): Promise<void> {
 		const previousTask = this.autocompleteRequestTask;
 		this.autocompleteRequestTask = (async () => {
+			// upstream #12566: this task never rejects (see the catch below), so one failed request cannot stop
+			// the requests chained after it.
 			await previousTask;
 			if (startToken !== this.autocompleteStartToken || !this.autocompleteProvider) {
 				return;
@@ -2391,7 +2701,18 @@ export class Editor implements Component, Focusable {
 			const snapshotLine = this.state.cursorLine;
 			const snapshotCol = this.state.cursorCol;
 
-			await this.runAutocompleteRequest(requestId, controller, snapshotText, snapshotLine, snapshotCol, options);
+			try {
+				await this.runAutocompleteRequest(requestId, controller, snapshotText, snapshotLine, snapshotCol, options);
+			} catch {
+				// upstream #12566: a provider that rejects or throws (getSuggestions, getArgumentCompletions,
+				// applyCompletion) means "no suggestions". Requests are started with `void`, so a rejection here would
+				// be unhandled, and the Bun runtime ends the process on an unhandled rejection.
+				if (this.isAutocompleteRequestCurrent(requestId, controller, snapshotText, snapshotLine, snapshotCol)) {
+					this.autocompleteAbort = undefined;
+					this.cancelAutocomplete();
+					this.tui.requestRender();
+				}
+			}
 		})();
 		await this.autocompleteRequestTask;
 	}
@@ -2518,6 +2839,54 @@ export class Editor implements Component, Focusable {
 	private cancelAutocomplete(): void {
 		this.cancelAutocompleteRequest();
 		this.clearAutocompleteUi();
+	}
+
+	/**
+	 * Apply the currently selected autocomplete suggestion.
+	 * Returns "none" if no completion was applied, "applied" if inserted without submitting,
+	 * or "submit" if a slash command name was completed and should be submitted.
+	 */
+	protected confirmAutocomplete(): "none" | "applied" | "submit" {
+		// Enter runs a slash command only from the command-name menu. Path and argument menus can also have a
+		// "/" prefix ("look at /tmp/fi", "/open /tm"), so the prefix alone does not identify the menu. Read the
+		// context before applying the completion: the completed "/model " already contains a space.
+		const beforeCursor = (this.state.lines[this.state.cursorLine] || "").slice(0, this.state.cursorCol);
+		const submitsCommand = this.autocompletePrefix.startsWith("/") && this.isInSlashCommandNameContext(beforeCursor);
+		if (!this.applySelectedCompletion()) {
+			return "none";
+		}
+
+		if (submitsCommand) {
+			return "submit";
+		}
+		if (this.onChange) this.onChange(this.getText());
+		return "applied";
+	}
+
+	/** Insert the selected autocomplete suggestion and close the menu. Returns false if nothing was selected. */
+	private applySelectedCompletion(): boolean {
+		if (!this.autocompleteState || !this.autocompleteList || !this.autocompleteProvider) {
+			return false;
+		}
+		const selected = this.autocompleteList.getSelectedItem();
+		if (!selected) {
+			return false;
+		}
+
+		this.pushUndoSnapshot();
+		this.lastAction = null;
+		const result = this.autocompleteProvider.applyCompletion(
+			this.state.lines,
+			this.state.cursorLine,
+			this.state.cursorCol,
+			selected,
+			this.autocompletePrefix,
+		);
+		this.state.lines = result.lines;
+		this.state.cursorLine = result.cursorLine;
+		this.setCursorCol(result.cursorCol);
+		this.cancelAutocomplete();
+		return true;
 	}
 
 	public isShowingAutocomplete(): boolean {

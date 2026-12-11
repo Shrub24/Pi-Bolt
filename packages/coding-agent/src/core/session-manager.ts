@@ -1,9 +1,11 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
+	type Api,
 	type AssistantMessage,
 	getCurrentSystemMessage,
 	type ImageContent,
 	type Message,
+	type Model,
 	type SystemMessage,
 	type TextContent,
 	type ToolResultMessage,
@@ -11,26 +13,32 @@ import {
 	type UserMessage,
 	uuidv7,
 } from "@earendil-works/pi-ai";
-import { randomUUID } from "crypto";
 import {
 	appendFileSync,
 	closeSync,
-	createReadStream,
+	copyFileSync,
 	existsSync,
+	fchmodSync,
+	constants as fsConstants,
+	fstatSync,
+	ftruncateSync,
+	linkSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
 	type Stats,
 	statSync,
+	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "fs";
-import { readdir, stat } from "fs/promises";
-import { basename, join, resolve } from "path";
-import { createInterface } from "readline";
+import { open, readdir, readFile, rename, rm, stat, writeFile } from "fs/promises";
+import { basename, dirname, join } from "path";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { type CacheMiss, type CacheRequestCursor, detectCacheMiss, type ModelPriceSource } from "./cache-stats.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -38,6 +46,9 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import { accumulateSessionStats, type SessionEntryStats } from "./usage-totals.ts";
+import { BranchSelection } from "./virtual-models.ts";
+
 export const CURRENT_SESSION_VERSION = 3;
 
 export interface SessionHeader {
@@ -220,6 +231,39 @@ export interface SessionProjection {
 	model: { provider: string; modelId: string } | null;
 }
 
+/** Message offsets in a canonical projection, stable until an edit, compaction or branch change. @internal */
+export interface ProjectionUsageBoundaries {
+	readonly afterCompaction: number | null;
+	readonly afterInvalidation: number;
+	readonly hasContextEdits: boolean;
+}
+
+interface CachedSessionProjection {
+	leafId: string | null;
+	projection: SessionProjection;
+	revision: number;
+	usageBoundaries: ProjectionUsageBoundaries;
+}
+
+function projectionUsageBoundaries(projection: SessionProjection): ProjectionUsageBoundaries {
+	const first = projection.entries[0]?.sourceEntry;
+	const checkpoint = first?.type === "compaction" ? first : undefined;
+	let afterCompaction = checkpoint ? projection.messages.length : null;
+	let afterEdit: number | undefined;
+	let offset = 0;
+	for (const { sourceEntry, messages } of projection.entries) {
+		// The checkpoint and its retained history precede the first raw child of the checkpoint.
+		if (checkpoint && sourceEntry.parentId === checkpoint.id) afterCompaction = offset;
+		offset += messages.length;
+		if (sourceEntry.type === "context_edit") afterEdit = offset;
+	}
+	return {
+		afterCompaction,
+		afterInvalidation: Math.max(afterCompaction ?? 0, afterEdit ?? 0),
+		hasContextEdits: afterEdit !== undefined,
+	};
+}
+
 export interface SessionContext {
 	messages: AgentMessage[];
 	thinkingLevel: string;
@@ -276,11 +320,11 @@ export function assertValidSessionId(id: string): void {
 /** Generate a unique short ID (8 hex chars, collision-checked) */
 function generateId(byId: { has(id: string): boolean }): string {
 	for (let i = 0; i < 100; i++) {
-		const id = randomUUID().slice(0, 8);
+		const id = crypto.randomUUID().slice(0, 8);
 		if (!byId.has(id)) return id;
 	}
 	// Fallback to full UUID if somehow we have collisions
-	return randomUUID();
+	return crypto.randomUUID();
 }
 
 /** Migrate v1 → v2: add id/parentId tree structure. Mutates in place. */
@@ -295,6 +339,7 @@ function migrateV1ToV2(entries: FileEntry[]): void {
 		}
 
 		entry.id = generateId(ids);
+		ids.add(entry.id);
 		entry.parentId = prevId;
 		prevId = entry.id;
 
@@ -369,6 +414,37 @@ export function parseSessionEntries(content: string): FileEntry[] {
 	return entries;
 }
 
+/**
+ * Links each entry whose parent is not in the file to the entry before it in file order. Returns how many were linked.
+ *
+ * A line damaged by a partial write (a full disk, a process killed mid-append) does not parse and its entry is skipped.
+ * The next entry still names the lost one as its parent, so the branch would end there and drop everything before the
+ * damage. Roots and entries whose parent is in the file (forks included) are left as they are.
+ *
+ * Only for files whose every parent comes before its child, as appending writes them: a file with a parent after its
+ * child (an imported one) is left as it is, as stock Pi reads it. There, every parent is earlier, so the links make no
+ * cycle.
+ */
+function relinkOrphanedEntries(entries: FileEntry[], byId: ReadonlyMap<string, SessionEntry>): number {
+	const earlier = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type === "session") continue;
+		if (entry.parentId && byId.has(entry.parentId) && !earlier.has(entry.parentId)) return 0;
+		earlier.add(entry.id);
+	}
+	let previousId: string | undefined;
+	let relinked = 0;
+	for (const entry of entries) {
+		if (entry.type === "session") continue;
+		if (entry.parentId && previousId !== undefined && !byId.has(entry.parentId)) {
+			entry.parentId = previousId;
+			relinked++;
+		}
+		previousId = entry.id;
+	}
+	return relinked;
+}
+
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		if (entries[i].type === "compaction") {
@@ -405,14 +481,38 @@ function buildSessionPath(
 		return [];
 	}
 
+	return walkToRoot(leaf, index);
+}
+
+/**
+ * The path from the root to `leaf`. Parent links that form a cycle (only a damaged file has one) are cut where the walk
+ * meets an entry already on the path, as if that entry's parent were missing.
+ */
+function walkToRoot(leaf: SessionEntry | undefined, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
 	const path: SessionEntry[] = [];
-	let current: SessionEntry | undefined = leaf;
+	let current = leaf;
 	while (current) {
+		// A walk longer than the index has met an entry twice. Only then are the ids on the path tracked.
+		if (path.length > byId.size) return walkToRootCuttingCycle(leaf, byId);
 		path.push(current);
-		current = current.parentId ? index.get(current.parentId) : undefined;
+		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
-	path.reverse();
-	return path;
+	return path.reverse();
+}
+
+function walkToRootCuttingCycle(
+	leaf: SessionEntry | undefined,
+	byId: ReadonlyMap<string, SessionEntry>,
+): SessionEntry[] {
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	let current = leaf;
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		current = current.parentId ? byId.get(current.parentId) : undefined;
+	}
+	return path.reverse();
 }
 
 function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "thinkingLevel" | "model"> {
@@ -514,7 +614,8 @@ function contextEntriesOfPath(path: SessionEntry[]): SessionEntry[] {
  * If leafId is provided, walks from that entry to root.
  * Handles compaction and branch summaries along the path.
  */
-function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
+/** Project one entry into model-visible messages, applying its latest context edit if any. */
+export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
 	const messages = sessionEntryToContextMessages(entry);
 	if (!edit) return messages;
 	const replacement = edit.replacement;
@@ -548,8 +649,10 @@ export function buildSessionProjection(
 
 /** The projection of a root-to-leaf path. Does not keep or return `path`. */
 function projectSessionPath(path: SessionEntry[]): SessionProjection {
-	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const contextEntries = contextEntriesOfPath(path);
+	return { ...projectContextEntries(contextEntriesOfPath(path)), ...getSessionContextSettings(path) };
+}
+
+function projectContextEntries(contextEntries: SessionEntry[]): Pick<SessionProjection, "entries" | "messages"> {
 	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of contextEntries) {
 		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
@@ -569,8 +672,6 @@ function projectSessionPath(path: SessionEntry[]): SessionProjection {
 	return {
 		entries: projectedEntries,
 		messages: projectedEntries.flatMap((entry) => entry.messages),
-		thinkingLevel,
-		model,
 	};
 }
 
@@ -582,6 +683,84 @@ export function buildSessionContext(
 ): SessionContext {
 	const { messages, thinkingLevel, model } = buildSessionProjection(entries, leafId, byId);
 	return { messages, thinkingLevel, model };
+}
+
+/**
+ * Modes of the folders and files that hold transcripts: only the user reads them (on a shared machine, other accounts
+ * could otherwise read every conversation). Windows keeps only the read-only bit of a mode; there the files inherit the
+ * access list of the user's profile folder.
+ */
+const SESSION_DIR_MODE = 0o700;
+const SESSION_FILE_MODE = 0o600;
+
+/**
+ * Takes away other users' access to a transcript Pi is about to write, which earlier versions created readable by them.
+ * Only files Pi writes to are changed, and only their group and other permissions.
+ */
+function restrictSessionFile(fd: number, mode: number): void {
+	if (process.platform !== "win32" && (mode & 0o077) !== 0) fchmodSync(fd, mode & 0o700);
+}
+
+/** Opens a transcript for writing, readable only by the user. */
+function openSessionFile(path: string, flags: "w" | "wx" | "a"): number {
+	const fd = openSync(path, flags, SESSION_FILE_MODE);
+	if (flags !== "wx") {
+		try {
+			restrictSessionFile(fd, fstatSync(fd).mode);
+		} catch (error) {
+			closeSync(fd);
+			throw error;
+		}
+	}
+	return fd;
+}
+
+/** A fork's temporary file older than this was left by a process that was killed while writing it. */
+const STALE_FORK_FILE_MS = 10 * 60 * 1000;
+
+function removeStaleForkFiles(dir: string): void {
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return;
+	}
+	const before = Date.now() - STALE_FORK_FILE_MS;
+	for (const name of names) {
+		if (!name.startsWith(".fork-") || !name.endsWith(".tmp")) continue;
+		try {
+			const path = join(dir, name);
+			if (statSync(path).mtimeMs < before) unlinkSync(path);
+		} catch {
+			// Removed meanwhile, or not ours to remove.
+		}
+	}
+}
+
+/** Write complete JSONL records in batches. A single record can exceed the batch size. */
+class SessionBatchWriter {
+	private batch = "";
+	readonly fd: number;
+
+	constructor(fd: number) {
+		this.fd = fd;
+	}
+
+	write(line: string): void {
+		this.batch += `${line}\n`;
+		if (this.batch.length >= 64 * 1024) this.flush();
+	}
+
+	flush(): void {
+		if (this.batch) writeFileSync(this.fd, this.batch);
+		this.batch = "";
+	}
+}
+
+function writeSessionEntries(fd: number, entries: readonly FileEntry[]): void {
+	const writer = new SessionBatchWriter(fd);
+	for (const entry of entries) writer.write(JSON.stringify(entry));
+	writer.flush();
 }
 
 /**
@@ -598,7 +777,7 @@ function getDefaultSessionDirPath(cwd: string, agentDir: string = getDefaultAgen
 export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultAgentDir()): string {
 	const sessionDir = getDefaultSessionDirPath(cwd, agentDir);
 	if (!existsSync(sessionDir)) {
-		mkdirSync(sessionDir, { recursive: true });
+		mkdirSync(sessionDir, { recursive: true, mode: SESSION_DIR_MODE });
 	}
 	return sessionDir;
 }
@@ -625,50 +804,76 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+/**
+ * Whether a line parsed after the header is a record: `{}`, `42` or `[1]` parse but are none, and are skipped like a
+ * malformed line (trust boundary: file input). Since version 2 every entry has an id; version 1 files get theirs on
+ * migration.
+ */
+function isSessionRecord(parsed: FileEntry, needsId: boolean): boolean {
+	const value: unknown = parsed;
+	if (typeof value !== "object" || value === null || typeof (value as { type?: unknown }).type !== "string")
+		return false;
+	return !needsId || parsed.type === "session" || typeof parsed.id === "string";
+}
+
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
-	const resolvedFilePath = normalizePath(filePath);
-	if (!existsSync(resolvedFilePath)) return [];
-
 	const entries: FileEntry[] = [];
-	let pending = "";
+	visitSessionEntries(filePath, (entry) => entries.push(entry));
+	return entries;
+}
+
+/** Visit records from a valid session, with their original JSON text available until the callback returns. */
+function visitSessionEntries(filePath: string, visit: (entry: FileEntry, line: string) => void): void {
+	const resolvedFilePath = normalizePath(filePath);
+	if (!existsSync(resolvedFilePath)) return;
+
+	let validHeader: boolean | undefined;
+	let entriesHaveIds = false;
+	const consume = (line: string): void => {
+		const entry = parseSessionEntryLine(line);
+		if (!entry) return;
+		if (validHeader === undefined) {
+			validHeader = entry.type === "session" && typeof entry.id === "string";
+			entriesHaveIds = entry.type === "session" && (entry.version ?? 1) >= 2;
+		}
+		if (validHeader && isSessionRecord(entry, entriesHaveIds)) visit(entry, line);
+	};
+	let finalLine = "";
 	const fd = openSync(resolvedFilePath, "r");
 	try {
 		const decoder = new StringDecoder("utf8");
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
-
+		// A stored image can span dozens of reads. Scan each chunk once and assemble the line only at its end.
+		const fragments: string[] = [];
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
-
-			pending += decoder.write(buffer.subarray(0, bytesRead));
-			let lineStart = 0;
-			let newlineIndex = pending.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending.slice(lineStart, newlineIndex));
-				if (entry) entries.push(entry);
-				lineStart = newlineIndex + 1;
-				newlineIndex = pending.indexOf("\n", lineStart);
+			const chunk = decoder.write(buffer.subarray(0, bytesRead));
+			let start = 0;
+			let newline = chunk.indexOf("\n");
+			while (newline !== -1) {
+				let line = chunk.slice(start, newline);
+				if (fragments.length > 0) {
+					fragments.push(line);
+					line = fragments.join("");
+					fragments.length = 0;
+				}
+				consume(line);
+				start = newline + 1;
+				newline = chunk.indexOf("\n", start);
 			}
-			pending = pending.slice(lineStart);
+			if (start < chunk.length) fragments.push(chunk.slice(start));
 		}
 
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		fragments.push(decoder.end());
+		finalLine = fragments.join("");
+		consume(finalLine);
 	} finally {
 		closeSync(fd);
 	}
 
-	// Validate session header before repairing the file.
-	if (entries.length === 0) return entries;
-	const header = entries[0];
-	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
-		return [];
-	}
-
-	if (pending) appendFileSync(resolvedFilePath, "\n");
-	return entries;
+	if (validHeader && finalLine) appendFileSync(resolvedFilePath, "\n");
 }
 
 /**
@@ -744,7 +949,7 @@ function getSessionHeaderCwd(header: SessionHeader): string | undefined {
 }
 
 function sessionCwdMatches(cwd: string | undefined, resolvedCwd: string): boolean {
-	return cwd !== undefined && cwd !== "" && resolvePath(cwd) === resolvedCwd;
+	return cwd !== undefined && cwd !== "" && pathsEqual(resolvePath(cwd), resolvedCwd);
 }
 
 /** Exported for testing */
@@ -755,7 +960,14 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string 
 		const files = readdirSync(resolvedSessionDir)
 			.filter((file) => file.endsWith(".jsonl"))
 			.map((file) => join(resolvedSessionDir, file))
-			.map((path) => ({ path, mtime: statSync(path).mtimeMs }))
+			.flatMap((path) => {
+				// One entry that cannot be read (a dangling symlink, a file deleted since readdir) must not hide the others.
+				try {
+					return [{ path, mtime: statSync(path).mtimeMs }];
+				} catch {
+					return [];
+				}
+			})
 			.sort((a, b) => b.mtime - a.mtime);
 
 		for (const { path } of files) {
@@ -798,88 +1010,371 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
-async function buildSessionInfo(
+/** Length of the start of a line that is enough to tell what a listing needs from it. */
+const LINE_HEAD_BYTES = 256;
+/** A message line as `JSON.stringify` writes it, up to its message's role (group 1). */
+const MESSAGE_LINE_HEAD =
+	/^\{"type":"message","id":"[^"\\]*","parentId":(?:null|"[^"\\]*"),"timestamp":"[^"\\]*","message":\{"role":"([^"\\]*)"/;
+
+/**
+ * What a line after the header gives a session listing, told from its first bytes where they are enough:
+ * - "skip": an entry of a type the listing does not use. Such a line adds nothing whether it parses or not (a line has
+ *   one "type": JSON.stringify writes no key twice).
+ * - "count": a message the listing only counts: not a user or assistant message (tool results, system prompts). These
+ *   are most of a session's bytes. The line must end like a whole entry ("}}", the end of its message and its own).
+ * - "parse": anything else, including every line whose start is not written the way `JSON.stringify` writes entries.
+ */
+function classifySessionLine(buffer: Buffer, start: number, end: number): "skip" | "count" | "parse" {
+	const head = buffer.toString("latin1", start, Math.min(end, start + LINE_HEAD_BYTES));
+	if (!head.startsWith('{"type":"')) return "parse";
+	const typeEnd = head.indexOf('"', 9);
+	if (typeEnd === -1) return "parse";
+	const type = head.slice(9, typeEnd);
+	if (type === "session_info" || type.includes("\\")) return "parse";
+	if (type !== "message") return "skip";
+	const role = MESSAGE_LINE_HEAD.exec(head)?.[1];
+	if (role === undefined || role === "user" || role === "assistant") return "parse";
+	return end - start >= 2 && buffer[end - 1] === 0x7d && buffer[end - 2] === 0x7d ? "count" : "parse";
+}
+
+/**
+ * Calls `onLine` with each line of a file as a byte range of `buffer`, split like readline splits them (at "\n", "\r\n"
+ * and a lone "\r"), until it returns false. Lines are not decoded: a listing decodes only the lines it parses. A "\n" or
+ * "\r" byte is never part of a multi-byte UTF-8 sequence, so decoding each line on its own gives the text that decoding
+ * the whole file and splitting it gives. Returns the number of bytes read.
+ */
+async function forEachLineOfFile(
 	filePath: string,
-	signal?: AbortSignal,
-	fileStats?: Stats,
-): Promise<SessionInfo | null> {
+	signal: AbortSignal | undefined,
+	firstReadSize: number,
+	onLine: (buffer: Buffer, start: number, end: number) => boolean,
+): Promise<number> {
+	const file = await open(filePath, "r");
 	try {
-		const stats = fileStats ?? (await stat(filePath));
-		let header: SessionHeader | null = null;
-		let messageCount = 0;
-		let firstMessage = "";
-		const allMessages: string[] = [];
-		let name: string | undefined;
-		let lastActivityTime: number | undefined;
-
-		const rl = createInterface({
-			input: createReadStream(filePath, { encoding: "utf8", signal }),
-			crlfDelay: Infinity,
-		});
-
-		for await (const line of rl) {
-			const entry = parseSessionEntryLine(line);
-			if (!entry) continue;
-
-			if (!header) {
-				if (entry.type !== "session") return null;
-				header = entry;
-				continue;
+		let chunk = Buffer.allocUnsafe(firstReadSize);
+		// The start of a line that continues in the next chunk, copied out of the reused chunk buffer.
+		let carry: Buffer[] = [];
+		// The previous chunk ended with "\r": a "\n" that starts this chunk belongs to the same line break.
+		let skipLineFeed = false;
+		let bytesReadTotal = 0;
+		const emit = (buffer: Buffer, start: number, end: number): boolean => {
+			if (carry.length === 0) return onLine(buffer, start, end);
+			const line = Buffer.concat([...carry, buffer.subarray(start, end)]);
+			carry = [];
+			return onLine(line, 0, line.length);
+		};
+		while (true) {
+			signal?.throwIfAborted();
+			const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+			if (bytesRead === 0) break;
+			bytesReadTotal += bytesRead;
+			const buffer = chunk.subarray(0, bytesRead);
+			let pos = 0;
+			if (skipLineFeed) {
+				skipLineFeed = false;
+				if (buffer[0] === 0x0a) pos = 1;
 			}
-
-			// Extract session name (use latest, including explicit clears)
-			if (entry.type === "session_info") {
-				name = entry.name?.trim() || undefined;
+			let nextLineFeed = buffer.indexOf(0x0a, pos);
+			let nextCarriageReturn = buffer.indexOf(0x0d, pos);
+			while (true) {
+				if (nextLineFeed !== -1 && nextLineFeed < pos) nextLineFeed = buffer.indexOf(0x0a, pos);
+				if (nextCarriageReturn !== -1 && nextCarriageReturn < pos) {
+					nextCarriageReturn = buffer.indexOf(0x0d, pos);
+				}
+				const lineEnd =
+					nextCarriageReturn === -1
+						? nextLineFeed
+						: nextLineFeed === -1
+							? nextCarriageReturn
+							: Math.min(nextLineFeed, nextCarriageReturn);
+				if (lineEnd === -1) break;
+				if (!emit(buffer, pos, lineEnd)) return bytesReadTotal;
+				pos = lineEnd + 1;
+				if (lineEnd === nextCarriageReturn) {
+					if (pos === bytesRead) skipLineFeed = true;
+					else if (buffer[pos] === 0x0a) pos++;
+				}
 			}
+			if (pos < bytesRead) carry.push(Buffer.from(buffer.subarray(pos)));
+			if (chunk.length !== SESSION_READ_BUFFER_SIZE) chunk = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
+		}
+		if (carry.length > 0) {
+			const line = Buffer.concat(carry);
+			carry = [];
+			onLine(line, 0, line.length);
+		}
+		return bytesReadTotal;
+	} finally {
+		await file.close();
+	}
+}
 
-			if (entry.type !== "message") continue;
-			messageCount++;
+/**
+ * Reads a session file for a listing. `cacheable` is false when the file changed while it was read: its result may then
+ * not match its stats.
+ */
+async function scanSessionInfo(
+	filePath: string,
+	stats: Stats,
+	signal?: AbortSignal,
+	idPrefix?: string,
+): Promise<{ info: SessionInfo | null; cacheable: boolean }> {
+	let header: SessionHeader | null = null;
+	let notASession = false;
+	let messageCount = 0;
+	let firstMessage = "";
+	const allMessages: string[] = [];
+	let name: string | undefined;
+	let lastActivityTime: number | undefined;
 
-			const activityTime = getMessageActivityTime(entry);
-			if (typeof activityTime === "number") {
-				lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
-			}
-
-			const message = entry.message;
-			if (!isMessageWithContent(message)) continue;
-			if (message.role !== "user" && message.role !== "assistant") continue;
-
-			const textContent = extractTextContent(message);
-			if (!textContent) continue;
-
-			allMessages.push(textContent);
-			if (!firstMessage && message.role === "user") {
-				firstMessage = textContent;
+	const firstReadSize = idPrefix === undefined ? SESSION_READ_BUFFER_SIZE : SESSION_HEADER_READ_BUFFER_SIZE;
+	const bytesRead = await forEachLineOfFile(filePath, signal, firstReadSize, (buffer, start, end) => {
+		if (header) {
+			const kind = classifySessionLine(buffer, start, end);
+			if (kind === "skip") return true;
+			if (kind === "count") {
+				messageCount++;
+				return true;
 			}
 		}
+		const entry = parseSessionEntryLine(buffer.toString("utf8", start, end));
+		if (!entry) return true;
 
-		if (!header) return null;
+		if (!header) {
+			if (entry.type !== "session") {
+				notASession = true;
+				return false;
+			}
+			if (idPrefix !== undefined && (typeof entry.id !== "string" || !entry.id.startsWith(idPrefix))) return false;
+			header = entry;
+			return true;
+		}
 
-		const cwd = typeof header.cwd === "string" ? header.cwd : "";
-		const parentSessionPath = header.parentSession;
-		const headerTime = typeof header.timestamp === "string" ? new Date(header.timestamp).getTime() : NaN;
-		const modified =
-			typeof lastActivityTime === "number" && lastActivityTime > 0
-				? new Date(lastActivityTime)
-				: !Number.isNaN(headerTime)
-					? new Date(headerTime)
-					: stats.mtime;
+		// Extract session name (use latest, including explicit clears)
+		if (entry.type === "session_info") {
+			name = entry.name?.trim() || undefined;
+		}
 
-		return {
+		if (entry.type !== "message") return true;
+		messageCount++;
+
+		const activityTime = getMessageActivityTime(entry);
+		if (typeof activityTime === "number") {
+			lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
+		}
+
+		const message = entry.message;
+		if (!isMessageWithContent(message)) return true;
+		if (message.role !== "user" && message.role !== "assistant") return true;
+
+		const textContent = extractTextContent(message);
+		if (!textContent) return true;
+
+		allMessages.push(textContent);
+		if (!firstMessage && message.role === "user") {
+			firstMessage = textContent;
+		}
+		return true;
+	});
+	const cacheable = notASession || bytesRead === stats.size;
+
+	// TypeScript does not see the assignment in the callback.
+	const sessionHeader = header as SessionHeader | null;
+	if (!sessionHeader) return { info: null, cacheable };
+
+	const cwd = typeof sessionHeader.cwd === "string" ? sessionHeader.cwd : "";
+	const parentSessionPath = sessionHeader.parentSession;
+	const headerTime = typeof sessionHeader.timestamp === "string" ? new Date(sessionHeader.timestamp).getTime() : NaN;
+	const modified =
+		typeof lastActivityTime === "number" && lastActivityTime > 0
+			? new Date(lastActivityTime)
+			: !Number.isNaN(headerTime)
+				? new Date(headerTime)
+				: stats.mtime;
+
+	return {
+		info: {
 			path: filePath,
-			id: header.id,
+			id: sessionHeader.id,
 			cwd,
 			name,
 			parentSessionPath,
-			created: new Date(header.timestamp),
+			created: new Date(sessionHeader.timestamp),
 			modified,
 			messageCount,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.join(" "),
-		};
+		},
+		cacheable,
+	};
+}
+
+async function buildSessionInfo(
+	filePath: string,
+	signal?: AbortSignal,
+	fileStats?: Stats,
+	index?: SessionInfoIndex,
+	idPrefix?: string,
+): Promise<SessionInfo | null> {
+	try {
+		const stats = fileStats ?? (await stat(filePath));
+		const cached = index?.get(filePath, stats);
+		if (cached !== undefined)
+			return cached && idPrefix !== undefined && !cached.id.startsWith(idPrefix) ? null : cached;
+		const { info, cacheable } = await scanSessionInfo(filePath, stats, signal, idPrefix);
+		if (cacheable && idPrefix === undefined) index?.set(filePath, stats, info);
+		return info;
 	} catch {
 		signal?.throwIfAborted();
 		return null;
+	}
+}
+
+/** Name of the file, in a listed session folder, that keeps the listing's results for the next listing. */
+const SESSION_INDEX_FILE = ".session-index.json";
+const SESSION_INDEX_VERSION = 1;
+
+/** A SessionInfo without its path (the key), with dates as times (null for an invalid date), as the index keeps it. */
+interface IndexedSessionInfo {
+	id: string;
+	cwd: string;
+	name?: string;
+	parentSessionPath?: string;
+	created: number | null;
+	modified: number | null;
+	messageCount: number;
+	firstMessage: string;
+	allMessagesText: string;
+}
+
+/** A session file's revision when it was read, and what it gave (null: not a session). */
+interface SessionIndexEntry {
+	revision: string;
+	info: IndexedSessionInfo | null;
+}
+
+/** What changes when a file is appended to, rewritten or replaced: its device, inode, size and times. */
+function sessionFileRevision(stats: Stats): string {
+	return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`;
+}
+
+function isIndexedSessionInfo(value: unknown): value is IndexedSessionInfo {
+	if (typeof value !== "object" || value === null) return false;
+	const info = value as Record<string, unknown>;
+	return (
+		typeof info.id === "string" &&
+		typeof info.cwd === "string" &&
+		(info.name === undefined || typeof info.name === "string") &&
+		(info.created === null || typeof info.created === "number") &&
+		(info.modified === null || typeof info.modified === "number") &&
+		typeof info.messageCount === "number" &&
+		typeof info.firstMessage === "string" &&
+		typeof info.allMessagesText === "string"
+	);
+}
+
+function isSessionIndexEntry(value: unknown): value is SessionIndexEntry {
+	if (typeof value !== "object" || value === null) return false;
+	const entry = value as Record<string, unknown>;
+	return typeof entry.revision === "string" && (entry.info === null || isIndexedSessionInfo(entry.info));
+}
+
+/**
+ * What the last listing of a session folder read from each session file, kept in a file in that folder: listing reads
+ * every line of every session, which took 0.5 s for 395 sessions (59 MB), and most sessions do not change between
+ * listings.
+ *
+ * An entry is used only while the file's device, inode, size and modification and change times are those it had before
+ * it was read: an append, a rewrite or a replacement changes them. A file that changed while it was read is not kept.
+ * The index is written to a temporary file and renamed over the old one, so a listing never sees a partly written index;
+ * listings running at once each write a whole index, and the last one wins. An index that cannot be read or parsed, or
+ * an entry of the wrong shape, counts as missing: the sessions are read again.
+ */
+class SessionInfoIndex {
+	private readonly path: string;
+	private readonly previous: Map<string, SessionIndexEntry>;
+	private readonly next = new Map<string, SessionIndexEntry>();
+	private changed = false;
+
+	private constructor(path: string, previous: Map<string, SessionIndexEntry>) {
+		this.path = path;
+		this.previous = previous;
+	}
+
+	static async load(dir: string, maxBytes?: number): Promise<SessionInfoIndex> {
+		const path = join(dir, SESSION_INDEX_FILE);
+		const previous = new Map<string, SessionIndexEntry>();
+		try {
+			if (maxBytes !== undefined && (await stat(path)).size > maxBytes) return new SessionInfoIndex(path, previous);
+			const parsed = JSON.parse(await readFile(path, "utf8")) as { version?: unknown; sessions?: unknown };
+			if (parsed.version === SESSION_INDEX_VERSION && typeof parsed.sessions === "object" && parsed.sessions) {
+				for (const [file, entry] of Object.entries(parsed.sessions)) {
+					if (isSessionIndexEntry(entry)) previous.set(file, entry);
+				}
+			}
+		} catch {
+			// No index yet, or one that cannot be used: every session is read.
+		}
+		return new SessionInfoIndex(path, previous);
+	}
+
+	/** The SessionInfo of `filePath` from the index, null for a file that is not a session, undefined when not known. */
+	get(filePath: string, stats: Stats): SessionInfo | null | undefined {
+		const entry = this.previous.get(filePath);
+		if (!entry || entry.revision !== sessionFileRevision(stats)) return undefined;
+		this.next.set(filePath, entry);
+		const info = entry.info;
+		if (!info) return null;
+		return {
+			path: filePath,
+			id: info.id,
+			cwd: info.cwd,
+			name: info.name,
+			parentSessionPath: info.parentSessionPath,
+			created: new Date(info.created ?? NaN),
+			modified: new Date(info.modified ?? NaN),
+			messageCount: info.messageCount,
+			firstMessage: info.firstMessage,
+			allMessagesText: info.allMessagesText,
+		};
+	}
+
+	set(filePath: string, stats: Stats, info: SessionInfo | null): void {
+		const created = info?.created.getTime();
+		const modified = info?.modified.getTime();
+		this.next.set(filePath, {
+			revision: sessionFileRevision(stats),
+			info: info && {
+				id: info.id,
+				cwd: info.cwd,
+				name: info.name,
+				parentSessionPath: info.parentSessionPath,
+				created: Number.isNaN(created) ? null : created!,
+				modified: Number.isNaN(modified) ? null : modified!,
+				messageCount: info.messageCount,
+				firstMessage: info.firstMessage,
+				allMessagesText: info.allMessagesText,
+			},
+		});
+		this.changed = true;
+	}
+
+	/** Writes the entries used or added by this listing, when they differ from the index that was read. */
+	async save(): Promise<void> {
+		if (!this.changed && this.next.size === this.previous.size) return;
+		const sessions: Record<string, SessionIndexEntry> = {};
+		for (const [file, entry] of this.next) sessions[file] = entry;
+		const tempPath = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+		try {
+			// It holds the text of every listed session's messages.
+			await writeFile(tempPath, JSON.stringify({ version: SESSION_INDEX_VERSION, sessions }), {
+				mode: SESSION_FILE_MODE,
+			});
+			await rename(tempPath, this.path);
+		} catch {
+			// The index only saves work. A folder that cannot be written is listed by reading every session.
+			await rm(tempPath, { force: true }).catch(() => {});
+		}
 	}
 }
 
@@ -923,27 +1418,60 @@ function sortSessionInfos(sessions: SessionInfo[]): SessionInfo[] {
 	return sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 }
 
-function buildSessionInfosWithConcurrency(
+async function buildSessionInfosWithConcurrency(
+	indexDir: string,
 	files: SessionFileCandidate[],
 	onLoaded: (info: SessionInfo | null, index: number) => void,
 	signal?: AbortSignal,
+	idPrefix?: string,
 ): Promise<(SessionInfo | null)[]> {
-	return mapWithConcurrency(
+	// A compact picker index can avoid scanning large matching transcripts. For an ID lookup, read at most
+	// the usual header budget for this directory, capped at one full listing chunk.
+	const indexBudget =
+		idPrefix === undefined
+			? undefined
+			: Math.min(SESSION_READ_BUFFER_SIZE, files.length * SESSION_HEADER_READ_BUFFER_SIZE);
+	const sessionIndex = await SessionInfoIndex.load(indexDir, indexBudget);
+	const results = await mapWithConcurrency(
 		files,
 		MAX_CONCURRENT_SESSION_INFO_LOADS,
 		async (file, index) => {
-			const info = await buildSessionInfo(file.path, signal, file.stats);
+			const info = await buildSessionInfo(file.path, signal, file.stats, sessionIndex, idPrefix);
 			onLoaded(info, index);
 			return info;
 		},
 		signal,
 	);
+	// A listing cancelled while its last reads finished is cancelled all the same.
+	signal?.throwIfAborted();
+	// The index is written in the background when the listing is cancelled meanwhile: it holds what was read, and a
+	// cancelled listing must reject without waiting for the write.
+	if (idPrefix === undefined) await untilAborted(sessionIndex.save(), signal);
+	signal?.throwIfAborted();
+	return results;
+}
+
+/** Waits for `promise`, unless `signal` aborts first: then rejects with its reason. */
+async function untilAborted(promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+	if (!signal) return promise;
+	signal.throwIfAborted();
+	let onAbort: (() => void) | undefined;
+	const aborted = new Promise<never>((_resolve, reject) => {
+		onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		await Promise.race([promise, aborted]);
+	} finally {
+		if (onAbort) signal.removeEventListener("abort", onAbort);
+	}
 }
 
 async function listSessionsFromDir(
 	dir: string,
 	onProgress?: SessionListProgress,
 	signal?: AbortSignal,
+	idPrefix?: string,
 ): Promise<SessionInfo[]> {
 	signal?.throwIfAborted();
 	if (!existsSync(dir)) return [];
@@ -958,6 +1486,7 @@ async function listSessionsFromDir(
 		const partialSessions: SessionInfo[] = [];
 		let loaded = 0;
 		const results = await buildSessionInfosWithConcurrency(
+			dir,
 			files,
 			(info) => {
 				loaded++;
@@ -967,11 +1496,129 @@ async function listSessionsFromDir(
 				onProgress?.(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
 			},
 			signal,
+			idPrefix,
 		);
 		return results.filter((info): info is SessionInfo => info !== null);
 	} catch {
 		signal?.throwIfAborted();
 		return [];
+	}
+}
+
+/** How long a session file stays open for appends after the last one. */
+const APPEND_FILE_IDLE_MS = 1000;
+
+/**
+ * Ends a line that an earlier write left unfinished (a full disk, a process killed mid-append), so the next entry
+ * starts on its own line instead of fusing with the fragment and being lost with it. Reads only the last byte.
+ */
+function endPartialLine(fd: number, size: number): void {
+	if (size === 0) return;
+	const last = Buffer.alloc(1);
+	if (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) writeSync(fd, "\n");
+}
+
+/**
+ * Appends `line`. A short write (a full disk) is continued like appendFileSync would. When a later write fails, the part
+ * already written is cut off again, so the file holds no entry that the session rolled back (_appendEntry()).
+ */
+function writeWholeLine(fd: number, line: string): void {
+	let written = writeSync(fd, line);
+	const length = Buffer.byteLength(line);
+	if (written === length) return;
+	const bytes = Buffer.from(line);
+	try {
+		while (written < length) written += writeSync(fd, bytes, written, length - written);
+	} catch (error) {
+		cutPartialLine(fd, bytes.subarray(0, written));
+		throw error;
+	}
+}
+
+/**
+ * Truncates the file by `part` when the file still ends with it: a line that another process appended after it is never
+ * cut. If the cut fails, the next open ends the partial line instead (endPartialLine()).
+ */
+function cutPartialLine(fd: number, part: Buffer): void {
+	try {
+		const size = fstatSync(fd).size;
+		if (size < part.length) return;
+		const tail = Buffer.alloc(part.length);
+		if (readSync(fd, tail, 0, part.length, size - part.length) === part.length && tail.equals(part)) {
+			ftruncateSync(fd, size - part.length);
+		}
+	} catch {
+		// Left for endPartialLine().
+	}
+}
+
+/**
+ * A session file kept open for appends while they come in quick succession: opening and closing the file for every
+ * entry cost 50-65 µs on macOS (APFS), a write on an open file 6 µs, and a turn appends an entry per message and tool
+ * result. Each append still writes its whole line with write() before it returns, as before, so a crash loses no more.
+ *
+ * The file is checked by path before each append (a stat, 3-4 µs): when the path no longer names the open file (deleted,
+ * renamed, replaced), the open file is closed and the path is opened again, so the line goes where appending by path
+ * puts it. The file is closed after APPEND_FILE_IDLE_MS without appends, and when the session changes. Each time it is
+ * opened (also after a failed append), a line left unfinished at its end is ended first, so entries never fuse.
+ */
+class SessionAppendFile {
+	private readonly path: string;
+	private readonly fd: number;
+	private readonly dev: number;
+	private readonly ino: number;
+	private lastAppend = 0;
+	private timer: ReturnType<typeof setTimeout> | undefined;
+	private closed = false;
+
+	constructor(path: string) {
+		this.path = path;
+		this.fd = openSync(path, "a+", SESSION_FILE_MODE);
+		try {
+			const stats = fstatSync(this.fd);
+			restrictSessionFile(this.fd, stats.mode);
+			endPartialLine(this.fd, stats.size);
+			this.dev = stats.dev;
+			this.ino = stats.ino;
+		} catch (error) {
+			closeSync(this.fd);
+			throw error;
+		}
+	}
+
+	/** Whether `path` still names this open file. */
+	isFor(path: string): boolean {
+		if (this.closed || path !== this.path) return false;
+		const stats = statSync(path, { throwIfNoEntry: false });
+		return stats !== undefined && stats.ino === this.ino && stats.dev === this.dev;
+	}
+
+	append(line: string): void {
+		writeWholeLine(this.fd, line);
+		this.lastAppend = performance.now();
+		if (!this.timer) this.scheduleClose(APPEND_FILE_IDLE_MS);
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
+		try {
+			closeSync(this.fd);
+		} catch {
+			// Nothing is buffered: every append was written before it returned.
+		}
+	}
+
+	private scheduleClose(delay: number): void {
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			const idle = performance.now() - this.lastAppend;
+			if (idle >= APPEND_FILE_IDLE_MS) this.close();
+			else this.scheduleClose(APPEND_FILE_IDLE_MS - idle);
+		}, delay);
+		this.timer.unref();
 	}
 }
 
@@ -990,44 +1637,61 @@ export class SessionManager {
 	private sessionId: string = "";
 	private sessionFile: string | undefined;
 	private sessionDir: string;
+	private customSessionDir: string | undefined;
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
 	private fileEntries: FileEntry[] = [];
+	private cacheRequestCursor?: CacheRequestCursor;
+	private entryStats?: { end: number; totals: SessionEntryStats };
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 	/**
+	 * Whether the parent links may form a cycle: set by _buildIndex() when an entry names a parent that is not before it
+	 * in the file, or an id repeats. Appends cannot make one, so a healthy file never pays for the check in getTree().
+	 */
+	private linksMayCycle = false;
+	/**
 	 * The root-to-leaf path of `leafId`, kept between calls: an append extends it by one entry, so
 	 * the per-request projection does not walk the whole history. Never handed out; callers get copies.
 	 */
-	private leafPath: { leafId: string; path: SessionEntry[] } | undefined;
+	private leafPath: { leafId: string; path: SessionEntry[]; selection?: BranchSelection } | undefined;
 	/**
 	 * The projection of `leafId`'s path, kept between calls like `leafPath`: the agent, the compaction check and the
 	 * footer each ask for it several times per turn, and an append only adds one entry's messages. Rebuilt when the
 	 * leaf moves elsewhere, the session is replaced, or an appended entry changes earlier projected entries (compaction,
 	 * context edit). Never handed out: callers get copies of its arrays.
 	 */
-	private projection: { leafId: string | null; projection: SessionProjection; revision: number } | undefined;
+	private projection: CachedSessionProjection | undefined;
 	private projectionRevision = 0;
 	/** The latest session_info entry in file order (what getSessionName() reports). */
 	private latestSessionInfo: SessionInfoEntry | undefined;
+	/** The session file, kept open between appends that come in quick succession. Not used on Windows. */
+	private appendFile: SessionAppendFile | undefined;
 
+	/**
+	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
+	 *   The directory is created when the first session file is written.
+	 */
 	private constructor(
 		cwd: string,
-		sessionDir: string,
+		customSessionDir: string | undefined,
 		sessionFile: string | undefined,
 		persist: boolean,
 		newSessionOptions?: NewSessionOptions,
 		preloadedFileEntries?: FileEntry[],
 	) {
 		this.cwd = resolvePath(cwd);
-		this.sessionDir = normalizePath(sessionDir);
+		const defaultSessionDir = getDefaultSessionDirPath(this.cwd);
+		// The cwd's own default directory counts as default storage, as in list() and continueRecent().
+		this.customSessionDir =
+			customSessionDir && !pathsEqual(customSessionDir, defaultSessionDir)
+				? normalizePath(customSessionDir)
+				: undefined;
+		this.sessionDir = persist ? (this.customSessionDir ?? defaultSessionDir) : "";
 		this.persist = persist;
-		if (persist && this.sessionDir && !existsSync(this.sessionDir)) {
-			mkdirSync(this.sessionDir, { recursive: true });
-		}
 
 		if (sessionFile) {
 			this._setSessionFile(sessionFile, preloadedFileEntries);
@@ -1044,6 +1708,7 @@ export class SessionManager {
 	}
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+		this._closeAppendFile();
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
@@ -1062,7 +1727,14 @@ export class SessionManager {
 				return;
 			}
 
-			this._loadEntries(entries);
+			// (Only a file with a parent missing, or after its child, is walked again: a healthy file is not.)
+			const relinked = this._loadEntries(entries) ? relinkOrphanedEntries(this.fileEntries, this.byId) : 0;
+			if (relinked > 0) {
+				// (Changed in place: the index holds the same entries, and nothing was derived from the links yet.)
+				console.warn(
+					`Warning: session file ${this.sessionFile} has damaged lines; relinked ${relinked} ${relinked === 1 ? "entry" : "entries"} whose parent was lost.`,
+				);
+			}
 			this.flushed = true;
 		} else {
 			const explicitPath = this.sessionFile;
@@ -1085,14 +1757,18 @@ export class SessionManager {
 			cwd: this.cwd,
 			parentSession: options?.parentSession,
 		};
+		this._closeAppendFile();
 		this.fileEntries = [header];
 		this.leafPath = undefined;
 		this.projection = undefined;
 		this.latestSessionInfo = undefined;
+		this.entryStats = undefined;
+		this.cacheRequestCursor = undefined;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+		this.linksMayCycle = false;
 		this.flushed = false;
 
 		if (this.persist) {
@@ -1102,7 +1778,8 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
-	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+	/** Returns whether an entry names a parent that is not before it in the file (_buildIndex()). */
+	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): boolean {
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
@@ -1117,19 +1794,26 @@ export class SessionManager {
 			this.fileEntries = this.fileEntries.concat(entries);
 		}
 
-		this._buildIndex();
+		return this._buildIndex();
 	}
 
-	private _buildIndex(): void {
+	/** Returns whether an entry names a parent that is not before it in the file (lost, or later). */
+	private _buildIndex(): boolean {
 		this.leafPath = undefined;
 		this.projection = undefined;
 		this.latestSessionInfo = undefined;
+		this.entryStats = undefined;
+		this.cacheRequestCursor = undefined;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+		let unlinked = false;
 		for (const entry of this.fileEntries) {
 			if (entry.type === "session") continue;
+			// (Appended entries name the entry before them: one comparison, no lookup.)
+			const parentId = entry.parentId;
+			if (parentId && parentId !== this.leafId && !this.byId.has(parentId)) unlinked = true;
 			this.byId.set(entry.id, entry);
 			this.leafId = entry.id;
 			if (entry.type === "session_info") this.latestSessionInfo = entry;
@@ -1143,15 +1827,16 @@ export class SessionManager {
 				}
 			}
 		}
+		this.linksMayCycle = unlinked || this.byId.size + 1 !== this.fileEntries.length;
+		return unlinked;
 	}
 
 	private _rewriteFile(): void {
 		if (!this.persist || !this.sessionFile) return;
-		const fd = openSync(this.sessionFile, "w");
+		mkdirSync(dirname(this.sessionFile), { recursive: true, mode: SESSION_DIR_MODE });
+		const fd = openSessionFile(this.sessionFile, "w");
 		try {
-			for (const entry of this.fileEntries) {
-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-			}
+			writeSessionEntries(fd, this.fileEntries);
 		} finally {
 			closeSync(fd);
 		}
@@ -1165,12 +1850,19 @@ export class SessionManager {
 		return this.cwd;
 	}
 
+	/** Directory where /new, /fork and /clone create session files: the custom directory or the cwd's default. */
 	getSessionDir(): string {
 		return this.sessionDir;
 	}
 
+	/** The custom session directory (--session-dir, env or setting), or undefined when using the cwd's default. */
+	getCustomSessionDir(): string | undefined {
+		return this.customSessionDir;
+	}
+
+	/** True when sessions use the cwd's default directory rather than a custom session directory. */
 	usesDefaultSessionDir(): boolean {
-		return this.sessionDir === getDefaultSessionDirPath(this.cwd);
+		return this.customSessionDir === undefined;
 	}
 
 	getSessionId(): string {
@@ -1198,26 +1890,68 @@ export class SessionManager {
 
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
-			const fd = openSync(this.sessionFile, "wx");
+			mkdirSync(dirname(this.sessionFile), { recursive: true, mode: SESSION_DIR_MODE });
+			const fd = openSessionFile(this.sessionFile, "wx");
 			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
-				}
+				writeSessionEntries(fd, this.fileEntries);
 			} finally {
 				closeSync(fd);
 			}
 			this.flushed = true;
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			this._appendLine(this.sessionFile, `${JSON.stringify(entry)}\n`);
 		}
 	}
 
+	private _appendLine(path: string, line: string): void {
+		// An open file can keep others from deleting or renaming it on Windows.
+		if (process.platform === "win32") {
+			const fd = openSync(path, "a+", SESSION_FILE_MODE);
+			try {
+				endPartialLine(fd, fstatSync(fd).size);
+				writeWholeLine(fd, line);
+			} finally {
+				closeSync(fd);
+			}
+			return;
+		}
+		if (!this.appendFile?.isFor(path)) {
+			this._closeAppendFile();
+			this.appendFile = new SessionAppendFile(path);
+		}
+		try {
+			this.appendFile.append(line);
+		} catch (error) {
+			this._closeAppendFile();
+			throw error;
+		}
+	}
+
+	private _closeAppendFile(): void {
+		this.appendFile?.close();
+		this.appendFile = undefined;
+	}
+
 	private _appendEntry(entry: SessionEntry): void {
+		const previousLeafId = this.leafId;
+		const previousSessionInfo = this.latestSessionInfo;
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.leafId = entry.id;
 		if (entry.type === "session_info") this.latestSessionInfo = entry;
-		this._persist(entry);
+		try {
+			this._persist(entry);
+		} catch (error) {
+			// Keep memory in line with the file: an entry that was not written must not become the
+			// parent of later entries, or the file would hold entries pointing to a missing parent.
+			this.fileEntries.pop();
+			this.entryStats = undefined;
+			this.cacheRequestCursor = undefined;
+			this.byId.delete(entry.id);
+			this.leafId = previousLeafId;
+			this.latestSessionInfo = previousSessionInfo;
+			throw error;
+		}
 	}
 
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
@@ -1386,7 +2120,9 @@ export class SessionManager {
 		}
 		const target = this.byId.get(targetId);
 		if (!target) throw new Error(`Entry ${targetId} not found`);
-		if (!this.getBranch().some((entry) => entry.id === targetId)) {
+		const path = this._leafPath();
+		// A path covering the entire index contains every target. On a branch, check the indexed entry by identity.
+		if (path.length !== this.byId.size && !path.includes(target)) {
 			throw new Error(`Entry ${targetId} is not on the active branch`);
 		}
 		const editable =
@@ -1489,15 +2225,17 @@ export class SessionManager {
 		return this._walkBranch(fromId);
 	}
 
+	/** Model and thinking level recorded on this branch, including entries before compaction. @internal */
+	getRecordedSelection(getModel: (provider: string, modelId: string) => Model<Api> | undefined) {
+		const path = this._leafPath();
+		const branch = this.leafPath;
+		if (!path.length || !branch) return { model: undefined, thinkingLevel: undefined };
+		branch.selection ??= new BranchSelection();
+		return branch.selection.read(path, getModel);
+	}
+
 	private _walkBranch(startId: string | null): SessionEntry[] {
-		const path: SessionEntry[] = [];
-		let current = startId ? this.byId.get(startId) : undefined;
-		while (current) {
-			path.push(current);
-			current = current.parentId ? this.byId.get(current.parentId) : undefined;
-		}
-		path.reverse();
-		return path;
+		return walkToRoot(startId ? this.byId.get(startId) : undefined, this.byId);
 	}
 
 	/** The cached path to the current leaf. Must not be modified or returned to callers. */
@@ -1507,14 +2245,12 @@ export class SessionManager {
 		const cached = this.leafPath;
 		if (cached?.leafId === leafId) return cached.path;
 		const appended = cached && this._appendedSince(cached.leafId, leafId);
-		let path: SessionEntry[];
 		if (cached && appended) {
-			// Appended under the cached leaf: extend the cached path in place.
-			path = cached.path;
-			for (const entry of appended) path.push(entry);
-		} else {
-			path = this._walkBranch(leafId);
+			for (const entry of appended) cached.path.push(entry);
+			cached.leafId = leafId;
+			return cached.path;
 		}
+		const path = this._walkBranch(leafId);
 		this.leafPath = { leafId, path };
 		return path;
 	}
@@ -1535,17 +2271,19 @@ export class SessionManager {
 	}
 
 	/** The cached projection of the current leaf path. Must not be modified or returned to callers. */
-	private _projection(): { projection: SessionProjection; revision: number } {
+	private _projection(): CachedSessionProjection {
 		const leafId = this.leafId;
 		const cached = this.projection;
 		if (cached && cached.leafId === leafId) return cached;
 		const appended =
 			leafId !== null && cached?.leafId != null ? this._appendedSince(cached.leafId, leafId) : undefined;
 		let projection: SessionProjection;
+		let usageBoundaries: ProjectionUsageBoundaries;
 		if (cached && appended?.every((entry) => entry.type !== "compaction" && entry.type !== "context_edit")) {
 			// Entries after the path's latest compaction are all in context, and no earlier projected entry changes:
 			// a context edit or a compaction would change what came before, so those rebuild.
 			projection = cached.projection;
+			usageBoundaries = cached.usageBoundaries;
 			for (const entry of appended) {
 				applySessionContextSetting(projection, entry);
 				const messages = sessionEntryToContextMessages(entry);
@@ -1554,8 +2292,9 @@ export class SessionManager {
 			}
 		} else {
 			projection = projectSessionPath(this._leafPath());
+			usageBoundaries = projectionUsageBoundaries(projection);
 		}
-		this.projection = { leafId, projection, revision: ++this.projectionRevision };
+		this.projection = { leafId, projection, revision: ++this.projectionRevision, usageBoundaries };
 		return this.projection;
 	}
 
@@ -1567,6 +2306,11 @@ export class SessionManager {
 		const path = this._leafPath();
 		const entries = contextEntriesOfPath(path);
 		return entries === path ? path.slice() : entries;
+	}
+
+	/** Fresh projected entries and messages for extension handlers inspecting the active branch before any drafts. */
+	buildContextPreview(): Pick<SessionProjection, "entries" | "messages"> {
+		return projectContextEntries(contextEntriesOfPath(this._leafPath()));
 	}
 
 	/**
@@ -1595,9 +2339,19 @@ export class SessionManager {
 		return this._projection().projection;
 	}
 
+	/** Usage cutoffs for the current canonical projection. @internal */
+	getProjectionUsageBoundaries(): ProjectionUsageBoundaries {
+		return this._projection().usageBoundaries;
+	}
+
+	/** Whether an edit is inside the active compaction window. @internal */
+	hasProjectedContextEdits(): boolean {
+		return this._projection().usageBoundaries.hasContextEdits;
+	}
+
 	buildSessionContext(): SessionContext {
-		const { messages, thinkingLevel, model } = this.buildSessionProjection();
-		return { messages, thinkingLevel, model };
+		const { messages, thinkingLevel, model } = this._projection().projection;
+		return { messages: messages.slice(), thinkingLevel, model: model && { ...model } };
 	}
 
 	/**
@@ -1622,49 +2376,137 @@ export class SessionManager {
 		return this.fileEntries.filter((e): e is SessionEntry => e.type !== "session");
 	}
 
+	/** File-order entries after the first occurrence of the cursor, including entries on other branches. */
+	getEntriesAfter(id: string): SessionEntry[] | undefined {
+		const cursor = this.byId.get(id);
+		if (!cursor) return undefined;
+		// Normal files have one header and unique IDs. Walk back from the tail where a polling client
+		// last read. For imported files with duplicate IDs, retain the first-match behavior.
+		const index =
+			this.fileEntries.length === this.byId.size + 1
+				? this.fileEntries.lastIndexOf(cursor)
+				: this.fileEntries.findIndex((entry) => entry.type !== "session" && entry.id === id);
+		const result: SessionEntry[] = [];
+		for (let i = index + 1; i < this.fileEntries.length; i++) {
+			const entry = this.fileEntries[i];
+			if (entry.type !== "session") result.push(entry);
+		}
+		return result;
+	}
+
+	/** Price the completed request against persisted usage, including entries on other branches. */
+	getCacheMiss(message: AssistantMessage, models: ModelPriceSource): CacheMiss | undefined {
+		this.cacheRequestCursor ??= { end: 0 };
+		return detectCacheMiss(this.fileEntries, message, models, this.cacheRequestCursor);
+	}
+
+	/** File-order session totals, including compacted and off-branch entries. Appends only visit the new suffix. */
+	getEntryStats(): SessionEntryStats {
+		const cached = this.entryStats;
+		if (!cached || cached.end !== this.fileEntries.length) {
+			const totals = accumulateSessionStats(this.fileEntries, cached?.end, cached && { ...cached.totals });
+			this.entryStats = { end: this.fileEntries.length, totals };
+			return { ...totals };
+		}
+		return { ...cached.totals };
+	}
+
 	/**
 	 * Get the session as a tree structure. Returns a shallow defensive copy of all entries.
 	 * A well-formed session has exactly one root (first entry with parentId === null).
 	 * Orphaned entries (broken parent chain) are also returned as roots.
 	 */
 	getTree(): SessionTreeNode[] {
-		const entries = this.getEntries();
-		const nodeMap = new Map<string, SessionTreeNode>();
-		const roots: SessionTreeNode[] = [];
-
-		// Create nodes with resolved labels
-		for (const entry of entries) {
-			const label = this.labelsById.get(entry.id);
-			const labelTimestamp = this.labelTimestampsById.get(entry.id);
-			nodeMap.set(entry.id, { entry, children: [], label, labelTimestamp });
+		const makeNode = (entry: SessionEntry): SessionTreeNode => ({
+			entry,
+			children: [],
+			label: this.labelsById.get(entry.id),
+			labelTimestamp: this.labelTimestampsById.get(entry.id),
+		});
+		// Most entries follow their parent in the file. Only links that skip an entry need an index.
+		// Pre-create those parents so forward references work as well as ordinary branches.
+		const indexed = new Map<string, SessionTreeNode>();
+		const index = (id: string) => {
+			if (indexed.has(id)) return;
+			const entry = this.byId.get(id);
+			if (entry) indexed.set(id, makeNode(entry));
+		};
+		const mayRepeat = this.fileEntries.length !== this.byId.size + 1;
+		let previousId: string | null = null;
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session") continue;
+			if (entry.parentId !== null && entry.parentId !== previousId && entry.parentId !== entry.id) {
+				index(entry.parentId);
+			}
+			// The last definition supplies the node of a repeated ID (as getEntry() returns it).
+			if (mayRepeat) index(entry.id);
+			previousId = entry.id;
 		}
 
-		// Build tree
-		for (const entry of entries) {
-			const node = nodeMap.get(entry.id)!;
-			if (entry.parentId === null || entry.parentId === entry.id) {
+		const cuts = this.linksMayCycle ? this._cycleCuts() : undefined;
+		const placed = mayRepeat ? new Set<string>() : undefined;
+		const roots: SessionTreeNode[] = [];
+		const forks: SessionTreeNode[] = [];
+		let previous: SessionTreeNode | undefined;
+		for (const entry of this.fileEntries) {
+			if (entry.type === "session") continue;
+			const node = indexed.get(entry.id) ?? makeNode(entry);
+			// A repeated ID is placed once, by that definition's parent: the links of its other occurrences could close a
+			// cycle that _cycleCuts() does not see.
+			if (placed) {
+				if (this.byId.get(entry.id) !== entry || placed.has(entry.id)) {
+					previous = node;
+					continue;
+				}
+				placed.add(entry.id);
+			}
+			const parentId = entry.parentId;
+			if (parentId === null || entry.id === parentId || cuts?.has(entry.id)) {
 				roots.push(node);
 			} else {
-				const parent = nodeMap.get(entry.parentId);
+				const parent = previous?.entry.id === parentId ? previous : indexed.get(parentId);
 				if (parent) {
 					parent.children.push(node);
+					if (parent.children.length === 2) forks.push(parent);
 				} else {
-					// Orphan - treat as root
 					roots.push(node);
 				}
 			}
+			previous = node;
 		}
 
-		// Sort children by timestamp (oldest first, newest at bottom)
-		// Use iterative approach to avoid stack overflow on deep trees
-		const stack: SessionTreeNode[] = [...roots];
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
-			stack.push(...node.children);
+		for (const parent of forks) {
+			parent.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
 		}
-
 		return roots;
+	}
+
+	/**
+	 * The ids of entries whose parent link closes a cycle, found by walking up from every entry. getTree() makes each a
+	 * root, as walkToRoot() does for a branch: without the cut, a cycle and everything below it would be unreachable.
+	 * The walks start at the last entry, so a cycle above the leaf is cut where the leaf's branch cuts it.
+	 */
+	private _cycleCuts(): Set<string> {
+		const cuts = new Set<string>();
+		const done = new Set<string>();
+		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
+			const entry = this.fileEntries[i];
+			if (entry.type === "session") continue;
+			const onPath = new Set<string>();
+			let current = this.byId.get(entry.id);
+			let last: SessionEntry | undefined;
+			while (current && !done.has(current.id)) {
+				if (onPath.has(current.id)) {
+					if (last) cuts.add(last.id);
+					break;
+				}
+				onPath.add(current.id);
+				last = current;
+				current = current.parentId ? this.byId.get(current.parentId) : undefined;
+			}
+			for (const id of onPath) done.add(id);
+		}
+		return cuts;
 	}
 
 	// =========================================================================
@@ -1791,61 +2633,28 @@ export class SessionManager {
 			}
 		}
 
-		if (this.persist) {
-			// Build label entries
-			const lastEntryId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
-			let parentId = lastEntryId;
-			const labelEntries: LabelEntry[] = [];
-			for (const { targetId, label, timestamp: labelTimestamp } of labelsToWrite) {
-				const labelEntry: LabelEntry = {
-					type: "label",
-					id: generateId(new Set(pathEntryIds)),
-					parentId,
-					timestamp: labelTimestamp,
-					targetId,
-					label,
-				};
-				pathEntryIds.add(labelEntry.id);
-				labelEntries.push(labelEntry);
-				parentId = labelEntry.id;
-			}
-
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
-			this.sessionId = newSessionId;
-			this.sessionFile = newSessionFile;
-			this._buildIndex();
-
-			// Use the same rule as _persist(): write now if the branched path already
-			// has a conversation, otherwise let _persist() create the file later.
-			if (this._hasConversation()) {
-				this._rewriteFile();
-				this.flushed = true;
-			} else {
-				this.flushed = false;
-			}
-
-			return newSessionFile;
-		}
-
-		// In-memory mode: replace current session with the path + labels
 		const labelEntries: LabelEntry[] = [];
 		let parentId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
 		for (const { targetId, label, timestamp: labelTimestamp } of labelsToWrite) {
-			const labelEntry: LabelEntry = {
-				type: "label",
-				id: generateId(new Set([...pathEntryIds, ...labelEntries.map((e) => e.id)])),
-				parentId,
-				timestamp: labelTimestamp,
-				targetId,
-				label,
-			};
-			labelEntries.push(labelEntry);
-			parentId = labelEntry.id;
+			const id = generateId(pathEntryIds);
+			pathEntryIds.add(id);
+			labelEntries.push({ type: "label", id, parentId, timestamp: labelTimestamp, targetId, label });
+			parentId = id;
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this.sessionId = newSessionId;
+		if (this.persist) this.sessionFile = newSessionFile;
 		this._buildIndex();
-		return undefined;
+		if (!this.persist) return undefined;
+
+		// Match _persist(): setup-only branches create their file when the first conversation message arrives.
+		if (this._hasConversation()) {
+			this._rewriteFile();
+			this.flushed = true;
+		} else {
+			this.flushed = false;
+		}
+		return newSessionFile;
 	}
 
 	/**
@@ -1854,14 +2663,14 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		return new SessionManager(cwd, dir, undefined, true, options);
+		return new SessionManager(cwd, sessionDir, undefined, true, options);
 	}
 
 	/**
 	 * Open a specific session file.
 	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
+	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
+	 *   session's cwd (~/.pi/agent/sessions/<encoded-cwd>/), wherever the file itself is.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
 	 */
 	static open(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
@@ -1881,9 +2690,7 @@ export class SessionManager {
 			}
 		}
 		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
-		// If no sessionDir provided, derive from file's parent directory
-		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
-		return new SessionManager(cwd, dir, resolvedPath, true, undefined, preloadedFileEntries);
+		return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, preloadedFileEntries);
 	}
 
 	/**
@@ -1893,17 +2700,17 @@ export class SessionManager {
 	 */
 	static continueRecent(cwd: string, sessionDir?: string): SessionManager {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
+		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
 		if (mostRecent) {
-			return new SessionManager(cwd, dir, mostRecent, true);
+			return new SessionManager(cwd, sessionDir, mostRecent, true);
 		}
-		return new SessionManager(cwd, dir, undefined, true);
+		return new SessionManager(cwd, sessionDir, undefined, true);
 	}
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */
 	static inMemory(cwd: string = process.cwd(), options?: NewSessionOptions, entries?: FileEntry[]): SessionManager {
-		return new SessionManager(cwd, "", undefined, false, options, entries);
+		return new SessionManager(cwd, undefined, undefined, false, options, entries);
 	}
 
 	/**
@@ -1921,79 +2728,125 @@ export class SessionManager {
 	): SessionManager {
 		const resolvedSourcePath = resolvePath(sourcePath);
 		const resolvedTargetCwd = resolvePath(targetCwd);
-		const sourceEntries = loadEntriesFromFile(resolvedSourcePath);
-		if (sourceEntries.length === 0) {
-			throw new Error(`Cannot fork: source session file is empty or invalid: ${resolvedSourcePath}`);
-		}
-
-		const sourceHeader = sourceEntries.find((e) => e.type === "session") as SessionHeader | undefined;
-		if (!sourceHeader) {
-			throw new Error(`Cannot fork: source session has no header: ${resolvedSourcePath}`);
-		}
-
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(resolvedTargetCwd);
-		if (!existsSync(dir)) {
-			mkdirSync(dir, { recursive: true });
-		}
-
-		// Create new session file with new ID but forked content
-		if (options?.id !== undefined) {
-			assertValidSessionId(options.id);
-		}
-		const newSessionId = options?.id ?? createSessionId();
-		const timestamp = new Date().toISOString();
-		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
-		const newSessionFile = join(dir, `${fileTimestamp}_${newSessionId}.jsonl`);
-
-		// Write new header pointing to source as parent, with updated cwd
-		const newHeader: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: newSessionId,
-			timestamp,
-			cwd: resolvedTargetCwd,
-			parentSession: resolvedSourcePath,
-		};
-		writeFileSync(newSessionFile, `${JSON.stringify(newHeader)}\n`, { flag: "wx" });
-
-		// Copy all non-header entries from source
-		for (const entry of sourceEntries) {
-			if (entry.type !== "session") {
-				appendFileSync(newSessionFile, `${JSON.stringify(entry)}\n`);
+		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(resolvedTargetCwd);
+		const entries: FileEntry[] = [];
+		// The picker only discovers .jsonl files. Publish the complete fork exclusively after
+		// reading, canonicalizing and closing it. A malformed source cannot expose a partial branch.
+		const tempPath = join(dir, `.fork-${createSessionId()}.tmp`);
+		removeStaleForkFiles(dir);
+		// `legacy`: an older source (no entry ids in version 1) is collected and migrated before it is written, as opening it
+		// would.
+		const output: { writer?: SessionBatchWriter; path?: string; legacy?: FileEntry[] } = {};
+		try {
+			try {
+				visitSessionEntries(resolvedSourcePath, (entry, line) => {
+					if (entry.type === "session") {
+						if (output.writer) return;
+						if ((entry.version ?? 1) < CURRENT_SESSION_VERSION) output.legacy = [entry];
+						if (options?.id !== undefined) assertValidSessionId(options.id);
+						const id = options?.id ?? createSessionId();
+						const timestamp = new Date().toISOString();
+						const header: SessionHeader = {
+							type: "session",
+							version: CURRENT_SESSION_VERSION,
+							id,
+							timestamp,
+							cwd: resolvedTargetCwd,
+							parentSession: resolvedSourcePath,
+						};
+						mkdirSync(dir, { recursive: true, mode: SESSION_DIR_MODE });
+						output.path = join(dir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+						output.writer = new SessionBatchWriter(openSessionFile(tempPath, "wx"));
+						output.writer.write(JSON.stringify(header));
+						entries.push(header);
+						return;
+					}
+					if (output.legacy) {
+						output.legacy.push(entry);
+						return;
+					}
+					const encoded = JSON.stringify(entry);
+					output.writer!.write(encoded);
+					// Canonical input already has exactly the value a reopen would return. Imported
+					// numbers such as -0 and 1e400 can acquire a different value on serialization.
+					const saved: FileEntry | null = encoded === line ? entry : JSON.parse(encoded);
+					if (saved) entries.push(saved);
+				});
+				if (!output.writer || !output.path) {
+					throw new Error(`Cannot fork: source session file is empty or invalid: ${resolvedSourcePath}`);
+				}
+				if (output.legacy) {
+					migrateToCurrentVersion(output.legacy);
+					for (const entry of output.legacy) {
+						if (entry.type === "session") continue;
+						const encoded = JSON.stringify(entry);
+						output.writer.write(encoded);
+						entries.push(JSON.parse(encoded));
+					}
+				}
+				output.writer.flush();
+			} finally {
+				if (output.writer) closeSync(output.writer.fd);
 			}
-		}
 
-		return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true);
+			try {
+				linkSync(tempPath, output.path);
+			} catch (error) {
+				// Filesystems such as FAT may disallow hard links. Keep the original exclusive-create rule.
+				const code = (error as NodeJS.ErrnoException).code;
+				if (!code || !["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EXDEV"].includes(code))
+					throw error;
+				copyFileSync(tempPath, output.path, fsConstants.COPYFILE_EXCL);
+			}
+			return new SessionManager(resolvedTargetCwd, sessionDir, output.path, true, undefined, entries);
+		} finally {
+			if (output.writer) unlinkSync(tempPath);
+		}
 	}
 
 	/**
-	 * Find an exact session ID without loading transcript bodies.
+	 * Find an exact local ID, or optionally a unique local prefix, without loading transcript bodies.
 	 * @param cwd Working directory (used to compute default session directory)
-	 * @param id Exact session ID
+	 * @param id Session ID or prefix
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
-	static findById(cwd: string, id: string, sessionDir?: string): string | undefined {
+	static findById(
+		cwd: string,
+		id: string,
+		sessionDir?: string,
+		match: "exact" | "unique-prefix" = "exact",
+	): string | undefined {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
+		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const resolvedCwd = resolvePath(cwd);
 
+		let prefixMatch: string | undefined;
+		let needsListing = false;
 		try {
 			for (const file of readdirSync(dir)) {
 				if (!file.endsWith(".jsonl")) continue;
 				const path = join(dir, file);
 				const header = readSessionHeaderForDiscovery(path);
-				if (header?.id !== id) continue;
+				if (!header) {
+					// A bounded header scan can miss an oversized legacy header. Let the full listing resolve it.
+					needsListing = true;
+					continue;
+				}
+				const exact = header.id === id;
+				if (!exact && (match === "exact" || !id || !header.id.startsWith(id))) continue;
 				if (filterCwd && !sessionCwdMatches(getSessionHeaderCwd(header), resolvedCwd)) continue;
-				return path;
+				if (exact) return path;
+				if (prefixMatch) needsListing = true;
+				prefixMatch = path;
 			}
 		} catch {
-			// Exact session discovery is best-effort, matching list().
+			return undefined;
 		}
-		return undefined;
+		return needsListing ? undefined : prefixMatch;
 	}
 
 	/**
-	 * List all sessions for a directory.
+	 * List sessions for a directory. An optional ID prefix filters by the session header before reading message bodies.
 	 * @param cwd Working directory (used to compute default session directory)
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 * @param onProgress Optional callback for progress updates (loaded, total)
@@ -2003,20 +2856,21 @@ export class SessionManager {
 		sessionDir?: string,
 		onProgress?: SessionListProgress,
 		signal?: AbortSignal,
+		idPrefix?: string,
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-		const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
+		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const resolvedCwd = resolvePath(cwd);
 		const includeSession = (session: SessionInfo) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
 		const progress: SessionListProgress | undefined = onProgress
 			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
 			: undefined;
-		const sessions = (await listSessionsFromDir(dir, progress, signal)).filter(includeSession);
+		const sessions = (await listSessionsFromDir(dir, progress, signal, idPrefix)).filter(includeSession);
 		return sortSessionInfos(sessions);
 	}
 
 	/**
-	 * List all sessions across all project directories.
+	 * List sessions across project directories, optionally filtered by the session ID prefix.
 	 * @param onProgress Optional callback for progress updates (loaded, total)
 	 */
 	static async listAll(onProgress?: SessionListProgress, signal?: AbortSignal): Promise<SessionInfo[]>;
@@ -2024,11 +2878,13 @@ export class SessionManager {
 		sessionDir?: string,
 		onProgress?: SessionListProgress,
 		signal?: AbortSignal,
+		idPrefix?: string,
 	): Promise<SessionInfo[]>;
 	static async listAll(
 		sessionDirOrOnProgress?: string | SessionListProgress,
 		onProgressOrSignal?: SessionListProgress | AbortSignal,
 		signal?: AbortSignal,
+		idPrefix?: string,
 	): Promise<SessionInfo[]> {
 		const customSessionDir =
 			typeof sessionDirOrOnProgress === "string" ? normalizePath(sessionDirOrOnProgress) : undefined;
@@ -2044,7 +2900,7 @@ export class SessionManager {
 				: (onProgressOrSignal ?? signal);
 		abortSignal?.throwIfAborted();
 		if (customSessionDir) {
-			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal));
+			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal, idPrefix));
 		}
 
 		const sessionsDir = getSessionsDir();
@@ -2092,6 +2948,7 @@ export class SessionManager {
 			let firstCandidateLoaded = false;
 			const partialSessions: SessionInfo[] = [];
 			const results = await buildSessionInfosWithConcurrency(
+				sessionsDir,
 				candidates,
 				(info, index) => {
 					loaded++;
@@ -2103,6 +2960,7 @@ export class SessionManager {
 					progress?.(loaded, totalFiles, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
 				},
 				abortSignal,
+				idPrefix,
 			);
 
 			return sortSessionInfos(results.filter((info): info is SessionInfo => info !== null));

@@ -14722,3 +14722,3541 @@ index 24cb73b811344..48fa7bbf856b6 100644
          return uv__get_cgroup2_constrained_cpu(cgroup2);
      return uv__get_cgroup1_constrained_cpu(buf);
  }
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: robobun <robobun@oven.sh>
+Date: Fri, 16 Oct 2026 11:26:53 -0700
+Subject: [PATCH] [JSC] PutCellButterflySlot forbids the double format for the
+ variable it stores (#792)
+
+* [JSC] PutCellButterflySlot forbids the double format for the variable it stores
+
+The DFG and the FTL inline Array.prototype.sort for at most 16 elements
+(ByteCodeParser::handleArraySort). The insertion sort keeps its pivot in a
+variable, passes it to the inlined comparator as the first argument, and
+stores it back into the scratch with PutCellButterflySlot. That store writes
+the value as is, the loop reads the scratch of an Int32 array back as Int32s
+with no check, and ArraySortCommit copies the scratch as is into the array.
+
+A comparator that does double arithmetic on its first parameter makes double
+voting give that variable the double format. The pivot of an Int32 array then
+goes back into the scratch as a boxed double:
+
+    function f(v, w, x, y) { return [v, w, x, y].sort((a, b) => (a + 0.5) - (b + 0.5)); }
+
+Once the DFG has compiled f, f(17, 8, 1, 1) returns the elements out of
+order, as boxed doubles in an ArrayWithInt32. Element reads give 8,1,1,17,
+join() gives "0,0,0,17" and indexOf(8) gives -1. After the first such store
+the comparator also gets numbers that are not in the array. FTL code for f
+aborts under --validateAbstractInterpreterState=1.
+
+Double voting now merges CantUseDoubleFormat into the variable that a
+PutCellButterflySlot stores. Only the double format changes the bits that go
+back: a variable that holds an Int32 or a JSValue gives back the value that
+came out of the array. The pivot of such a sort is now a JSValue, and the
+comparator converts it where it uses it. A sort whose pivot was not in the
+double format gets the code it got before.
+
+The inlined sort is upstream's (WebKit/WebKit#63908), and upstream main
+returns the same arrays.
+
+* JSTests/stress/array-sort-inline-int32-double-comparator.js: Added.
+* Source/JavaScriptCore/dfg/DFGPredictionPropagationPhase.cpp:
+
+* [JSC] Shorten the test and the comment for the inlined sort's pivot format
+
+---------
+
+Co-authored-by: Dylan Conway <dylan.conway567@gmail.com>
+---
+ .../array-sort-inline-int32-double-comparator.js   | 14 ++++++++++++++
+ .../dfg/DFGPredictionPropagationPhase.cpp          | 10 ++++++++++
+ 2 files changed, 24 insertions(+)
+ create mode 100644 JSTests/stress/array-sort-inline-int32-double-comparator.js
+
+diff --git a/JSTests/stress/array-sort-inline-int32-double-comparator.js b/JSTests/stress/array-sort-inline-int32-double-comparator.js
+new file mode 100644
+index 0000000000000..583f227c9871e
+--- /dev/null
++++ b/JSTests/stress/array-sort-inline-int32-double-comparator.js
+@@ -0,0 +1,14 @@
++function shouldBe(actual, expected) {
++    if (actual !== expected)
++        throw new Error("bad value: " + actual + " expected: " + expected);
++}
++
++// Double arithmetic on the comparator's first parameter must not make the inlined sort store its pivot
++// back into the Int32 array as a double.
++function test(a, b, c, d) {
++    return [a, b, c, d].sort((x, y) => (x + 0.5) - (y + 0.5));
++}
++noInline(test);
++
++for (var i = 0; i < testLoopCount; ++i)
++    shouldBe(test(17, 8, 1, 1).join(), "1,1,8,17");
+diff --git a/Source/JavaScriptCore/dfg/DFGPredictionPropagationPhase.cpp b/Source/JavaScriptCore/dfg/DFGPredictionPropagationPhase.cpp
+index 4970432563898..95fde70338e52 100644
+--- a/Source/JavaScriptCore/dfg/DFGPredictionPropagationPhase.cpp
++++ b/Source/JavaScriptCore/dfg/DFGPredictionPropagationPhase.cpp
+@@ -932,6 +932,16 @@ class PredictionPropagationPhase : public Phase {
+             break;
+         }
+         
++        case PutCellButterflySlot: {
++            // The inlined sort reads the scratch of an Int32 array back with no check, and ArraySortCommit
++            // copies it into the array as is. A pivot in the double format would be stored as a boxed double.
++            m_graph.voteChildren(node, VoteValue, weight);
++            Node* value = node->child3().node();
++            if (value->op() == GetLocal)
++                value->variableAccessData()->mergeDoubleFormatState(CantUseDoubleFormat);
++            break;
++        }
++
+         case DataViewSet: {
+             DataViewData data = node->dataViewData();
+             if (data.isFloatingPoint)
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <323596076+opensec-intelligence@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 02:05:16 +0530
+Subject: [PATCH] WTF: JSON escaping of 16-bit strings sixteen characters at a
+ time on ARM64
+
+A string with one character beyond Latin-1 in it (an arrow, a dash, a curly quote) is 16-bit as a whole, and its JSON
+escaping went through the generic loop, which stops at every character that wants escaping: in source code or prose
+that is every few dozen characters. 163K characters of source code with arrows in it: 342 us, now 57 us.
+
+Blocks of sixteen characters that are all Latin-1 are narrowed and escaped as appendEscapedJSONVectors() does (put
+widened for 16-bit output). A block with a wider character is copied as it is when nothing in it wants escaping, and
+otherwise goes one character at a time (a surrogate pair at its end takes one more). For Latin-1 output, a wider
+character makes it return false, as before.
+---
+ Source/WTF/wtf/text/StringBuilderJSON.h | 88 +++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/Source/WTF/wtf/text/StringBuilderJSON.h b/Source/WTF/wtf/text/StringBuilderJSON.h
+index 0a6afc315e..7d2a80879e 100644
+--- a/Source/WTF/wtf/text/StringBuilderJSON.h
++++ b/Source/WTF/wtf/text/StringBuilderJSON.h
+@@ -160,6 +160,85 @@ ALWAYS_INLINE static void appendEscapedJSONVectors(std::span<OutputCharacterType
+     skip(input, from - std::bit_cast<const uint8_t*>(input.data()));
+     WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ }
++
++// 16-bit input, sixteen characters at a time. Text that is mostly ASCII with a few wider characters is mostly blocks that are
++// all Latin-1: those are narrowed and escaped as appendEscapedJSONVectors() does. A block with a wider character is copied as
++// it is when nothing in it wants escaping, and otherwise goes one character at a time. False if the output is Latin-1 and a
++// character is not.
++template<typename OutputCharacterType>
++ALWAYS_INLINE static bool appendEscapedJSONVectors16(std::span<OutputCharacterType>& output, std::span<const char16_t>& input)
++{
++    WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++    alignas(16) static constexpr uint8_t shortForms[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 'b', 't', 'n', 0, 'f', 'r', 0, 0 };
++    alignas(16) static constexpr uint8_t weights[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
++    const auto backslashes = simde_vdupq_n_u8('\\');
++    const auto forms = simde_vld1q_u8(shortForms);
++    const auto weight = simde_vld1q_u8(weights);
++    while (input.size() >= 16) {
++        const uint16_t* from = std::bit_cast<const uint16_t*>(input.data());
++        auto first = simde_vld1q_u16(from);
++        auto second = simde_vld1q_u16(from + 8);
++        if (simde_vmaxvq_u16(simde_vmaxq_u16(first, second)) <= 0xff) {
++            auto characters = simde_vcombine_u8(simde_vmovn_u16(first), simde_vmovn_u16(second));
++            OutputCharacterType* to = output.data();
++            auto put = [&](simde_uint8x16_t narrow) ALWAYS_INLINE_LAMBDA {
++                if constexpr (sizeof(OutputCharacterType) == 1)
++                    simde_vst1q_u8(std::bit_cast<uint8_t*>(to), narrow);
++                else
++                    simde_vst2q_u8(std::bit_cast<uint8_t*>(to), (simde_uint8x16x2_t { narrow, simde_vdupq_n_u8(0) }));
++            };
++            auto controls = simde_vcltq_u8(characters, simde_vdupq_n_u8(' '));
++            auto escaped = simde_vorrq_u8(simde_vorrq_u8(simde_vceqq_u8(characters, simde_vdupq_n_u8('"')), simde_vceqq_u8(characters, backslashes)), controls);
++            auto bits = simde_vandq_u8(escaped, weight);
++            unsigned low = simde_vaddv_u8(simde_vget_low_u8(bits));
++            unsigned high = simde_vaddv_u8(simde_vget_high_u8(bits));
++            auto written = simde_vbslq_u8(controls, simde_vqtbl1q_u8(forms, characters), characters);
++            if (!(low | high)) {
++                put(characters);
++                to += 16;
++            } else if (simde_vmaxvq_u8(simde_vandq_u8(controls, simde_vceqzq_u8(written)))) [[unlikely]] {
++                alignas(16) Latin1Character narrowed[16];
++                simde_vst1q_u8(std::bit_cast<uint8_t*>(&narrowed[0]), characters);
++                std::span<OutputCharacterType> room { to, 16 * 6 };
++                std::span<const Latin1Character> these { narrowed, 16 };
++                while (!these.empty())
++                    appendOneEscapedJSONCharacter(room, these);
++                to = room.data();
++            } else {
++                put(simde_vqtbl2q_u8((simde_uint8x16x2_t { simde_vcombine_u8(simde_vget_low_u8(characters), simde_vget_low_u8(written)), backslashes }), simde_vld1q_u8(jsonEscapeExpansion.shuffle[low])));
++                to += jsonEscapeExpansion.length[low];
++                put(simde_vqtbl2q_u8((simde_uint8x16x2_t { simde_vcombine_u8(simde_vget_high_u8(characters), simde_vget_high_u8(written)), backslashes }), simde_vld1q_u8(jsonEscapeExpansion.shuffle[high])));
++                to += jsonEscapeExpansion.length[high];
++            }
++            skip(output, to - output.data());
++            skip(input, 16);
++            continue;
++        }
++        if constexpr (sizeof(OutputCharacterType) == 1)
++            return false;
++        else {
++            auto wantsLookingAt = [](simde_uint16x8_t characters) ALWAYS_INLINE_LAMBDA {
++                auto special = simde_vorrq_u16(simde_vceqq_u16(characters, simde_vdupq_n_u16('"')), simde_vceqq_u16(characters, simde_vdupq_n_u16('\\')));
++                auto low = simde_vcltq_u16(characters, simde_vdupq_n_u16(' '));
++                auto surrogate = simde_vceqq_u16(simde_vandq_u16(characters, simde_vdupq_n_u16(0xf800)), simde_vdupq_n_u16(0xd800));
++                return simde_vorrq_u16(special, simde_vorrq_u16(low, surrogate));
++            };
++            if (!simde_vmaxvq_u16(simde_vorrq_u16(wantsLookingAt(first), wantsLookingAt(second)))) {
++                simde_vst1q_u16(std::bit_cast<uint16_t*>(output.data()), first);
++                simde_vst1q_u16(std::bit_cast<uint16_t*>(output.data()) + 8, second);
++                skip(output, 16);
++                skip(input, 16);
++                continue;
++            }
++            // (A surrogate pair at the end takes one more.)
++            size_t rest = input.size() - 16;
++            while (input.size() > rest)
++                appendOneEscapedJSONCharacter(output, input);
++        }
++    }
++    return true;
++    WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++}
+ #endif
+ 
+ // The output has room for six characters for each one of the input.
+@@ -167,6 +246,15 @@ template<typename OutputCharacterType, typename InputCharacterType>
+ ALWAYS_INLINE static bool appendEscapedJSONStringContent(std::span<OutputCharacterType>& output, std::span<const InputCharacterType> input)
+ {
+ #if CPU(ARM64) && COMPILER(CLANG)
++    if constexpr (sizeof(InputCharacterType) == 2) {
++        if (!appendEscapedJSONVectors16(output, input)) [[unlikely]]
++            return false;
++        while (!input.empty()) {
++            if (!appendOneEscapedJSONCharacter(output, input)) [[unlikely]]
++                return false;
++        }
++        return true;
++    }
+     if constexpr (sizeof(InputCharacterType) == 1) {
+         // (How the last stretch was says how the next is likely to be.)
+         bool hasMuchToEscape = false;
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <323596076+opensec-intelligence@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 02:14:06 +0530
+Subject: [PATCH] [JSC] Microtasks: one call cache per VM, set-associative,
+ lasts across drains; await of a non-object skips the promise checks
+
+Each drain made a MicrotaskCallCache of 8 entries on the stack. Bun drains after every callback, so the first resume of
+each async function in a drain missed the cache (MicrotaskCall::initialize, prepareForMicrotaskCall, getCallDataInline:
+about 190 instructions), as did any resume once more than 8 functions took turns. In a chain of an async generator and
+three nested async calls, 6 of 10 resumes per event missed.
+
+- The VM owns the drain's cache, as it owns the one for synchronous resumes, and clears and reconciles it the same way
+  (when code is detached, at the end of each GC). An entry is not used after the call it makes, so nested drains share it.
+- 32 entries in 8 sets of 4, by the callee's executable, instead of 8 searched one by one.
+- resolveWithInternalMicrotaskForAsyncAwait() queues the fulfilment of an awaited non-object directly, as
+  resolveWithInternalMicrotask() did after the promise checks. The same job is queued at the same moment.
+---
+ .../interpreter/MicrotaskCall.h               | 37 ++++++++++++-------
+ Source/JavaScriptCore/runtime/JSMicrotask.cpp |  2 +-
+ Source/JavaScriptCore/runtime/JSPromise.cpp   |  4 ++
+ .../JavaScriptCore/runtime/MicrotaskQueue.cpp |  9 +++--
+ .../runtime/MicrotaskQueueInlines.h           |  2 +-
+ Source/JavaScriptCore/runtime/VM.cpp          |  3 ++
+ Source/JavaScriptCore/runtime/VM.h            |  2 +
+ 7 files changed, 40 insertions(+), 19 deletions(-)
+
+diff --git a/Source/JavaScriptCore/interpreter/MicrotaskCall.h b/Source/JavaScriptCore/interpreter/MicrotaskCall.h
+index 4cb89b0f86..b4f1722af7 100644
+--- a/Source/JavaScriptCore/interpreter/MicrotaskCall.h
++++ b/Source/JavaScriptCore/interpreter/MicrotaskCall.h
+@@ -84,13 +84,17 @@ class MicrotaskCallCache final {
+     WTF_MAKE_NONCOPYABLE(MicrotaskCallCache);
+     WTF_MAKE_TZONE_ALLOCATED(MicrotaskCallCache);
+ public:
+-    static constexpr unsigned cacheSize = 8;
+-    static_assert(hasOneBitSet(cacheSize));
+-
+-    // The cache lives on the stack, where the conservative scan reads whole words. A MicrotaskCall has
+-    // padding (after CallLinkInfoBase's one-byte type) that its constructor does not write, so an entry
+-    // built over a slot an earlier frame left a cell pointer in would keep all but the low byte of it,
+-    // and the scan takes that for a pointer into the cell. The entries are built over zeroed storage.
++    // A callee goes in one set, by its executable, in any of the set's ways. (One per VM lasts across drains: Bun drains
++    // after every callback, and a cache made for each drain missed on the first resume of each function in it.)
++    static constexpr unsigned ways = 4;
++    static constexpr unsigned sets = 8;
++    static constexpr unsigned cacheSize = ways * sets;
++    static_assert(hasOneBitSet(ways) && hasOneBitSet(sets));
++
++    // A MicrotaskCall has padding (after CallLinkInfoBase's one-byte type) that its constructor does not write: should
++    // the cache be on the stack, where the conservative scan reads whole words, an entry built over a slot an earlier
++    // frame left a cell pointer in would keep all but the low byte of it, and the scan would take that for a pointer
++    // into the cell. The entries are built over zeroed storage.
+     MicrotaskCallCache()
+     {
+         zeroBytes(m_storage);
+@@ -112,18 +116,19 @@ public:
+         if (cell->type() != JSFunctionType) [[unlikely]]
+             return nullptr;
+         auto* executable = uncheckedDowncast<JSFunction>(cell)->executable();
+-        for (auto& entry : entries()) {
++        for (auto& entry : entries().subspan(setOf(executable) * ways, ways)) {
+             if (entry.isInitializedFor(executable))
+                 return &entry;
+         }
+         return nullptr;
+     }
+ 
+-    ALWAYS_INLINE MicrotaskCall* nextEntryToReplace()
++    ALWAYS_INLINE MicrotaskCall* nextEntryToReplace(JSFunction* function)
+     {
+-        auto* result = &entries()[m_nextEntryIndex];
+-        m_nextEntryIndex = (m_nextEntryIndex + 1) & (cacheSize - 1);
+-        return result;
++        unsigned set = setOf(function->executable());
++        unsigned way = m_nextWay[set];
++        m_nextWay[set] = (way + 1) & (ways - 1);
++        return &entries()[set * ways + way];
+     }
+ 
+     void clear()
+@@ -139,10 +144,16 @@ public:
+     }
+ 
+ private:
++    static unsigned setOf(ExecutableBase* executable)
++    {
++        auto bits = std::bit_cast<uintptr_t>(executable);
++        return static_cast<unsigned>((bits >> 4) ^ (bits >> 9) ^ (bits >> 14)) & (sets - 1);
++    }
++
+     std::span<MicrotaskCall, cacheSize> entries() { return std::span<MicrotaskCall, cacheSize> { std::bit_cast<MicrotaskCall*>(&m_storage[0]), cacheSize }; }
+ 
+     alignas(MicrotaskCall) std::array<uint8_t, sizeof(MicrotaskCall) * cacheSize> m_storage;
+-    unsigned m_nextEntryIndex { 0 };
++    std::array<uint8_t, sets> m_nextWay { };
+ };
+ 
+ } // namespace JSC
+diff --git a/Source/JavaScriptCore/runtime/JSMicrotask.cpp b/Source/JavaScriptCore/runtime/JSMicrotask.cpp
+index ce81a32a22..6354f2215b 100644
+--- a/Source/JavaScriptCore/runtime/JSMicrotask.cpp
++++ b/Source/JavaScriptCore/runtime/JSMicrotask.cpp
+@@ -148,7 +148,7 @@ static JSValue callMicrotask(JSGlobalObject* globalObject, JSValue functionObjec
+             auto* jsFunction = uncheckedDowncast<JSFunction>(functionObject.asCell());
+             auto* microtaskCall = microtaskCallCache->find(functionObject);
+             if (!microtaskCall)
+-                microtaskCall = microtaskCallCache->nextEntryToReplace();
++                microtaskCall = microtaskCallCache->nextEntryToReplace(jsFunction);
+             microtaskCall->initialize(vm, jsFunction);
+             RETURN_IF_EXCEPTION_WITH_TRAPS_DEFERRED(scope, scope.exception());
+ 
+diff --git a/Source/JavaScriptCore/runtime/JSPromise.cpp b/Source/JavaScriptCore/runtime/JSPromise.cpp
+index c53f9f406b..9ffea644db 100644
+--- a/Source/JavaScriptCore/runtime/JSPromise.cpp
++++ b/Source/JavaScriptCore/runtime/JSPromise.cpp
+@@ -1087,6 +1087,10 @@ void JSPromise::resolveWithInternalMicrotaskForAsyncAwait(JSGlobalObject* global
+ #define BUN_ASYNC_CONTEXT
+ #endif
+ 
++    // (What resolveWithInternalMicrotask() below does with it, without going through the checks for a promise.)
++    if (!resolution.isObject())
++        return fulfillWithInternalMicrotask(vm, globalObject, resolution, task, context BUN_ASYNC_CONTEXT);
++
+     if (resolution.inherits<JSPromise>()) {
+         auto* promise = uncheckedDowncast<JSPromise>(resolution);
+         if (promise->realm() == globalObject && promiseSpeciesWatchpointIsValid(vm, promise)) [[likely]]
+diff --git a/Source/JavaScriptCore/runtime/MicrotaskQueue.cpp b/Source/JavaScriptCore/runtime/MicrotaskQueue.cpp
+index acd89dcd44..a01ee346c0 100644
+--- a/Source/JavaScriptCore/runtime/MicrotaskQueue.cpp
++++ b/Source/JavaScriptCore/runtime/MicrotaskQueue.cpp
+@@ -181,10 +181,11 @@ DEFINE_VISIT_AGGREGATE(MarkedMicrotaskDeque);
+ template<bool useCallOnEachMicrotask>
+ ALWAYS_INLINE std::pair<JSGlobalObject*, bool> MicrotaskQueue::drainImpl(JSGlobalObject* currentGlobalObject, VM& vm, TopExceptionScope& catchScope)
+ {
+-    // Entries hold the callee's CodeBlock and entry point untraced, which is only sound on the stack:
+-    // conservative scanning keeps them alive, and code is detached only outside a VM entry scope. A cache
+-    // that outlives a drain needs clear() and reconcileWeakReferencesAtGCEnd, as VM's own cache does.
+-    MicrotaskCallCache microtaskCallCache;
++    // Entries hold the callee's CodeBlock and entry point untraced: the VM's cache is cleared when code is detached and
++    // reconciled at the end of each GC (VM::clearMicrotaskCallCaches(), VM::reconcileWeakReferencesAtGCEnd()), as its
++    // cache for synchronous resumes is. It lasts across drains, nested ones included: an entry is not used after the
++    // call it makes.
++    MicrotaskCallCache& microtaskCallCache = vm.drainCallCache();
+ 
+     while (!m_queue.isEmpty()) {
+         auto& front = m_queue.front();
+diff --git a/Source/JavaScriptCore/runtime/MicrotaskQueueInlines.h b/Source/JavaScriptCore/runtime/MicrotaskQueueInlines.h
+index 198b66e5c3..b622fd8ba2 100644
+--- a/Source/JavaScriptCore/runtime/MicrotaskQueueInlines.h
++++ b/Source/JavaScriptCore/runtime/MicrotaskQueueInlines.h
+@@ -148,7 +148,7 @@ inline void MicrotaskQueue::performMicrotaskCheckpoint(VM& vm, NOESCAPE const In
+         std::optional<VMEntryScope> entryScope;
+         JSGlobalObject* currentGlobalObject = nullptr;
+ 
+-        // drain() handles an empty queue too, but it constructs a MicrotaskCallCache first. Check here so that an empty checkpoint skips that.
++        // drain() handles an empty queue too. Check here so that an empty checkpoint does not set up a drain.
+         while (!m_queue.isEmpty()) {
+             auto [nextGlobalObject, done] = drain<useCallOnEachMicrotask>(currentGlobalObject, vm, catchScope);
+             if (done)
+diff --git a/Source/JavaScriptCore/runtime/VM.cpp b/Source/JavaScriptCore/runtime/VM.cpp
+index dab6862830..cfa840a27f 100644
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -285,6 +285,7 @@ VM::VM(VMType vmType, HeapType heapType, WTF::RunLoop* runLoop, bool* success)
+     , m_regExpCache(makeUnique<RegExpCache>())
+     , m_compactVariableMap(adoptRef(*new CompactTDZEnvironmentMap))
+     , m_syncResumeCallCache(makeUniqueRef<MicrotaskCallCache>())
++    , m_drainCallCache(makeUniqueRef<MicrotaskCallCache>())
+     , m_codeCache(makeUnique<CodeCache>())
+     , m_intlCache(makeUnique<IntlCache>())
+     , m_builtinExecutables(makeUnique<BuiltinExecutables>(*this))
+@@ -2226,11 +2227,13 @@ void VM::beginMarking()
+ void VM::reconcileWeakReferencesAtGCEnd()
+ {
+     m_syncResumeCallCache->reconcileWeakReferencesAtGCEnd(*this);
++    m_drainCallCache->reconcileWeakReferencesAtGCEnd(*this);
+ }
+ 
+ void VM::clearMicrotaskCallCaches()
+ {
+     m_syncResumeCallCache->clear();
++    m_drainCallCache->clear();
+ }
+ 
+ template<typename Visitor>
+diff --git a/Source/JavaScriptCore/runtime/VM.h b/Source/JavaScriptCore/runtime/VM.h
+index b8ca26878f..34456d0987 100644
+--- a/Source/JavaScriptCore/runtime/VM.h
++++ b/Source/JavaScriptCore/runtime/VM.h
+@@ -1033,6 +1033,8 @@ public:
+ 
+     const UniqueRef<MicrotaskCallCache> m_syncResumeCallCache;
+     MicrotaskCallCache& syncResumeCallCache() { return m_syncResumeCallCache.get(); }
++    const UniqueRef<MicrotaskCallCache> m_drainCallCache;
++    MicrotaskCallCache& drainCallCache() { return m_drainCallCache.get(); }
+     void clearMicrotaskCallCaches();
+ 
+     enum class StructureChainIntegrityEvent : uint8_t {
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <323596076+opensec-intelligence@users.noreply.github.com>
+Date: Thu, 22 Oct 2026 18:05:56 +0530
+Subject: [PATCH] [WTF] The suspend signal handler reads the interrupted stack
+ pointer from the context (#817)
+
+The collector suspends a thread with a signal; the handler now reads the stack pointer the
+thread was interrupted at from the signal context, so it is right when the handler runs on an
+alternate signal stack (a hang with a Go c-shared library loaded, oven-sh/bun#44982).
+
+(cherry picked from oven-sh/WebKit#817: f919998d7e38, f252926eab30)
+---
+ Source/WTF/wtf/posix/ThreadingPOSIX.cpp | 67 +++++++++++++++++++++----
+ 1 file changed, 57 insertions(+), 10 deletions(-)
+
+diff --git a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+index e259d9fdc4..49b62b2fe6 100644
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -175,6 +175,44 @@ static SuspendResumeRequest pendingSuspendResumeRequestForCurrentThread()
+     }
+ }
+ 
++#if HAVE(MACHINE_CONTEXT)
++// The stack pointer of the code that the signal interrupted, from the registers the kernel saved.
++// The same field selection as JSC::MachineContext::stackPointerImpl(mcontext_t&) in
++// Source/JavaScriptCore/runtime/MachineContext.h, which WTF cannot include. An architecture that
++// is missing here gets nullptr, and the handler falls back to its own stack pointer.
++static inline void* interruptedStackPointer(ucontext_t* ucontext)
++{
++#if (OS(LINUX) || OS(FUCHSIA) || OS(HURD)) && CPU(X86_64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.gregs[REG_RSP]);
++#elif (OS(LINUX) || OS(FUCHSIA) || OS(HURD)) && CPU(ARM64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.sp);
++#elif (OS(LINUX) || OS(FUCHSIA) || OS(HURD)) && CPU(ARM)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.arm_sp);
++#elif (OS(LINUX) || OS(FUCHSIA) || OS(HURD)) && CPU(RISCV64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.__gregs[REG_SP]);
++#elif OS(FREEBSD) && CPU(X86_64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.mc_rsp);
++#elif OS(FREEBSD) && CPU(ARM)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.__gregs[_REG_SP]);
++#elif OS(FREEBSD) && CPU(ARM64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.mc_gpregs.gp_sp);
++#elif OS(NETBSD) && CPU(X86_64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.__gregs[_REG_RSP]);
++#elif OS(NETBSD) && (CPU(ARM) || CPU(ARM64))
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.__gregs[_REG_SP]);
++#elif OS(HAIKU) && CPU(X86_64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.rsp);
++#elif OS(QNX) && CPU(X86_64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.cpu.rsp);
++#elif OS(QNX) && CPU(ARM64)
++    return reinterpret_cast<void*>(ucontext->uc_mcontext.cpu.gpr[AARCH64_REG_SP]);
++#else
++    UNUSED_PARAM(ucontext);
++    return nullptr;
++#endif
++}
++#endif
++
+ void Thread::signalHandlerSuspendResume(int, siginfo_t*, void* ucontext)
+ {
+     // sigsuspend() below always sets errno to EINTR, and the interrupted code may be about to read its own.
+@@ -195,25 +233,34 @@ void Thread::signalHandlerSuspendResume(int, siginfo_t*, void* ucontext)
+     Thread* thread = targetThread.load();
+     clearSuspendResumeRequest();
+ 
+-    void* approximateStackPointer = currentStackPointer();
+-    if (!thread->m_stack.contains(approximateStackPointer)) {
+-        // This happens if we use an alternative signal stack.
+-        // 1. A user-defined signal handler is invoked with an alternative signal stack.
+-        // 2. In the middle of the execution of the handler, we attempt to suspend the target thread.
+-        // 3. A nested signal handler is executed.
+-        // 4. The stack pointer saved in the machine context will be pointing to the alternative signal stack.
+-        // In this case, we back off the suspension and retry a bit later.
++    // The registers are published only when the signal interrupted code on the thread's own stack.
++    // The interrupted stack pointer comes from the context: the handler's own stack pointer says
++    // nothing about it once the handler runs on an alternate signal stack. This handler is
++    // installed without SA_ONSTACK, but a runtime loaded later can add the flag to every handler
++    // it finds (the Go runtime does, in runtime.setsigstack), and then a thread that has an
++    // alternate stack (the main thread of Bun) never passed the old test of currentStackPointer(),
++    // so suspend() retried forever.
++#if HAVE(MACHINE_CONTEXT)
++    ucontext_t* userContext = static_cast<ucontext_t*>(ucontext);
++    void* interruptedSP = interruptedStackPointer(userContext);
++    void* stackPointerToCheck = interruptedSP ? interruptedSP : currentStackPointer();
++#else
++    void* stackPointerToCheck = currentStackPointer();
++#endif
++    if (!thread->m_stack.contains(stackPointerToCheck)) {
++        // The signal interrupted code on another stack: a signal handler on an alternate stack, or
++        // a stack that is not the thread's own. The registers would not describe this thread's
++        // stack. Back off: suspend() retries once the thread is back on its own stack.
+         thread->m_platformRegisters = nullptr;
+         globalSemaphoreForSuspendResume->post();
+         return;
+     }
+ 
+ #if HAVE(MACHINE_CONTEXT)
+-    ucontext_t* userContext = static_cast<ucontext_t*>(ucontext);
+     thread->m_platformRegisters = &registersFromUContext(userContext);
+ #else
+     UNUSED_PARAM(ucontext);
+-    PlatformRegisters platformRegisters { approximateStackPointer };
++    PlatformRegisters platformRegisters { stackPointerToCheck };
+     thread->m_platformRegisters = &platformRegisters;
+ #endif
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kushal khemka <kushalkhemka@Kushals-MacBook-Air.local>
+Date: Fri, 23 Oct 2026 01:04:09 +0530
+Subject: [PATCH] Heap: bytes allocated since the last collection, and whether
+ a collection is unfinished, for the embedder
+
+Bun's idle GC timer uses them to skip a collection that would find nothing new and to stop ticking while
+the program waits, without leaving a collection that needs the mutator at a safepoint unfinished.
+---
+ Source/JavaScriptCore/heap/Heap.h | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/Source/JavaScriptCore/heap/Heap.h b/Source/JavaScriptCore/heap/Heap.h
+index 9f04701d7e..f623142400 100644
+--- a/Source/JavaScriptCore/heap/Heap.h
++++ b/Source/JavaScriptCore/heap/Heap.h
+@@ -395,6 +395,17 @@ public:
+     size_t sizeAfterLastCollection() const { return m_sizeAfterLastCollect; }
+     // Everything the mutator has allocated (cells and reported extra memory), the current cycle included. Mutator thread only.
+     uint64_t totalBytesAllocated() const { return m_bytesAllocatedInPastCycles + m_nonOversizedBytesAllocatedThisCycle + m_oversizedBytesAllocatedThisCycle; }
++    // What the mutator has allocated since the last collection (eden or full) ended: 0 when a collection now would find
++    // nothing new. Counted per free list used up and per extra-memory report, so a few cells allocated from a free list
++    // handed out after the collection do not count yet. Mutator thread only.
++    size_t bytesAllocatedSinceLastCollection() const { return m_nonOversizedBytesAllocatedThisCycle + m_oversizedBytesAllocatedThisCycle; }
++    // Whether a collection has been requested and has not finished: queued, running, or waiting for the mutator to reach a
++    // safepoint (one that a parked mutator holding heap access does not reach until something wakes it).
++    bool hasUnfinishedCollection() const
++    {
++        Locker locker { *m_threadLock };
++        return m_lastServedTicket < m_lastGrantedTicket;
++    }
+     // How much the mutator may allocate before the heap collects by itself: what updateAllocationLimits() decided after the last
+     // collection. For an embedder that wants to say "this program is allocating a lot" in the heap's own terms and not in bytes
+     // per second of its own choosing. Mutator thread only.
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Fri, 23 Oct 2026 01:58:07 +0530
+Subject: [PATCH] AOT image: lay out the code of the functions a recorded run
+ ran first, in the order it ran them
+
+The image's code was in source order (module, then position in the text), so the
+functions a session runs were spread over all of the 35-48 MB of code. A page of code
+that is touched is resident, and on Linux the kernel also maps the pages around a fault
+that are in the page cache (fault-around, 64 KB): code used and code not used side by
+side both count in the process's RSS. Measured on GitHub's runners (Pi-Bolt 0.9.9, TUI
+start + 5 tool turns + a 20,000-character answer, pagemap): image code resident 25.9 MB
+(x64) / 20.4 MB (arm64), of which touched 11.7 / 8.6 MB.
+
+Now the modules' own code comes first, then the functions the order file's recorded run
+ran (LinkClass::Hot, bytecode.order's F lines), in its order, then the rest in source
+order as before. Placement only: the same code, at other addresses (the image's records
+and key table follow the code, as before).
+
+Measured (macOS M5, 15 interleaved runs, Pi 1.4.0 built from the same tree on the same
+runtime without and with this): TUI ready RSS 60.7 -> 55.2 MB, minor faults 4,712 ->
+4,363; headless peak RSS 70.4 -> 64.9 MB, minor faults 4,921 -> 4,565; instructions
+-1% (221.0 -> 219.0M ready, 299.7 -> 297.6M headless).
+---
+ Source/JavaScriptCore/runtime/CachedTypes.cpp | 26 +++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/Source/JavaScriptCore/runtime/CachedTypes.cpp b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+index 157c7a8691..ffaa0b0516 100644
+--- a/Source/JavaScriptCore/runtime/CachedTypes.cpp
++++ b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+@@ -1192,6 +1192,16 @@ public:
+         m_link->matchedHotRanks.ensureSize(hotFunctions.size());
+     }
+     unsigned namedHotFunctions() const { return m_link->namedHotFunctions; }
++    // Where the order file put a function that the recorded run ran (LinkClass::Hot): its rank there. Nothing for the others.
++    std::optional<uint64_t> hotRankOf(const UnlinkedFunctionExecutable& executable) const
++    {
++        if (!m_link)
++            return std::nullopt;
++        auto it = m_link->placements.find(&executable);
++        if (it == m_link->placements.end() || it->value.linkClass != LinkClass::Hot)
++            return std::nullopt;
++        return it->value.rank;
++    }
+     unsigned placedHotFunctions() const { return m_link->placedHotFunctions; }
+     unsigned functionsWithoutName() const { return m_link->functionsWithoutName; }
+     // The names are the embedder's, and only for as long as its add* call lasts.
+@@ -6324,6 +6334,9 @@ struct BytecodeLinkEncoder::Impl {
+             UnlinkedFunctionExecutable* executable { nullptr };
+         };
+         Vector<Job> jobs;
++        // The top bits of a function's rank (below): how soon its code comes. A module's own code has none.
++        constexpr uint64_t classOfHotCode = 1ull << 60;
++        constexpr uint64_t classOfColdCode = 2ull << 60;
+         for (unsigned index = 0; index < modules.size(); ++index) {
+             // The code of the module itself, which comes before its functions' as it runs before them.
+             if (auto* codeBlock = dynamicDowncast<UnlinkedCodeBlock>(modules[index].root.get()))
+@@ -6376,8 +6389,17 @@ struct BytecodeLinkEncoder::Impl {
+                 key.kind = static_cast<uint32_t>(function.key.kind) << 1 | isConstruct;
+                 if (!keys.insert({ key.module, key.start, key.kind }).second)
+                     continue;
+-                // In the order the modules are loaded in, and in a module in the order of the text.
+-                jobs.append({ key, static_cast<uint64_t>(function.module) << 34 | static_cast<uint64_t>(function.key.start) << 2 | static_cast<uint64_t>(isConstruct) | 2, codeBlock, function.module, function.executable });
++                // The code is laid out by rank. First the modules' own code (above), then the functions the order file's run ran, in the
++                // order it ran them, then the rest: in the order the modules are loaded in, and in a module in the order of the text.
++                // What a run uses is then on as few pages as can be: a page of code that is touched is resident, and on Linux the
++                // kernel maps the pages around it too (fault-around), so code used and code not used side by side costs the
++                // process both.
++                uint64_t rank = static_cast<uint64_t>(function.module) << 34 | static_cast<uint64_t>(function.key.start) << 2 | static_cast<uint64_t>(isConstruct) | 2;
++                if (auto hotRank = encoder.hotRankOf(*function.executable))
++                    rank = classOfHotCode | *hotRank << 2 | static_cast<uint64_t>(isConstruct) | 2;
++                else
++                    rank |= classOfColdCode;
++                jobs.append({ key, rank, codeBlock, function.module, function.executable });
+             }
+         }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Fri, 23 Oct 2026 02:25:51 +0530
+Subject: [PATCH] BytecodeLinkEncoder: name the functions the order file's run
+ ran, for the static heap's first blocks
+
+StaticHeap::build() makes the executables of the functions a recorded run touched
+(BUN_STATIC_HEAP_FUNCTIONS_FIRST, heap-functions.txt) side by side at the start of the
+cells. Those names are of where each function starts in its module's text, which any
+edit of the program shifts: Pi 1.4.0's list (trained on 53c041af6) matches 249 of its
+11,349 functions in a build of 0.9.9's tree on macOS and 1,412 on Linux, so the blocks
+were nearly empty. The order file's F lines are named by the functions' text and still
+match: Result::namesOfFunctionsRun gives the heap's names of the hot functions of the
+link (in the order file's order), for the embedder to add to the second tier.
+
+Measured (macOS M5, 15 interleaved runs, with the image's hot-first code on both sides):
+function cells in the first blocks 1,495 -> ~9,250; TUI ready RSS 55.19 -> 54.89 MB,
+minor faults 4,366 -> 4,348; headless unchanged (64.94 vs 65.00 MB).
+---
+ Source/JavaScriptCore/runtime/CachedTypes.cpp | 14 ++++++++++++++
+ Source/JavaScriptCore/runtime/CachedTypes.h   |  3 +++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/Source/JavaScriptCore/runtime/CachedTypes.cpp b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+index ffaa0b0516..a54c005e47 100644
+--- a/Source/JavaScriptCore/runtime/CachedTypes.cpp
++++ b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+@@ -7270,6 +7270,20 @@ auto BytecodeLinkEncoder::finish() -> Result
+     result.namedHotFunctions = encoder.namedHotFunctions();
+     result.placedHotFunctions = encoder.placedHotFunctions();
+     result.functionsWithoutName = encoder.functionsWithoutName();
++#if ENABLE(FTL_JIT)
++    {
++        // (A function's executable is named by its module's place among the modules, entryOffsetsOfModules below, plus one, and
++        // where its text starts: StaticHeap's nameOfFunction().)
++        Vector<std::pair<uint64_t, uint64_t>> run;
++        for (auto& function : m_impl->functionsToCompile) {
++            if (auto rank = encoder.hotRankOf(*function.executable))
++                run.append({ *rank, (static_cast<uint64_t>(function.module) + 1) << 32 | function.executable->unlinkedFunctionStart() });
++        }
++        std::ranges::sort(run);
++        for (auto& [rank, name] : run)
++            result.namesOfFunctionsRun.append(name);
++    }
++#endif
+     for (unsigned index = 0; index < m_impl->modules.size(); ++index) {
+         auto& module = m_impl->modules[index];
+         if (!module.isOfEngine)
+diff --git a/Source/JavaScriptCore/runtime/CachedTypes.h b/Source/JavaScriptCore/runtime/CachedTypes.h
+index e25ef778b7..1a26e37bfb 100644
+--- a/Source/JavaScriptCore/runtime/CachedTypes.h
++++ b/Source/JavaScriptCore/runtime/CachedTypes.h
+@@ -497,6 +497,9 @@ public:
+         unsigned namedHotFunctions { 0 }; // of Hints::hotFunctions, how many name a function of this link
+         unsigned placedHotFunctions { 0 }; // functions of this link that went to HOT
+         unsigned functionsWithoutName { 0 }; // functions with code that the names of their module, which has some, do not cover
++        // Hints::compileAheadOfTime: the functions the order file's recorded run ran (its hot functions that are functions of this
++        // link), in its order, by the names StaticHeap::build() gives their executables (StaticHeap::FunctionCell::function).
++        Vector<uint64_t> namesOfFunctionsRun;
+         std::array<uint32_t, numberOfRegions> regionEnds { };
+         // Hints::compileAheadOfTime: the code of every function of the link, from the static compiler (AOT::Image). It goes on a page
+         // boundary of the executable's file, and to registerAOTImage when the executable runs.
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Fri, 23 Oct 2026 08:11:54 +0530
+Subject: [PATCH] BytecodeLinkEncoder: also name the functions the modules' own
+ code makes, for the static heap's first blocks
+
+A module's top-level code makes a function object of every function it declares or
+assigns (Pi's bundle: some 6,000 at every start), and that reads the function's
+executables whether or not it is ever called. After the functions the order file's run
+ran, Result::namesOfFunctionsRun now lists those of the program's modules (not the
+engine's own), from their op_new_func* instructions.
+
+Measured (macOS M5, 15 interleaved runs, against the commit before): --version RSS
+24.92 -> 24.55 MB (minflt 1,967 -> 1,943), TUI ready 54.92 -> 54.83 MB, headless 64.89 ->
+64.66 MB; instructions unchanged.
+---
+ Source/JavaScriptCore/runtime/CachedTypes.cpp | 41 +++++++++++++++++++
+ Source/JavaScriptCore/runtime/CachedTypes.h   |  3 +-
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/Source/JavaScriptCore/runtime/CachedTypes.cpp b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+index a54c005e47..467d8f6c19 100644
+--- a/Source/JavaScriptCore/runtime/CachedTypes.cpp
++++ b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+@@ -7282,6 +7282,47 @@ auto BytecodeLinkEncoder::finish() -> Result
+         std::ranges::sort(run);
+         for (auto& [rank, name] : run)
+             result.namesOfFunctionsRun.append(name);
++        // Then the functions that a module's own code makes (its declarations, and what its statements assign): whenever the
++        // module is evaluated, which nearly all of a program's are at its start, it makes a function object of each, which reads its
++        // executables, whether or not the function is ever called.
++        for (unsigned index = 0; index < m_impl->modules.size(); ++index) {
++            auto* codeBlock = dynamicDowncast<UnlinkedCodeBlock>(m_impl->modules[index].root.get());
++            if (!codeBlock || m_impl->modules[index].isOfEngine)
++                continue;
++            for (const auto& instruction : codeBlock->instructions()) {
++                UnlinkedFunctionExecutable* made = nullptr;
++                switch (instruction->opcodeID()) {
++                case op_new_func:
++                    made = codeBlock->functionDecl(instruction->as<OpNewFunc>().m_functionDecl);
++                    break;
++                case op_new_func_exp:
++                    made = codeBlock->functionExpr(instruction->as<OpNewFuncExp>().m_functionDecl);
++                    break;
++                case op_new_generator_func:
++                    made = codeBlock->functionDecl(instruction->as<OpNewGeneratorFunc>().m_functionDecl);
++                    break;
++                case op_new_generator_func_exp:
++                    made = codeBlock->functionExpr(instruction->as<OpNewGeneratorFuncExp>().m_functionDecl);
++                    break;
++                case op_new_async_func:
++                    made = codeBlock->functionDecl(instruction->as<OpNewAsyncFunc>().m_functionDecl);
++                    break;
++                case op_new_async_func_exp:
++                    made = codeBlock->functionExpr(instruction->as<OpNewAsyncFuncExp>().m_functionDecl);
++                    break;
++                case op_new_async_generator_func:
++                    made = codeBlock->functionDecl(instruction->as<OpNewAsyncGeneratorFunc>().m_functionDecl);
++                    break;
++                case op_new_async_generator_func_exp:
++                    made = codeBlock->functionExpr(instruction->as<OpNewAsyncGeneratorFuncExp>().m_functionDecl);
++                    break;
++                default:
++                    break;
++                }
++                if (made)
++                    result.namesOfFunctionsRun.append((static_cast<uint64_t>(index) + 1) << 32 | made->unlinkedFunctionStart());
++            }
++        }
+     }
+ #endif
+     for (unsigned index = 0; index < m_impl->modules.size(); ++index) {
+diff --git a/Source/JavaScriptCore/runtime/CachedTypes.h b/Source/JavaScriptCore/runtime/CachedTypes.h
+index 1a26e37bfb..dbc77c1da6 100644
+--- a/Source/JavaScriptCore/runtime/CachedTypes.h
++++ b/Source/JavaScriptCore/runtime/CachedTypes.h
+@@ -498,7 +498,8 @@ public:
+         unsigned placedHotFunctions { 0 }; // functions of this link that went to HOT
+         unsigned functionsWithoutName { 0 }; // functions with code that the names of their module, which has some, do not cover
+         // Hints::compileAheadOfTime: the functions the order file's recorded run ran (its hot functions that are functions of this
+-        // link), in its order, by the names StaticHeap::build() gives their executables (StaticHeap::FunctionCell::function).
++        // link), in its order, then those that the modules' own code makes, by the names StaticHeap::build() gives their
++        // executables (StaticHeap::FunctionCell::function).
+         Vector<uint64_t> namesOfFunctionsRun;
+         std::array<uint32_t, numberOfRegions> regionEnds { };
+         // Hints::compileAheadOfTime: the code of every function of the link, from the static compiler (AOT::Image). It goes on a page
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Fri, 23 Oct 2026 19:07:03 +0530
+Subject: [PATCH] AOT image: functions with the same place in the order file
+ are laid out in text order
+
+Functions with the same text share a name, and so a place in the order
+file. Their code was laid out in the order the compile jobs were found in,
+which follows addresses: two builds of the same tree laid the code out
+differently, which the Windows release's check (the prebuilt heap the same
+from two builds, the runtime loaded at two addresses) caught. The order
+file's place now goes above the text order (module, start, construct), so
+every function's rank is unique and the layout is the same from build to
+build.
+---
+ Source/JavaScriptCore/runtime/CachedTypes.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/Source/JavaScriptCore/runtime/CachedTypes.cpp b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+index 467d8f6c19..61ebc19424 100644
+--- a/Source/JavaScriptCore/runtime/CachedTypes.cpp
++++ b/Source/JavaScriptCore/runtime/CachedTypes.cpp
+@@ -6395,8 +6395,14 @@ struct BytecodeLinkEncoder::Impl {
+                 // kernel maps the pages around it too (fault-around), so code used and code not used side by side costs the
+                 // process both.
+                 uint64_t rank = static_cast<uint64_t>(function.module) << 34 | static_cast<uint64_t>(function.key.start) << 2 | static_cast<uint64_t>(isConstruct) | 2;
+-                if (auto hotRank = encoder.hotRankOf(*function.executable))
+-                    rank = classOfHotCode | *hotRank << 2 | static_cast<uint64_t>(isConstruct) | 2;
++                // Functions with the same text share a name, and so a place in the order file: their order among themselves is
++                // their order in the text, so that the layout does not depend on the order the jobs were found in (which follows
++                // addresses, and differs from one build to the next). The order file's place goes above the text order, which
++                // takes the low 46 bits (a module below 4096).
++                constexpr unsigned hotRankShift = 46;
++                constexpr uint64_t maxHotRank = (1ull << (60 - hotRankShift)) - 1;
++                if (auto hotRank = encoder.hotRankOf(*function.executable); hotRank && function.module < (1u << (hotRankShift - 34)))
++                    rank = classOfHotCode | std::min<uint64_t>(*hotRank, maxHotRank) << hotRankShift | rank;
+                 else
+                     rank |= classOfColdCode;
+                 jobs.append({ key, rank, codeBlock, function.module, function.executable });
+-- 
+2.54.0 (Apple Git-157)
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Conway <dylan.conway567@gmail.com>
+Date: Sat, 24 Oct 2026 03:53:54 +0000
+Subject: [PATCH] [JSC] A completely full block that the allocator stumbles on
+ is recorded as allocated
+
+LocalAllocator::tryAllocateIn() can sweep a block that has no free cell. It
+gave the block up with unsweepWithNoNewlyAllocated(), which does not set the
+block's allocated bit. Sweeping to a free list discards the newlyAllocated
+bits, so afterwards neither bit says that the cells allocated since the last
+collection are live, and isLive() and forEachLiveCellOfSettledBlock() (the
+idle evacuation of sparse blocks and the census) took only the marked cells.
+
+didConsumeFreeList() sets the allocated bit, as when an allocator uses up a
+free list. unsweepWithNoNewlyAllocated() has no other caller and goes.
+
+(cherry picked from oven-sh/WebKit 60b049b7a18d, oven-sh/WebKit#892)
+---
+ Source/JavaScriptCore/heap/Heap.cpp           | 2 +-
+ Source/JavaScriptCore/heap/LocalAllocator.cpp | 4 +++-
+ Source/JavaScriptCore/heap/MarkedBlock.cpp    | 7 -------
+ Source/JavaScriptCore/heap/MarkedBlock.h      | 2 --
+ 4 files changed, 4 insertions(+), 11 deletions(-)
+
+diff --git a/Source/JavaScriptCore/heap/Heap.cpp b/Source/JavaScriptCore/heap/Heap.cpp
+index 69ead03..4cd7b22 100644
+--- a/Source/JavaScriptCore/heap/Heap.cpp
++++ b/Source/JavaScriptCore/heap/Heap.cpp
+@@ -1465,7 +1465,7 @@ SUPPRESS_ASAN static void forEachWordInSpanConservatively(void* begin, void* end
+ }
+ 
+ // The live cells of a block that no allocator is in the middle of (no valid newlyAllocated bits): all of them if the block
+-// was filled up since the last collection, otherwise the marked ones. This is MarkedBlock::Handle::isLive() outside of
++// is allocated, otherwise the marked ones. This is MarkedBlock::Handle::isLive() outside of
+ // marking, decided once per block instead of once per cell.
+ template<typename Func>
+ static void forEachLiveCellOfSettledBlock(MarkedBlock::Handle& handle, const Func& func)
+diff --git a/Source/JavaScriptCore/heap/LocalAllocator.cpp b/Source/JavaScriptCore/heap/LocalAllocator.cpp
+index 564d7a1..106555a 100644
+--- a/Source/JavaScriptCore/heap/LocalAllocator.cpp
++++ b/Source/JavaScriptCore/heap/LocalAllocator.cpp
+@@ -252,9 +252,11 @@ void* LocalAllocator::tryAllocateIn(MarkedBlock::Handle* block, size_t cellSize)
+     
+     // It's possible to stumble on a completely full block. Marking tries to retire these, but
+     // that algorithm is racy and may forget to do it sometimes.
++    // Sweeping to a free list discards the newlyAllocated bits, so the allocated bit has to
++    // record that every cell in this block is live.
+     if (m_freeList.allocationWillFail()) {
+         ASSERT(block->isFreeListed());
+-        block->unsweepWithNoNewlyAllocated();
++        block->didConsumeFreeList();
+         ASSERT(!block->isFreeListed());
+         ASSERT(!m_directory->isEmpty(block));
+         ASSERT(!m_directory->isCanAllocate(block));
+diff --git a/Source/JavaScriptCore/heap/MarkedBlock.cpp b/Source/JavaScriptCore/heap/MarkedBlock.cpp
+index 64c6806..962a423 100644
+--- a/Source/JavaScriptCore/heap/MarkedBlock.cpp
++++ b/Source/JavaScriptCore/heap/MarkedBlock.cpp
+@@ -117,13 +117,6 @@ MarkedBlock::Header::Header(VM& vm, Handle& handle)
+ 
+ MarkedBlock::Header::~Header() = default;
+ 
+-void MarkedBlock::Handle::unsweepWithNoNewlyAllocated()
+-{
+-    RELEASE_ASSERT(m_isFreeListed);
+-    m_isFreeListed = false;
+-    m_directory->didFinishUsingBlock(this);
+-}
+-
+ void MarkedBlock::Handle::stopAllocating(const FreeList& freeList, StopAllocatingMode mode)
+ {
+     Locker locker { blockHeader().m_lock };
+diff --git a/Source/JavaScriptCore/heap/MarkedBlock.h b/Source/JavaScriptCore/heap/MarkedBlock.h
+index 785bc51..f447eb2 100644
+--- a/Source/JavaScriptCore/heap/MarkedBlock.h
++++ b/Source/JavaScriptCore/heap/MarkedBlock.h
+@@ -159,8 +159,6 @@ public:
+         template<typename DestroyFunc>
+         void finishSweepKnowingHeapCellType(FreeList*, const DestroyFunc&);
+         
+-        void unsweepWithNoNewlyAllocated();
+-        
+         inline void shrink();
+         // Return interior OS pages that hold no live cell to the OS (after a sweep-only sweep); re-commit them
+         // before the block is handed to an allocator or freed. No-op when an OS page is not smaller than a block.
+-- 
+2.54.0 (Apple Git-157)
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Sun, 25 Oct 2026 08:48:56 +0000
+Subject: [PATCH] AOT: a method that strings and arrays both have is the
+ string's or the array's, as `this` is
+
+A call such as `x.includes(y)`, `x.indexOf(y)` or `x.slice(a, b)` on an `x` whose type the compiler
+does not know was made as a generic call. Graph::findBuiltinsCalled() takes a method for a built-in
+only when exactly one kind of receiver has a method of that name, and String.prototype and
+Array.prototype both have these. So the call read the method through the property cache and entered
+the host function through the native call trampoline.
+
+Now both are tried. For a string, the call is lowered as for a receiver known to be a string, and for
+an array as the realm makes it, as for a receiver known to be an array (lowerCallOfBuiltin(), with
+the same checks of `this` and of the arguments). For anything else (a String object, an array of a
+subclass, a typed array, an object with a method of its own) the call is made as before. The methods
+are the frozen intrinsics (useImmutableIntrinsics), as for a receiver of one kind.
+
+Instructions per call (AOT, JIT off, receiver alternating between strings and arrays): includes
+539 -> 353, indexOf 502 -> 354, slice 583 -> 460.
+
+Option useAOTBuiltinsOfStringOrArray (build time, default on).
+---
+ Source/JavaScriptCore/aot/AOTBuiltins.cpp     | 15 +++++++++++
+ Source/JavaScriptCore/aot/AOTBuiltins.h       |  3 +++
+ Source/JavaScriptCore/aot/AOTGraph.cpp        | 14 +++++++++-
+ Source/JavaScriptCore/aot/AOTGraph.h          |  2 ++
+ .../JavaScriptCore/aot/AOTLowerBuiltins.cpp   | 24 ++++++++++++++---
+ Source/JavaScriptCore/aot/AOTLowerCalls.cpp   | 27 +++++++++++++++++++
+ Source/JavaScriptCore/aot/AOTLowering.h       |  1 +
+ Source/JavaScriptCore/runtime/OptionsList.h   |  1 +
+ 8 files changed, 82 insertions(+), 5 deletions(-)
+
+diff --git a/Source/JavaScriptCore/aot/AOTBuiltins.cpp b/Source/JavaScriptCore/aot/AOTBuiltins.cpp
+index b0912a8..7cee018 100644
+--- a/Source/JavaScriptCore/aot/AOTBuiltins.cpp
++++ b/Source/JavaScriptCore/aot/AOTBuiltins.cpp
+@@ -338,6 +338,21 @@ Receiver receiverLikelyToHave(Type type, const StringImpl& name)
+     return found;
+ }
+ 
++bool isStringOrArrayLikelyToHave(Type type, const StringImpl& name)
++{
++    unsigned found = 0;
++    for (Receiver receiver : receiversThereAre) {
++        if (receiver == Receiver::Number || !mayBe(type, typeOf(receiver)))
++            continue;
++        if (builtinWithNumber(intrinsicFoundOn(receiver, name)) == Builtin::None)
++            continue;
++        if (receiver != Receiver::String && receiver != Receiver::Array)
++            return false;
++        ++found;
++    }
++    return found == 2;
++}
++
+ } } // namespace JSC::AOT
+ 
+ #endif // ENABLE(FTL_JIT)
+diff --git a/Source/JavaScriptCore/aot/AOTBuiltins.h b/Source/JavaScriptCore/aot/AOTBuiltins.h
+index 2c52c9f..5657400 100644
+--- a/Source/JavaScriptCore/aot/AOTBuiltins.h
++++ b/Source/JavaScriptCore/aot/AOTBuiltins.h
+@@ -98,6 +98,9 @@ Receiver receiverOfType(Type);
+ // Math.floor.
+ Receiver requiredReceiver(unsigned intrinsic);
+ Receiver receiverLikelyToHave(Type, const StringImpl& name);
++// Where receiverLikelyToHave() finds two, a string and an array (`includes`, `indexOf`, `slice`): the method is the one or the other, as `this` is
++// a string or an array as the realm makes them.
++bool isStringOrArrayLikelyToHave(Type, const StringImpl& name);
+ 
+ } } // namespace JSC::AOT
+ 
+diff --git a/Source/JavaScriptCore/aot/AOTGraph.cpp b/Source/JavaScriptCore/aot/AOTGraph.cpp
+index 3fd8029..e0aff7d 100644
+--- a/Source/JavaScriptCore/aot/AOTGraph.cpp
++++ b/Source/JavaScriptCore/aot/AOTGraph.cpp
+@@ -857,8 +857,20 @@ void Graph::findBuiltinsCalled()
+                     receiver = Receiver::Array;
+                 else if (Receiver hinted = tag ? static_cast<Receiver>(TypeTable::shared()->receiverHintOf(tag)) : Receiver::None; hinted != Receiver::None && hinted != Receiver::Number && mayBe(base->type, typeOf(hinted)))
+                     receiver = hinted;
+-                else if (!tag || !TypeTable::shared()->isShape(tag))
++                else if (!tag || !TypeTable::shared()->isShape(tag)) {
+                     receiver = receiverLikelyToHave(base->type, name);
++                    // A string or an array: the one or the other, whichever `this` turns out to be.
++                    if (receiver == Receiver::None && Options::useAOTBuiltinsOfStringOrArray() && isStringOrArrayLikelyToHave(base->type, name)) {
++                        unsigned number = intrinsicFoundOn(Receiver::String, name);
++                        unsigned other = intrinsicFoundOn(Receiver::Array, name);
++                        if (number && other && builtinWithNumber(number) != Builtin::None && builtinWithNumber(other) != Builtin::None) {
++                            node->builtinCalled = callee->builtinCalled = number;
++                            node->receiverOfBuiltin = callee->receiverOfBuiltin = static_cast<uint8_t>(Receiver::String);
++                            node->otherBuiltinCalled = callee->otherBuiltinCalled = other;
++                        }
++                        continue;
++                    }
++                }
+             }
+             if (receiver == Receiver::None)
+                 continue;
+diff --git a/Source/JavaScriptCore/aot/AOTGraph.h b/Source/JavaScriptCore/aot/AOTGraph.h
+index 43a9411..9287094 100644
+--- a/Source/JavaScriptCore/aot/AOTGraph.h
++++ b/Source/JavaScriptCore/aot/AOTGraph.h
+@@ -254,6 +254,8 @@ struct Node {
+     // Receiver (none means any receiver). The same fields are set on the read of the callee. See Graph::findBuiltinsCalled().
+     uint16_t builtinCalled { 0 };
+     uint8_t receiverOfBuiltin { 0 };
++    // And where the receiver may be either of two kinds (a string or an array): the built-in function for the other, Receiver::Array.
++    uint16_t otherBuiltinCalled { 0 };
+     bool structureIsChecked { false }; // For a property access guard: another guard has already checked the base's Structure.
+     bool slotIsPlain { false }; // For a property access guard: another guard has already checked SlotIsPlain.
+     bool calleeIsChecked { false };
+diff --git a/Source/JavaScriptCore/aot/AOTLowerBuiltins.cpp b/Source/JavaScriptCore/aot/AOTLowerBuiltins.cpp
+index 6e1211c..8f40f9d 100644
+--- a/Source/JavaScriptCore/aot/AOTLowerBuiltins.cpp
++++ b/Source/JavaScriptCore/aot/AOTLowerBuiltins.cpp
+@@ -103,24 +103,40 @@ LValue Lowering::isSuchAReceiver(Node* read, Node* baseNode, LValue base, Receiv
+ void Lowering::lowerReadOfBuiltin(Node* node, Node* baseNode)
+ {
+     unsigned number = std::exchange(node->builtinCalled, 0);
++    unsigned other = std::exchange(node->otherBuiltinCalled, 0);
++    LValue base = lowJSValue(baseNode);
+     LValue known = m_out.load64(m_instance, m_heaps.AOTInstance_intrinsics[number]);
+-    LValue isSuch = isSuchAReceiver(node, baseNode, lowJSValue(baseNode), static_cast<Receiver>(node->receiverOfBuiltin));
++    LValue isSuch = isSuchAReceiver(node, baseNode, base, static_cast<Receiver>(node->receiverOfBuiltin));
+     m_receiverChecks.set(node, isSuch);
++    // A string or an array (Graph::findBuiltinsCalled()): the array's method if it is not the one but the other. (Both checks are
++    // made here, where the call comes after them.)
++    LValue isOther = other ? isSuchAReceiver(node, baseNode, base, Receiver::Array) : nullptr;
++    LValue otherKnown = other ? m_out.load64(m_instance, m_heaps.AOTInstance_intrinsics[other]) : nullptr;
++    if (isOther)
++        m_otherReceiverChecks.set(node, isOther);
+     if (!isSuch)
+         setJSValue(node, known);
+     else {
+         LBasicBlock otherwise = m_out.newBlock();
+         LBasicBlock continuation = m_out.newBlock();
+-        ValueFromBlock quick = m_out.anchor(known);
++        Vector<ValueFromBlock, 3> values;
++        values.append(m_out.anchor(known));
+         m_out.branch(isSuch, unsure(continuation), unsure(otherwise));
+         m_out.appendTo(otherwise);
++        if (isOther) {
++            LBasicBlock neither = m_out.newBlock();
++            values.append(m_out.anchor(otherKnown));
++            m_out.branch(isOther, unsure(continuation), unsure(neither));
++            m_out.appendTo(neither);
++        }
+         lowerGetById(node);
+-        ValueFromBlock found = m_out.anchor(lowJSValue(node));
++        values.append(m_out.anchor(lowJSValue(node)));
+         m_out.jump(continuation);
+         m_out.appendTo(continuation);
+-        setJSValue(node, m_out.phi(Int64, quick, found));
++        setJSValue(node, m_out.phi(Int64, values));
+     }
+     node->builtinCalled = number;
++    node->otherBuiltinCalled = other;
+ }
+ 
+ // False: nothing has been done. Otherwise, if `afterwards` is left null, the call has been dealt with. If not, it has been if what it is made on and with is what it takes, with
+diff --git a/Source/JavaScriptCore/aot/AOTLowerCalls.cpp b/Source/JavaScriptCore/aot/AOTLowerCalls.cpp
+index 4c9b5bd..2bcd7fe 100644
+--- a/Source/JavaScriptCore/aot/AOTLowerCalls.cpp
++++ b/Source/JavaScriptCore/aot/AOTLowerCalls.cpp
+@@ -296,6 +296,27 @@ void Lowering::lowerCall(Node* node, VirtualRegister calleeRegister, unsigned ar
+         // (What comes after a call in tail position returns what it returned.)
+         mode = CallMode::Call;
+     }
++    // Or the array's, where `this` may be a string or an array (Graph::findBuiltinsCalled()): where the string's does not apply.
++    LBasicBlock afterOther = nullptr;
++    Vector<ValueFromBlock, 2> resultsOfOther;
++    if (node->otherBuiltinCalled && mode != CallMode::Construct) {
++        auto isArray = m_otherReceiverChecks.find(calleeNode);
++        auto isString = m_receiverChecks.find(calleeNode);
++        if (isArray != m_otherReceiverChecks.end() && isString != m_receiverChecks.end()) {
++            unsigned number = std::exchange(node->builtinCalled, node->otherBuiltinCalled);
++            uint8_t receiver = std::exchange(node->receiverOfBuiltin, static_cast<uint8_t>(Receiver::Array));
++            LValue stringCheck = std::exchange(isString->value, isArray->value);
++            bool handled = lowerCallOfBuiltin(node, calleeNode, argc, argv, arguments, hasResult, afterOther, resultsOfOther);
++            m_receiverChecks.find(calleeNode)->value = stringCheck;
++            node->builtinCalled = number;
++            node->receiverOfBuiltin = receiver;
++            if (handled) {
++                // (`this` is checked, so there is always the call to make where it is neither.)
++                RELEASE_ASSERT(afterOther);
++                mode = CallMode::Call;
++            }
++        }
++    }
+     // What the callee was found as says what it may well be.
+     StubIntrinsic intrinsic = StubIntrinsic::None;
+     if (mode != CallMode::Construct && calleeNode->isBytecode(op_get_by_id))
+@@ -310,6 +331,12 @@ void Lowering::lowerCall(Node* node, VirtualRegister calleeRegister, unsigned ar
+         mode = CallMode::Call;
+     }
+     LValue result = emitCall(node, callee, arguments, mode, intrinsic);
++    if (afterOther) {
++        resultsOfOther.append(m_out.anchor(result));
++        m_out.jump(afterOther);
++        m_out.appendTo(afterOther);
++        result = m_out.phi(Int64, resultsOfOther);
++    }
+     if (afterBuiltin) {
+         resultsOfBuiltin.append(m_out.anchor(result));
+         m_out.jump(afterBuiltin);
+diff --git a/Source/JavaScriptCore/aot/AOTLowering.h b/Source/JavaScriptCore/aot/AOTLowering.h
+index 17ad851..38fba80 100644
+--- a/Source/JavaScriptCore/aot/AOTLowering.h
++++ b/Source/JavaScriptCore/aot/AOTLowering.h
+@@ -431,6 +431,7 @@ private:
+     void lowerReadOfBuiltin(Node*, Node* baseNode);
+     bool lowerCallOfBuiltin(Node*, Node* calleeNode, unsigned argc, unsigned argv, const Arguments&, bool hasResult, LBasicBlock& afterwards, Vector<ValueFromBlock, 2>& results);
+     UncheckedKeyHashMap<Node*, LValue> m_receiverChecks; // Result of isSuchAReceiver(), keyed by the read of the callee.
++    UncheckedKeyHashMap<Node*, LValue> m_otherReceiverChecks; // The same for Node::otherBuiltinCalled: whether `this` is an array.
+ 
+     Graph& m_graph;
+ 
+diff --git a/Source/JavaScriptCore/runtime/OptionsList.h b/Source/JavaScriptCore/runtime/OptionsList.h
+index 812cfda..194482c 100644
+--- a/Source/JavaScriptCore/runtime/OptionsList.h
++++ b/Source/JavaScriptCore/runtime/OptionsList.h
+@@ -181,6 +181,7 @@ bool hasCapacityToUseLargeGigacage();
+     v(Bool, useAOTVariableNarrowing, true, Normal, "In the fast copy of a loop, a read of a closure or module variable is taken for what the program writes to it, behind a check (which leaves for the generic copy), rather than for that or the undefined or hole it starts as: `i < N` with a module constant N is then a compare of numbers."_s) \
+     v(Unsigned, maximumAOTMethodCandidates, 6, Normal, "In the fast copy of a loop, a method call whose name the program gives to up to this many functions is made part of the loop with a check for each, in turn; one that is none of them leaves for the generic copy, which makes the call. 1: only names given to one function (useAOTMethodInliningByName)."_s) \
+     v(Unsigned, maximumAOTMethodCandidatesBytecodeCost, 160, Normal, "The most bytecode the functions taken for one method call may have between them (maximumAOTMethodCandidates)."_s) \
++    v(Bool, useAOTBuiltinsOfStringOrArray, true, Normal, "A method call on what may be a string or an array, of a name both have a built-in method of (`includes`, `indexOf`, `slice`): the string's when `this` is a string, the array's when it is an array as the realm makes it, as for a receiver of one kind; otherwise the call is made. Build-time option."_s) \
+     v(Bool, useAOTMethodInliningByName, true, Normal, "A method call whose callee is not known (`base.name(...)`) is taken for the one function the program stores under that name, if there is exactly one, and inlined behind a check that the callee is that function; otherwise the call is made. For programs without a type table."_s) \
+     v(Unsigned, maximumAOTCandidateBytecodeSize, 262144, Normal, "The AOT compiler leaves a function whose bytecode is bigger than this many bytes to the other tiers: the back end's time and memory grow faster than the size (a module that is one big literal: minutes, tens of GB), and such a function is data, not a hot path. A program that goes without its bytecode (omitBytecodeFromStaticHeap) has no other tier, so its build stops with a message instead."_s) \
+     v(Unsigned, aotLoopSplittingPolicy, 3, Normal, "Which loops useAOTLoopSplitting applies to. 1: all. 2: loops that contain something the fast copy improves (arithmetic, indexed element accesses, a call it can elide). 3: loops that make no calls. 4: loops that satisfy both 2 and 3. 5: loops that make no calls, or that contain a call the fast copy elides or an indexed element access."_s) \
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yusuke Suzuki <ysuzuki@apple.com>
+Date: Thu, 15 Oct 2026 12:34:54 -0700
+Subject: [PATCH] [JSC] B3 foldPathConstants should treat a boolean branch
+ condition as 1 on the taken edge
+
+https://bugs.webkit.org/show_bug.cgi?id=327633 rdar://190084203
+
+Reviewed by Keith Miller.
+
+When you have a code like this,
+
+    x === 32 || x === 9 || ..
+
+the graph likes this is generated.
+
+    BB#0: (root)
+        Int32 @0 = ArgumentReg(x0)                 // x
+        Int32 @1 = Const32(36)
+        Int32 @2 = Equal(@0, @1)
+        Void  @3 = Branch(@2), Successors: Then:#1, Else:#2
+
+    BB#1: (firstTaken)  preds: #0
+        Void  @4 = Upsilon(@2, ^10)                // passes the compare itself into the Phi
+        Void  @5 = Jump, Successors: #4
+
+    BB#2: (secondCompare)  preds: #0
+        Int32 @6 = Const32(95)
+        Int32 @7 = Equal(@0, @6)
+        Void  @8 = Branch(@7), Successors: Then:#3, Else:#6
+
+    BB#3: (secondTaken)  preds: #2
+        Void  @9 = Upsilon(@7, ^10)
+        Void  @11 = Jump, Successors: #4
+
+    BB#4: (join)  preds: #1, #3
+        Int32 @10 = Phi                            // the merged "||" result
+        ...
+        Void  @15 = Branch(@10), Successors: Then:#5, Else:#6
+
+    BB#5: (matched)
+        ...
+
+    BB#6: (unmatched)  preds: #2, #4
+        Void  @17 = Return($5)
+
+In foldPathConstants, we can install 1 for taken path if the Branch's
+input returns bool (e.g. `===`). Then in the above case, @4 and @9 are
+replaced with Constant 1, then @10 will be folded into 1 since both are
+the same constant input, and @15 will become jump since input is always 1.
+
+Tests: Source/JavaScriptCore/b3/testb3_1.cpp
+       Source/JavaScriptCore/b3/testb3_5.cpp
+
+* Source/JavaScriptCore/b3/B3FoldPathConstants.cpp:
+* Source/JavaScriptCore/b3/testb3.h:
+* Source/JavaScriptCore/b3/testb3_1.cpp:
+(run):
+* Source/JavaScriptCore/b3/testb3_5.cpp:
+(testBranchOnPhiOfTakenComparesFoldPathConstant):
+
+Canonical link: https://commits.webkit.org/323859@main
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit a54d5f756c (WebKit 323859@main); test context adjusted.
+---
+ .../JavaScriptCore/b3/B3FoldPathConstants.cpp |  4 +-
+ Source/JavaScriptCore/b3/testb3.h             |  1 +
+ Source/JavaScriptCore/b3/testb3_1.cpp         |  1 +
+ Source/JavaScriptCore/b3/testb3_5.cpp         | 62 +++++++++++++++++++
+ 4 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/Source/JavaScriptCore/b3/B3FoldPathConstants.cpp b/Source/JavaScriptCore/b3/B3FoldPathConstants.cpp
+index 5d1f1191e6..ca8f536951 100644
+--- a/Source/JavaScriptCore/b3/B3FoldPathConstants.cpp
++++ b/Source/JavaScriptCore/b3/B3FoldPathConstants.cpp
+@@ -95,7 +95,9 @@ public:
+                     continue;
+                 addOverride(
+                     block, branch->child(0),
+-                    Override::nonZero(block->successorBlock(0)));
++                    branch->child(0)->returnsBool()
++                        ? Override::constant(block->successorBlock(0), 1)
++                        : Override::nonZero(block->successorBlock(0)));
+                 addOverride(
+                     block, branch->child(0),
+                     Override::constant(block->successorBlock(1), 0));
+diff --git a/Source/JavaScriptCore/b3/testb3.h b/Source/JavaScriptCore/b3/testb3.h
+index 69c66bab34..4414604a2c 100644
+--- a/Source/JavaScriptCore/b3/testb3.h
++++ b/Source/JavaScriptCore/b3/testb3.h
+@@ -1194,6 +1194,7 @@ void testSwitchSameCaseAsDefault();
+ void testSwitchChillDiv(unsigned degree, unsigned gap);
+ void testSwitchTargettingSameBlock();
+ void testSwitchTargettingSameBlockFoldPathConstant();
++void testBranchOnPhiOfTakenComparesFoldPathConstant();
+ void testSwitchSparseI64RangeOverflow();
+ void testTruncFold(int64_t value);
+ void testZExt32(int32_t value);
+diff --git a/Source/JavaScriptCore/b3/testb3_1.cpp b/Source/JavaScriptCore/b3/testb3_1.cpp
+index 811be2f5e6..96f014d746 100644
+--- a/Source/JavaScriptCore/b3/testb3_1.cpp
++++ b/Source/JavaScriptCore/b3/testb3_1.cpp
+@@ -917,6 +917,7 @@ void run(const TestConfig* config)
+ 
+     RUN(testSwitchTargettingSameBlock());
+     RUN(testSwitchTargettingSameBlockFoldPathConstant());
++    RUN(testBranchOnPhiOfTakenComparesFoldPathConstant());
+     RUN(testSwitchSparseI64RangeOverflow());
+ 
+     RUN(testTrunc(0));
+diff --git a/Source/JavaScriptCore/b3/testb3_5.cpp b/Source/JavaScriptCore/b3/testb3_5.cpp
+index a08f91de4d..b4b6a6c105 100644
+--- a/Source/JavaScriptCore/b3/testb3_5.cpp
++++ b/Source/JavaScriptCore/b3/testb3_5.cpp
+@@ -2910,6 +2910,68 @@ void testSwitchTargettingSameBlockFoldPathConstant()
+     }
+ }
+ 
++void testBranchOnPhiOfTakenComparesFoldPathConstant()
++{
++    // Models `if (x === 36 || x === 95)`: each compare's taken edge feeds the compare itself to a Phi
++    // that is branched on again.
++    Procedure proc;
++    BasicBlock* root = proc.addBlock();
++    BasicBlock* firstTaken = proc.addBlock();
++    BasicBlock* secondCompare = proc.addBlock();
++    BasicBlock* secondTaken = proc.addBlock();
++    BasicBlock* join = proc.addBlock();
++    BasicBlock* matched = proc.addBlock();
++    BasicBlock* unmatched = proc.addBlock();
++
++    auto arguments = cCallArgumentValues<int32_t>(proc, root);
++    Value* argument = arguments[0];
++    Value* firstEqual = root->appendNew<Value>(proc, Equal, Origin(), argument, root->appendNew<Const32Value>(proc, Origin(), 36));
++    root->setSuccessors(FrequentedBlock(firstTaken), FrequentedBlock(secondCompare));
++    root->appendNew<Value>(proc, Branch, Origin(), firstEqual);
++
++    Value* phi = join->appendNew<Value>(proc, Phi, Int32, Origin());
++
++    UpsilonValue* firstUpsilon = firstTaken->appendNew<UpsilonValue>(proc, Origin(), firstEqual);
++    firstUpsilon->setPhi(phi);
++    firstTaken->setSuccessors(FrequentedBlock(join));
++    firstTaken->appendNew<Value>(proc, Jump, Origin());
++
++    Value* secondEqual = secondCompare->appendNew<Value>(proc, Equal, Origin(), argument, secondCompare->appendNew<Const32Value>(proc, Origin(), 95));
++    secondCompare->setSuccessors(FrequentedBlock(secondTaken), FrequentedBlock(unmatched));
++    secondCompare->appendNew<Value>(proc, Branch, Origin(), secondEqual);
++
++    UpsilonValue* secondUpsilon = secondTaken->appendNew<UpsilonValue>(proc, Origin(), secondEqual);
++    secondUpsilon->setPhi(phi);
++    secondTaken->setSuccessors(FrequentedBlock(join));
++    secondTaken->appendNew<Value>(proc, Jump, Origin());
++
++    // Large enough that duplicateTails does not copy the join into its predecessors.
++    Value* incremented = join->appendNew<Value>(proc, Add, Origin(), argument, join->appendNew<Const32Value>(proc, Origin(), 1));
++    Value* squared = join->appendNew<Value>(proc, Mul, Origin(), incremented, incremented);
++    Value* result = join->appendNew<Value>(proc, Add, Origin(), squared, join->appendNew<Const32Value>(proc, Origin(), 7));
++    join->setSuccessors(FrequentedBlock(matched), FrequentedBlock(unmatched));
++    join->appendNew<Value>(proc, Branch, Origin(), phi);
++
++    matched->clearSuccessors();
++    matched->appendNew<Value>(proc, Return, Origin(), result);
++    unmatched->clearSuccessors();
++    unmatched->appendNew<Value>(proc, Return, Origin(), unmatched->appendNew<Const32Value>(proc, Origin(), 5));
++
++    auto code = compileProc(proc);
++
++    if (proc.optLevel() >= 2) {
++        if (isARM64())
++            checkDoesNotUseInstruction(*code, "cset");
++        if (isX86())
++            checkDoesNotUseInstruction(*code, "sete");
++    }
++
++    for (int32_t i : { 0, 35, 36, 37, 94, 95, 96, -36 }) {
++        int32_t expected = (i == 36 || i == 95) ? (i + 1) * (i + 1) + 7 : 5;
++        CHECK_EQ(invoke<int32_t>(*code, i), expected);
++    }
++}
++
+ void testSwitchSparseI64RangeOverflow()
+ {
+     static constexpr auto caseValues = WTF::toArray<int64_t>({
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yusuke Suzuki <ysuzuki@apple.com>
+Date: Tue, 20 Oct 2026 09:33:12 -0700
+Subject: [PATCH] [JSC] B3 ReduceStrength should not fold
+ Trunc(SShr(Shl(SExt32(x), c), c)) to x for a negative c
+
+https://bugs.webkit.org/show_bug.cgi?id=328174 rdar://2
+
+Reviewed by Tadeu Zagallo.
+
+Previously this conversion only checks constant is < 31. But when it is
+negative number, since it is masked with width of value (64 - 1 etc.),
+it can be larger than 31 still, but it passed. This patch fixes it by
+adding non-negative check.
+
+We also do this masking generally for shift operations.
+
+Tests: Source/JavaScriptCore/b3/testb3_1.cpp
+       Source/JavaScriptCore/b3/testb3_7.cpp
+
+* Source/JavaScriptCore/b3/B3ReduceStrength.cpp:
+* Source/JavaScriptCore/b3/testb3.h:
+* Source/JavaScriptCore/b3/testb3_1.cpp:
+(run):
+* Source/JavaScriptCore/b3/testb3_7.cpp:
+(testTruncSShrShlSExt32):
+
+Canonical link: https://commits.webkit.org/324247@main
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit df5a49f70d (WebKit 324247@main).
+---
+ Source/JavaScriptCore/b3/B3ReduceStrength.cpp | 41 +++++++++++++++++--
+ Source/JavaScriptCore/b3/testb3.h             |  1 +
+ Source/JavaScriptCore/b3/testb3_1.cpp         | 13 ++++++
+ Source/JavaScriptCore/b3/testb3_7.cpp         | 18 ++++++++
+ 4 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/Source/JavaScriptCore/b3/B3ReduceStrength.cpp b/Source/JavaScriptCore/b3/B3ReduceStrength.cpp
+index 452b0bc23d..89264119d0 100644
+--- a/Source/JavaScriptCore/b3/B3ReduceStrength.cpp
++++ b/Source/JavaScriptCore/b3/B3ReduceStrength.cpp
+@@ -366,6 +366,7 @@ public:
+     template<typename T>
+     IntRange NODELETE shl(int32_t shiftAmount)
+     {
++        shiftAmount &= static_cast<int32_t>(sizeof(T) * 8 - 1);
+         T newMin = static_cast<T>(m_min) << static_cast<T>(shiftAmount);
+         T newMax = static_cast<T>(m_max) << static_cast<T>(shiftAmount);
+ 
+@@ -394,6 +395,7 @@ public:
+     template<typename T>
+     IntRange NODELETE sShr(int32_t shiftAmount)
+     {
++        shiftAmount &= static_cast<int32_t>(sizeof(T) * 8 - 1);
+         T newMin = static_cast<T>(m_min) >> static_cast<T>(shiftAmount);
+         T newMax = static_cast<T>(m_max) >> static_cast<T>(shiftAmount);
+ 
+@@ -416,6 +418,8 @@ public:
+     template<typename T>
+     IntRange NODELETE zShr(int32_t shiftAmount)
+     {
++        shiftAmount &= static_cast<int32_t>(sizeof(T) * 8 - 1);
++
+         // This is an awkward corner case for all of the other logic.
+         if (!shiftAmount)
+             return *this;
+@@ -1876,6 +1880,8 @@ private:
+             break;
+ 
+         case Shl:
++            maskConstantShiftAmount();
++
+             // Turn this: Shl(constant1, constant2)
+             // Into this: constant1 << constant2
+             if (Value* constant = m_value->child(0)->shlConstant(m_proc, m_value->child(1))) {
+@@ -1900,6 +1906,8 @@ private:
+             break;
+ 
+         case SShr:
++            maskConstantShiftAmount();
++
+             // Turn this: SShr(constant1, constant2)
+             // Into this: constant1 >> constant2
+             if (Value* constant = m_value->child(0)->sShrConstant(m_proc, m_value->child(1))) {
+@@ -1976,6 +1984,8 @@ private:
+             break;
+ 
+         case ZShr:
++            maskConstantShiftAmount();
++
+             // Turn this: ZShr(constant1, constant2)
+             // Into this: (unsigned)constant1 >> constant2
+             if (Value* constant = m_value->child(0)->zShrConstant(m_proc, m_value->child(1))) {
+@@ -2046,6 +2056,8 @@ private:
+             break;
+ 
+         case RotR:
++            maskConstantShiftAmount();
++
+             // Turn this: RotR(constant1, constant2)
+             // Into this: (constant1 >> constant2) | (constant1 << sizeof(constant1) * 8 - constant2)
+             if (Value* constant = m_value->child(0)->rotRConstant(m_proc, m_value->child(1))) {
+@@ -2057,6 +2069,8 @@ private:
+             break;
+ 
+         case RotL:
++            maskConstantShiftAmount();
++
+             // Turn this: RotL(constant1, constant2)
+             // Into this: (constant1 << constant2) | (constant1 >> sizeof(constant1) * 8 - constant2)
+             if (Value* constant = m_value->child(0)->rotLConstant(m_proc, m_value->child(1))) {
+@@ -2460,13 +2474,18 @@ private:
+                 int32_t shiftAmountConstant = m_value->child(0)->child(1)->asInt32();
+                 auto sshrArg0 = m_value->child(0)->child(0);
+ 
+-                // Turn this: Trunc(SShr(Shl(SExt32(@a), $12), $12))
++                // Turn this: Trunc(SShr(Shl(SExt32(@a), $c), $c)) where (c & 63) <= 32
+                 // Into this: @a
++                // SExt32 makes the top 33 bits copies of the sign bit, so shifting out up to 32 of them
++                // and shifting back in loses nothing.
+                 if (sshrArg0->opcode() == Shl && sshrArg0->child(1)->hasInt32()
+-                    && sshrArg0->child(1)->asInt32() == shiftAmountConstant && shiftAmountConstant < 31
+                     && sshrArg0->child(0)->opcode() == SExt32) {
+-                    replaceWithIdentity(sshrArg0->child(0)->child(0));
+-                    break;
++                    unsigned shlAmount = sshrArg0->child(1)->asInt32() & 63;
++                    unsigned sshrAmount = shiftAmountConstant & 63;
++                    if (shlAmount == sshrAmount && sshrAmount <= 32) {
++                        replaceWithIdentity(sshrArg0->child(0)->child(0));
++                        break;
++                    }
+                 }
+ 
+                 // Shl(SExt32(@a), $12)
+@@ -4799,6 +4818,20 @@ private:
+         m_changed = true;
+     }
+ 
++    // Shifts and rotates use their amount modulo the operand width. Reducing a constant amount to
++    // that range up front lets the shift patterns compare and compute with it directly.
++    void maskConstantShiftAmount()
++    {
++        if (!m_value->child(1)->hasInt32())
++            return;
++        int32_t amount = m_value->child(1)->asInt32();
++        int32_t maskedAmount = amount & static_cast<int32_t>(sizeofType(m_value->type()) * 8 - 1);
++        if (amount == maskedAmount)
++            return;
++        m_value->child(1) = m_insertionSet.insert<Const32Value>(m_index, m_value->origin(), maskedAmount);
++        m_changed = true;
++    }
++
+     void handleShiftAmount()
+     {
+         // Shift anything by zero is identity.
+diff --git a/Source/JavaScriptCore/b3/testb3.h b/Source/JavaScriptCore/b3/testb3.h
+index 4414604a2c..c4e6496dd8 100644
+--- a/Source/JavaScriptCore/b3/testb3.h
++++ b/Source/JavaScriptCore/b3/testb3.h
+@@ -1463,6 +1463,7 @@ void testSShrCompare64(int64_t);
+ void testInt52RoundTripUnary(int32_t);
+ void testInt52RoundTripBinary();
+ void testTruncSShrAddUnalignedConstant();
++void testTruncSShrShlSExt32(int32_t);
+ 
+ void testMulHigh32();
+ void testMulHigh64();
+diff --git a/Source/JavaScriptCore/b3/testb3_1.cpp b/Source/JavaScriptCore/b3/testb3_1.cpp
+index 96f014d746..299763d87b 100644
+--- a/Source/JavaScriptCore/b3/testb3_1.cpp
++++ b/Source/JavaScriptCore/b3/testb3_1.cpp
+@@ -636,6 +636,19 @@ void run(const TestConfig* config)
+     RUN_UNARY(testInt52RoundTripUnary, int32Operands());
+     RUN(testInt52RoundTripBinary());
+     RUN(testTruncSShrAddUnalignedConstant());
++    RUN(testTruncSShrShlSExt32(-64));
++    RUN(testTruncSShrShlSExt32(-33));
++    RUN(testTruncSShrShlSExt32(-32));
++    RUN(testTruncSShrShlSExt32(-31));
++    RUN(testTruncSShrShlSExt32(-1));
++    RUN(testTruncSShrShlSExt32(0));
++    RUN(testTruncSShrShlSExt32(1));
++    RUN(testTruncSShrShlSExt32(12));
++    RUN(testTruncSShrShlSExt32(30));
++    RUN(testTruncSShrShlSExt32(31));
++    RUN(testTruncSShrShlSExt32(32));
++    RUN(testTruncSShrShlSExt32(63));
++    RUN(testTruncSShrShlSExt32(64));
+ 
+     RUN_UNARY(testCheckAddRemoveCheckWithSExt8, int8Operands());
+     RUN_UNARY(testCheckAddRemoveCheckWithSExt16, int16Operands());
+diff --git a/Source/JavaScriptCore/b3/testb3_7.cpp b/Source/JavaScriptCore/b3/testb3_7.cpp
+index 1789ff4ab2..be38314acc 100644
+--- a/Source/JavaScriptCore/b3/testb3_7.cpp
++++ b/Source/JavaScriptCore/b3/testb3_7.cpp
+@@ -3826,6 +3826,24 @@ void testTruncSShrAddUnalignedConstant()
+     CHECK_EQ(invoke<int32_t>(*code, static_cast<int64_t>(-2048)), static_cast<int32_t>((-2048LL + constant) >> 12));
+ }
+ 
++void testTruncSShrShlSExt32(int32_t amount)
++{
++    Procedure proc;
++    BasicBlock* root = proc.addBlock();
++    auto arguments = cCallArgumentValues<int32_t>(proc, root);
++    Value* extended = root->appendNew<Value>(proc, SExt32, Origin(), arguments[0]);
++    Value* shl = root->appendNew<Value>(proc, Shl, Origin(), extended, root->appendNew<Const32Value>(proc, Origin(), amount));
++    Value* sshr = root->appendNew<Value>(proc, SShr, Origin(), shl, root->appendNew<Const32Value>(proc, Origin(), amount));
++    root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(proc, Trunc, Origin(), sshr));
++    auto code = compileProc(proc);
++
++    unsigned maskedAmount = amount & 63;
++    for (auto operand : int32Operands()) {
++        int64_t shifted = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(operand.value)) << maskedAmount);
++        CHECK_EQ(invoke<int32_t>(*code, operand.value), static_cast<int32_t>(shifted >> maskedAmount));
++    }
++}
++
+ // Test XOR-and-rotate-right pattern matching for XAR instruction (SHA3).
+ // Pattern: VectorOr(VectorShl(VectorXor(a, b), shlConst), VectorShr(VectorXor(a, b), shrConst))
+ // Should be folded into a single XAR instruction on ARM64 with SHA3 support.
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yusuke Suzuki <ysuzuki@apple.com>
+Date: Fri, 25 Sep 2026 19:09:52 -0700
+Subject: [PATCH] [JSC] B3 specializeSelect must not clone Phis
+
+https://bugs.webkit.org/show_bug.cgi?id=325312 rdar://188290503
+
+Reviewed by Dan Hecht.
+
+B3 specializeSelect's job is like this.
+
+    Turn this:
+
+        @a = Select(@p, @x, 42)
+        @b = Add(@a, 35)
+        Check(@b)
+
+    into this:
+
+        Branch(@p, #truecase, #falsecase)
+
+      BB#truecase:
+        @b_truecase = Add(@x, 35)
+        Check(@b_truecase)
+        Upsilon(@x, ^a)
+        Upsilon(@b_truecase, ^b)
+        Jump(#continuation)
+
+      BB#falsecase:
+        @b_falsecase = Add(42, 35)
+        Check(@b_falsecase)
+        Upsilon(42, ^a)
+        Upsilon(@b_falsecase, ^b)
+        Jump(#continuation)
+
+      BB#continuation:
+        @a = Phi()
+        @b = Phi()
+
+We need to clone values between Select and Check. But this should not
+include `Phi` node. Let's see the example,
+
+    b@63 = Select(b@52, $7, $6)
+           Upsilon(b@63, ^11)
+    b@11 = Phi()
+    b@65 = BitAnd(b@63, $-562949953421310)
+    b@66 = NotEqual(b@65, $0)
+           Check(b@66, b@63:ColdAny, b@52:ColdAny, b@11:ColdAny)
+           Patchpoint(...) / CCall / Oops
+
+gets converted to,
+
+    BB#5:
+            Branch(b@52) -> #6, #7
+    BB#6:                                          ; true arm
+            Upsilon($7, ^63)
+            Upsilon($7, ^11)          ; correct: writes 7 into b@11's slot
+        b@64 = Phi()                  ; clone of b@11: its slot is never written -> garbage
+            Upsilon(b@64, ^11)        ; overwrites the 7 with the garbage
+        b@81 = BitAnd($7, $-562949953421310)
+            Upsilon(b@81, ^65)
+        b@85 = NotEqual(b@81, $0)
+            Upsilon(b@85, ^66)
+            Check(b@85, $7:ColdAny, b@52:ColdAny, b@64:ColdAny)   ; exit state for `v` = garbage
+            Jump #8
+    BB#7:                                          ; false arm, same shape with $6 and b@79
+            ...
+    BB#8:
+        b@63 = Phi()
+        b@11 = Phi()                  ; receives garbage from both arms
+        b@65 = Phi()
+        b@66 = Phi()
+            Patchpoint(b@63, ...) / Oops
+
+Then b@64 Phi is broken since no value is written into this slot.
+
+This patch fixes this issue by avoiding Phi cloning.
+
+Tests: JSTests/stress/b3-specialize-select-should-not-clone-phis.js
+       Source/JavaScriptCore/b3/testb3_1.cpp
+       Source/JavaScriptCore/b3/testb3_6.cpp
+
+* JSTests/stress/b3-specialize-select-should-not-clone-phis.js: Added.
+(f):
+* Source/JavaScriptCore/b3/B3SpecializeSelect.cpp:
+* Source/JavaScriptCore/b3/testb3.h:
+* Source/JavaScriptCore/b3/testb3_1.cpp:
+(run):
+* Source/JavaScriptCore/b3/testb3_6.cpp:
+(testCheckSelectWithPhiBeforeCheck):
+(testCheckSelectWithUpsilonBeforeCheck):
+
+Canonical link: https://commits.webkit.org/321956@main
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit 6dd325c7d0 (WebKit 321956@main). At the pin specializeSelect is still part of B3ReduceStrength.cpp; the same check is added to its cloneability loop.
+---
+ ...specialize-select-should-not-clone-phis.js |  21 ++++
+ Source/JavaScriptCore/b3/B3ReduceStrength.cpp |   8 ++
+ Source/JavaScriptCore/b3/testb3.h             |   2 +
+ Source/JavaScriptCore/b3/testb3_1.cpp         |   2 +
+ Source/JavaScriptCore/b3/testb3_6.cpp         | 103 ++++++++++++++++++
+ 5 files changed, 136 insertions(+)
+ create mode 100644 JSTests/stress/b3-specialize-select-should-not-clone-phis.js
+
+diff --git a/JSTests/stress/b3-specialize-select-should-not-clone-phis.js b/JSTests/stress/b3-specialize-select-should-not-clone-phis.js
+new file mode 100644
+index 0000000000..a31d3403c5
+--- /dev/null
++++ b/JSTests/stress/b3-specialize-select-should-not-clone-phis.js
+@@ -0,0 +1,21 @@
++//@ runDefault("--useConcurrentJIT=0", "--forceEagerCompilation=1")
++
++// B3's specializeSelect phase clones every value between a Select and the Check it feeds into
++// both arms of the branch it introduces, rewiring the clones by remapping their children. A Phi
++// cannot be rewired that way: its value comes from an Upsilon writing the Phi's local-state slot,
++// so the clone was an orphan Phi holding garbage, and an Upsilon then forwarded that garbage into
++// the original Phi. Here the Phi is the loop variable, so `v` became a bogus JSValue that
++// operationValueAddProfiled then dereferenced as a cell.
++function f(g) {
++    const b = !g;
++    let v = b;
++    for (; v < 100; v = v + 100)
++        b.x = 1;
++    return v;
++}
++
++for (let i = 0; i < 2000; i++) {
++    const result = f(f);
++    if (result !== 100)
++        throw new Error(`bad result at iteration ${i}: ${result}`);
++}
+diff --git a/Source/JavaScriptCore/b3/B3ReduceStrength.cpp b/Source/JavaScriptCore/b3/B3ReduceStrength.cpp
+index 89264119d0..1694e2e526 100644
+--- a/Source/JavaScriptCore/b3/B3ReduceStrength.cpp
++++ b/Source/JavaScriptCore/b3/B3ReduceStrength.cpp
+@@ -3322,6 +3322,13 @@ private:
+                     canClone = false;
+                     break;
+                 }
++                // A Phi reads a slot written by its Upsilons, not its children, so remapping children
++                // cannot rewire a clone of it: the clone would read a slot nothing writes. Cloning an
++                // Upsilon is fine, since each arm then writes the original Phi.
++                if (value->opcode() == Phi) {
++                    canClone = false;
++                    break;
++                }
+                 if (value == select)
+                     break;
+                 RELEASE_ASSERT(i); // Select should be found
+@@ -4385,6 +4392,7 @@ private:
+ 
+         auto cloneValue = [&] (Value* value) {
+             ASSERT(value != source);
++            ASSERT(value->opcode() != Phi);
+ 
+             for (unsigned i = 0; i < numCases; ++i) {
+                 Value* clone = m_proc.clone(value);
+diff --git a/Source/JavaScriptCore/b3/testb3.h b/Source/JavaScriptCore/b3/testb3.h
+index c4e6496dd8..58a4d6914a 100644
+--- a/Source/JavaScriptCore/b3/testb3.h
++++ b/Source/JavaScriptCore/b3/testb3.h
+@@ -664,6 +664,8 @@ void testCheckSelect();
+ void testCheckSelectCheckSelect();
+ void testCheckSelectAndCSE();
+ void testCheckSelectAndDeadCheckCSE();
++void testCheckSelectWithPhiBeforeCheck();
++void testCheckSelectWithUpsilonBeforeCheck();
+ void testPowDoubleByIntegerLoop(double xOperand, int32_t yOperand);
+ double b3Pow(double x, int y);
+ void testTruncOrHigh();
+diff --git a/Source/JavaScriptCore/b3/testb3_1.cpp b/Source/JavaScriptCore/b3/testb3_1.cpp
+index 299763d87b..11db48d0f7 100644
+--- a/Source/JavaScriptCore/b3/testb3_1.cpp
++++ b/Source/JavaScriptCore/b3/testb3_1.cpp
+@@ -1002,6 +1002,8 @@ void run(const TestConfig* config)
+     RUN(testCheckSelectCheckSelect());
+     RUN(testCheckSelectAndCSE());
+     RUN(testCheckSelectAndDeadCheckCSE());
++    RUN(testCheckSelectWithPhiBeforeCheck());
++    RUN(testCheckSelectWithUpsilonBeforeCheck());
+     RUN_BINARY(testPowDoubleByIntegerLoop, floatingPointOperands<double>(), int64Operands());
+ 
+     RUN(testTruncOrHigh());
+diff --git a/Source/JavaScriptCore/b3/testb3_6.cpp b/Source/JavaScriptCore/b3/testb3_6.cpp
+index 26312a3ea6..b25f42969b 100644
+--- a/Source/JavaScriptCore/b3/testb3_6.cpp
++++ b/Source/JavaScriptCore/b3/testb3_6.cpp
+@@ -1035,6 +1035,109 @@ void testCheckSelectAndDeadCheckCSE()
+     CHECK_EQ(invoke<intptr_t>(*code, 1, 0), 0);
+ }
+ 
++void testCheckSelectWithPhiBeforeCheck()
++{
++    // A Phi fed by an Upsilon in its own block, sitting between a specializable Select and the Check,
++    // as FTL emits for a value with a single incoming definition:
++    //
++    //   @sel = Select(arg0 & 0xff, -42, 35)
++    //          Upsilon(@sel, ^phi)
++    //   @phi = Phi()
++    //   @add = Add(@sel, 42)
++    //          Check(@add)
++    //          Return(@phi)
++    //
++    // A Phi takes its value from Upsilons rather than from its children, so it cannot be cloned into
++    // the arms of a specialized Select.
++    Procedure proc;
++    if (proc.optLevel() < 1)
++        return;
++    BasicBlock* root = proc.addBlock();
++    auto arguments = cCallArgumentValues<int32_t>(proc, root);
++
++    auto* constant = root->appendNew<ConstPtrValue>(proc, Origin(), 42);
++    auto* selectValue = root->appendNew<Value>(
++        proc, Select, Origin(),
++        root->appendNew<Value>(
++            proc, BitAnd, Origin(),
++            arguments[0],
++            root->appendNew<Const32Value>(proc, Origin(), 0xff)),
++        root->appendNew<ConstPtrValue>(proc, Origin(), -42),
++        root->appendNew<ConstPtrValue>(proc, Origin(), 35));
++    UpsilonValue* upsilon = root->appendNew<UpsilonValue>(proc, Origin(), selectValue);
++    Value* phi = root->appendNew<Value>(proc, Phi, pointerType(), Origin());
++    upsilon->setPhi(phi);
++    auto* addValue = root->appendNew<Value>(proc, Add, Origin(), selectValue, constant);
++
++    CheckValue* check = root->appendNew<CheckValue>(proc, Check, Origin(), addValue);
++    check->setGenerator(
++        [&] (CCallHelpers& jit, const StackmapGenerationParams&) {
++            AllowMacroScratchRegisterUsage allowScratch(jit);
++            jit.move(CCallHelpers::TrustedImm32(666), GPRInfo::returnValueGPR);
++            jit.emitFunctionEpilogue();
++            jit.ret();
++        });
++
++    root->appendNewControlValue(proc, Return, Origin(), phi);
++
++    auto code = compileProc(proc);
++    CHECK_EQ(invoke<intptr_t>(*code, true), -42);
++    CHECK_EQ(invoke<intptr_t>(*code, false), 666);
++}
++
++void testCheckSelectWithUpsilonBeforeCheck()
++{
++    // An Upsilon between a specializable Select and the Check, feeding a Phi in a later block:
++    //
++    //   root:
++    //     @sel = Select(arg0 & 0xff, -42, 35)
++    //            Upsilon(@sel, ^phi)
++    //     @add = Add(@sel, 42)
++    //            Check(@add)
++    //            Jump(#tail)
++    //   tail:
++    //     @phi = Phi()
++    //            Return(@phi)
++    //
++    // Specialization clones the Upsilon into both arms, each writing the same Phi.
++    Procedure proc;
++    if (proc.optLevel() < 1)
++        return;
++    BasicBlock* root = proc.addBlock();
++    BasicBlock* tail = proc.addBlock();
++    auto arguments = cCallArgumentValues<int32_t>(proc, root);
++
++    auto* constant = root->appendNew<ConstPtrValue>(proc, Origin(), 42);
++    auto* selectValue = root->appendNew<Value>(
++        proc, Select, Origin(),
++        root->appendNew<Value>(
++            proc, BitAnd, Origin(),
++            arguments[0],
++            root->appendNew<Const32Value>(proc, Origin(), 0xff)),
++        root->appendNew<ConstPtrValue>(proc, Origin(), -42),
++        root->appendNew<ConstPtrValue>(proc, Origin(), 35));
++    UpsilonValue* upsilon = root->appendNew<UpsilonValue>(proc, Origin(), selectValue);
++    auto* addValue = root->appendNew<Value>(proc, Add, Origin(), selectValue, constant);
++
++    CheckValue* check = root->appendNew<CheckValue>(proc, Check, Origin(), addValue);
++    check->setGenerator(
++        [&] (CCallHelpers& jit, const StackmapGenerationParams&) {
++            AllowMacroScratchRegisterUsage allowScratch(jit);
++            jit.move(CCallHelpers::TrustedImm32(666), GPRInfo::returnValueGPR);
++            jit.emitFunctionEpilogue();
++            jit.ret();
++        });
++    root->appendNewControlValue(proc, Jump, Origin(), FrequentedBlock(tail));
++
++    Value* phi = tail->appendNew<Value>(proc, Phi, pointerType(), Origin());
++    upsilon->setPhi(phi);
++    tail->appendNewControlValue(proc, Return, Origin(), phi);
++
++    auto code = compileProc(proc);
++    CHECK_EQ(invoke<intptr_t>(*code, true), -42);
++    CHECK_EQ(invoke<intptr_t>(*code, false), 666);
++}
++
+ double NODELETE b3Pow(double x, int y)
+ {
+     if (y < 0 || y > 1000)
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sosuke Suzuki <sosuke@bun.com>
+Date: Fri, 16 Oct 2026 00:37:23 -0700
+Subject: [PATCH] [JSC] Six-operand `MoveConditionallyTest64` should declare
+ its test operands as 64-bit
+
+https://bugs.webkit.org/show_bug.cgi?id=327768
+
+Reviewed by Yusuke Suzuki.
+
+The six-operand form of MoveConditionallyTest64 declared its two test operands
+as U:G:32, while the five-operand form declares them as U:G:64. On x86-64 the
+register allocator turns `Move %a, %b` into Move32 when every use of %b is
+32-bit, so a 64-bit value used only by this instruction lost its upper half,
+and Select picked the wrong arm when the low 32 bits were zero.
+
+    Move32 %rdi, %rax
+    MoveConditionallyTest64 NonZero, %rax, %rax, %rsi, %rdx, %rax
+
+ARM64 has the same declaration but generates correct code, since only x86-64
+narrows Move based on the use width, and spill slots are sized by the larger of
+the use and def widths.
+
+This patch declares them as U:G:64.
+
+Tests: JSTests/wasm/stress/omg-select-i64-test-high-bits.js
+       Source/JavaScriptCore/b3/testb3_1.cpp
+       Source/JavaScriptCore/b3/testb3_6.cpp
+
+* JSTests/wasm/stress/omg-select-i64-test-high-bits.js: Added.
+(m.call):
+* Source/JavaScriptCore/b3/air/AirOpcode.opcodes:
+* Source/JavaScriptCore/b3/testb3.h:
+* Source/JavaScriptCore/b3/testb3_1.cpp:
+(run):
+* Source/JavaScriptCore/b3/testb3_6.cpp:
+(testSelectTestHighBits):
+
+Canonical link: https://commits.webkit.org/323931@main
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit a1b4772be7.
+---
+ .../stress/omg-select-i64-test-high-bits.js   | 30 +++++++++++++++++++
+ .../JavaScriptCore/b3/air/AirOpcode.opcodes   |  2 +-
+ Source/JavaScriptCore/b3/testb3.h             |  1 +
+ Source/JavaScriptCore/b3/testb3_1.cpp         |  1 +
+ Source/JavaScriptCore/b3/testb3_6.cpp         | 21 +++++++++++++
+ 5 files changed, 54 insertions(+), 1 deletion(-)
+ create mode 100644 JSTests/wasm/stress/omg-select-i64-test-high-bits.js
+
+diff --git a/JSTests/wasm/stress/omg-select-i64-test-high-bits.js b/JSTests/wasm/stress/omg-select-i64-test-high-bits.js
+new file mode 100644
+index 0000000000..88c4e84fdc
+--- /dev/null
++++ b/JSTests/wasm/stress/omg-select-i64-test-high-bits.js
+@@ -0,0 +1,30 @@
++import { instantiate } from "../wabt-wrapper.js"
++import * as assert from "../assert.js"
++
++const wat = `
++(module
++    (import "m" "call" (func $call))
++    (func (export "eqz") (param $x i64) (param $a i64) (param $b i64) (result i64)
++        (call $call)
++        (select (local.get $a) (local.get $b) (i64.eqz (local.get $x))))
++    (func (export "and") (param $x i64) (param $y i64) (param $a i64) (param $b i64) (result i64)
++        (call $call)
++        (select (local.get $a) (local.get $b) (i64.eqz (i64.and (local.get $x) (local.get $y)))))
++)
++`;
++
++const instance = await instantiate(wat, { m: { call() { } } });
++const { eqz, and } = instance.exports;
++
++for (let i = 0; i < wasmTestLoopCount; ++i) {
++    assert.eq(eqz(0n, 1n, 2n), 1n);
++    assert.eq(eqz(42n, 1n, 2n), 2n);
++    assert.eq(eqz(0x100000000n, 1n, 2n), 2n);
++    assert.eq(eqz(-0x100000000n, 1n, 2n), 2n);
++
++    assert.eq(and(0n, -1n, 1n, 2n), 1n);
++    assert.eq(and(42n, -1n, 1n, 2n), 2n);
++    assert.eq(and(0x100000000n, -1n, 1n, 2n), 2n);
++    assert.eq(and(-1n, 0x100000000n, 1n, 2n), 2n);
++    assert.eq(and(0x100000000n, 0xffffffffn, 1n, 2n), 1n);
++}
+diff --git a/Source/JavaScriptCore/b3/air/AirOpcode.opcodes b/Source/JavaScriptCore/b3/air/AirOpcode.opcodes
+index 192cc3c535..1187b59c88 100644
+--- a/Source/JavaScriptCore/b3/air/AirOpcode.opcodes
++++ b/Source/JavaScriptCore/b3/air/AirOpcode.opcodes
+@@ -1719,7 +1719,7 @@ BranchNeg32 U:G:32, UZD:G:32 /branch
+     ResCond, Tmp, Tmp, Tmp, Tmp
+     x86_64: ResCond, Tmp, Imm, Tmp, Tmp
+ 
+-64: MoveConditionallyTest64 U:G:32, U:G:32, U:G:32, U:G:Ptr, U:G:Ptr, D:G:Ptr
++64: MoveConditionallyTest64 U:G:32, U:G:64, U:G:64, U:G:Ptr, U:G:Ptr, D:G:Ptr
+     ResCond, Tmp, Tmp, Tmp, Tmp, Tmp
+     x86_64: ResCond, Tmp, Imm, Tmp, Tmp, Tmp
+     arm64: ResCond, Tmp, Tmp, Tmp, ZeroReg, Tmp
+diff --git a/Source/JavaScriptCore/b3/testb3.h b/Source/JavaScriptCore/b3/testb3.h
+index 58a4d6914a..2a1cefa2d4 100644
+--- a/Source/JavaScriptCore/b3/testb3.h
++++ b/Source/JavaScriptCore/b3/testb3.h
+@@ -608,6 +608,7 @@ void testBitAndZeroShiftRightArgImmMask32();
+ void testBitAndZeroShiftRightArgImmMask64();
+ void testBasicSelect();
+ void testSelectTest();
++void testSelectTestHighBits();
+ void testAddWithLeftShift32();
+ void testAddWithRightShift32();
+ void testAddWithUnsignedRightShift32();
+diff --git a/Source/JavaScriptCore/b3/testb3_1.cpp b/Source/JavaScriptCore/b3/testb3_1.cpp
+index 11db48d0f7..12a93441ea 100644
+--- a/Source/JavaScriptCore/b3/testb3_1.cpp
++++ b/Source/JavaScriptCore/b3/testb3_1.cpp
+@@ -981,6 +981,7 @@ void run(const TestConfig* config)
+ 
+     RUN(testBasicSelect());
+     RUN(testSelectTest());
++    RUN(testSelectTestHighBits());
+     RUN(testSelectCompareDouble());
+     RUN_BINARY(testSelectCompareFloat, floatingPointOperands<float>(), floatingPointOperands<float>());
+     RUN_BINARY(testSelectCompareFloatToDouble, floatingPointOperands<float>(), floatingPointOperands<float>());
+diff --git a/Source/JavaScriptCore/b3/testb3_6.cpp b/Source/JavaScriptCore/b3/testb3_6.cpp
+index b25f42969b..57e987c8ea 100644
+--- a/Source/JavaScriptCore/b3/testb3_6.cpp
++++ b/Source/JavaScriptCore/b3/testb3_6.cpp
+@@ -95,6 +95,27 @@ void testSelectTest()
+     CHECK_EQ(invoke<intptr_t>(*code, 0, 642462, 32533), 32533);
+ }
+ 
++void testSelectTestHighBits()
++{
++    Procedure proc;
++    BasicBlock* root = proc.addBlock();
++    auto arguments = cCallArgumentValues<int64_t, int64_t, int64_t>(proc, root);
++
++    PatchpointValue* patchpoint = root->appendNew<PatchpointValue>(proc, Void, Origin());
++    patchpoint->clobberLate(RegisterSet(GPRInfo::argumentGPR0));
++    patchpoint->setGenerator([](CCallHelpers&, const StackmapGenerationParams&) { });
++
++    Value* select = root->appendNew<Value>(proc, Select, Origin(), arguments[0], arguments[1], arguments[2]);
++    root->clearSuccessors();
++    root->appendNew<Value>(proc, Return, Origin(), select);
++
++    auto code = compileProc(proc);
++    CHECK_EQ(invoke<int64_t>(*code, 42, 1, 2), 1);
++    CHECK_EQ(invoke<int64_t>(*code, 0x100000000ll, 1, 2), 1);
++    CHECK_EQ(invoke<int64_t>(*code, 0xffffffff00000000ull, 1, 2), 1);
++    CHECK_EQ(invoke<int64_t>(*code, 0, 1, 2), 2);
++}
++
+ void testSelectCompareDouble()
+ {
+     Procedure proc;
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yusuke Suzuki <ysuzuki@apple.com>
+Date: Thu, 15 Oct 2026 12:36:37 -0700
+Subject: [PATCH] [JSC] LLInt should not poll the JIT worklist on every
+ execution while a baseline compile is in flight
+
+https://bugs.webkit.org/show_bug.cgi?id=327603 rdar://190060754
+
+Reviewed by Vassili Bykov.
+
+When LLInt execution counter crossed the threshold and enqueueing
+Baseline JIT compilation, we keep this counter crossed. As a result, we
+end up running this slow path every time until Baseline JIT code is
+installed. If Baseline JIT code takes long time to be compiled, it makes
+LLInt much slower.
+We follow to what DFG is doing for Baseline JIT. We reset the counter,
+and we make it fired when Baseline JIT code is installed.
+
+* Source/JavaScriptCore/bytecode/CodeBlock.cpp:
+(JSC::CodeBlock::checkIfJITThresholdReached):
+* Source/JavaScriptCore/bytecode/CodeBlock.h:
+(JSC::CodeBlock::checkIfJITThresholdReached): Deleted.
+* Source/JavaScriptCore/dfg/DFGPlan.h:
+* Source/JavaScriptCore/jit/BaselineJITPlan.cpp:
+(JSC::BaselineJITPlan::notifyReady):
+(JSC::BaselineJITPlan::finalize):
+* Source/JavaScriptCore/jit/BaselineJITPlan.h:
+* Source/JavaScriptCore/llint/LLIntSlowPaths.cpp:
+(JSC::LLInt::jitCompileAndSetHeuristics):
+
+Canonical link: https://commits.webkit.org/323860@main
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit ad96437625 (WebKit 323860@main). The pin's checkIfJITThresholdReached() keeps its startup JIT deferral scale, and the pin enqueues Baseline plans through g_compilerHooks.
+---
+ Source/JavaScriptCore/bytecode/CodeBlock.cpp  | 11 ++++++
+ Source/JavaScriptCore/bytecode/CodeBlock.h    |  5 +--
+ Source/JavaScriptCore/dfg/DFGPlan.h           |  4 +--
+ Source/JavaScriptCore/jit/BaselineJITPlan.cpp |  9 ++++-
+ Source/JavaScriptCore/jit/BaselineJITPlan.h   |  3 +-
+ .../JavaScriptCore/llint/LLIntSlowPaths.cpp   | 35 +++++++++++++------
+ 6 files changed, 48 insertions(+), 19 deletions(-)
+
+diff --git a/Source/JavaScriptCore/bytecode/CodeBlock.cpp b/Source/JavaScriptCore/bytecode/CodeBlock.cpp
+index b07369e6ec..15511bbff0 100644
+--- a/Source/JavaScriptCore/bytecode/CodeBlock.cpp
++++ b/Source/JavaScriptCore/bytecode/CodeBlock.cpp
+@@ -4343,6 +4343,17 @@ std::optional<BytecodeIndex> CodeBlock::bytecodeIndexFromCallSiteIndex(CallSiteI
+     return bytecodeIndex;
+ }
+ 
++bool CodeBlock::checkIfJITThresholdReached()
++{
++#if ENABLE(JIT)
++    if (JITWorklist* worklist = JITWorklist::existingGlobalWorklistOrNull()) {
++        if (worklist->compilationState(*m_vm, JITCompilationKey(m_unlinkedCode.get(), JITCompilationMode::Baseline)) == JITWorklist::Compiled)
++            return true;
++    }
++#endif
++    return m_unlinkedCode->llintExecuteCounter().checkIfThresholdCrossedAndSet(this, jitType() == JITType::BaselineJIT ? 1 : vm().startupJITDeferralScale());
++}
++
+ void CodeBlock::jitSoon()
+ {
+     m_unlinkedCode->llintExecuteCounter().setNewThreshold(unlinkedCodeBlock()->thresholdForJIT(Options::thresholdForJITSoon()), this);
+diff --git a/Source/JavaScriptCore/bytecode/CodeBlock.h b/Source/JavaScriptCore/bytecode/CodeBlock.h
+index a4c3690397..77cc1c679d 100644
+--- a/Source/JavaScriptCore/bytecode/CodeBlock.h
++++ b/Source/JavaScriptCore/bytecode/CodeBlock.h
+@@ -653,10 +653,7 @@ public:
+     // Functions for controlling when JITting kicks in, in a mixed mode
+     // execution world.
+ 
+-    bool checkIfJITThresholdReached()
+-    {
+-        return m_unlinkedCode->llintExecuteCounter().checkIfThresholdCrossedAndSet(this, jitType() == JITType::BaselineJIT ? 1 : vm().startupJITDeferralScale());
+-    }
++    bool checkIfJITThresholdReached();
+ 
+     void dontJITAnytimeSoon()
+     {
+diff --git a/Source/JavaScriptCore/dfg/DFGPlan.h b/Source/JavaScriptCore/dfg/DFGPlan.h
+index 4ee1ffdfd6..bd06898bb8 100644
+--- a/Source/JavaScriptCore/dfg/DFGPlan.h
++++ b/Source/JavaScriptCore/dfg/DFGPlan.h
+@@ -65,7 +65,7 @@ public:
+ 
+     size_t codeSize() const final;
+     void reconcileWeakReferencesAtGCEnd() final;
+-    CompilationResult finalize() override;
++    CompilationResult finalize() final;
+ 
+     void notifyReady() final;
+     void cancel() final;
+@@ -106,7 +106,7 @@ public:
+     std::unique_ptr<JITData> tryFinalizeJITData(const DFG::JITCode&);
+ 
+ private:
+-    CompilationPath compileInThreadImpl() override;
++    CompilationPath compileInThreadImpl() final;
+     void finalizeInThread(Ref<JSC::JITCode>);
+     
+     bool isStillValidCodeBlock();
+diff --git a/Source/JavaScriptCore/jit/BaselineJITPlan.cpp b/Source/JavaScriptCore/jit/BaselineJITPlan.cpp
+index 3f709e6de9..66d5796006 100644
+--- a/Source/JavaScriptCore/jit/BaselineJITPlan.cpp
++++ b/Source/JavaScriptCore/jit/BaselineJITPlan.cpp
+@@ -84,6 +84,12 @@ size_t BaselineJITPlan::codeSize() const
+     return 0;
+ }
+ 
++void BaselineJITPlan::notifyReady()
++{
++    Base::notifyReady();
++    m_codeBlock->unlinkedCodeBlock()->llintExecuteCounter().forceSlowPathConcurrently();
++}
++
+ bool BaselineJITPlan::isKnownToBeLiveAfterGC()
+ {
+     // If stage is not JITPlanStage::Canceled, we should keep this alive and mark underlying CodeBlock anyway.
+@@ -112,7 +118,8 @@ CompilationResult BaselineJITPlan::finalize()
+         WTF::crossModifyingCodeFence();
+         dataLogLnIf(Options::verboseOSR(), "    JIT compilation successful.");
+         m_codeBlock->ownerExecutable()->installCode(m_codeBlock);
+-        m_codeBlock->jitSoon();
++        // Frames still in LLInt (entered before the install, or arriving via OSR exit) should switch at their next check.
++        m_codeBlock->jitNextInvocation();
+         break;
+     default:
+         RELEASE_ASSERT_NOT_REACHED();
+diff --git a/Source/JavaScriptCore/jit/BaselineJITPlan.h b/Source/JavaScriptCore/jit/BaselineJITPlan.h
+index 2430b2b0d8..4922f5c3af 100644
+--- a/Source/JavaScriptCore/jit/BaselineJITPlan.h
++++ b/Source/JavaScriptCore/jit/BaselineJITPlan.h
+@@ -43,7 +43,8 @@ public:
+ 
+     CompilationPath compileInThreadImpl() final;
+     size_t codeSize() const final;
+-    CompilationResult finalize() override;
++    void notifyReady() final;
++    CompilationResult finalize() final;
+ 
+     CompilationPath compileSync(JITCompilationEffort);
+ 
+diff --git a/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp b/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp
+index 6405ce4476..bfe3df838f 100644
+--- a/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp
++++ b/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp
+@@ -383,14 +383,18 @@ static inline bool jitCompileAndSetHeuristics(VM& vm, CodeBlock* codeBlock)
+     DeferGCForAWhile deferGC(vm); // My callers don't set top callframe, so we don't want to GC here at all.
+     ASSERT(Options::useJIT());
+ 
+-    if (codeBlock->jitType() != JITType::BaselineJIT) {
+-        if (RefPtr<BaselineJITCode> baselineRef = codeBlock->unlinkedCodeBlock()->m_unlinkedBaselineCode) {
+-            codeBlock->setupWithUnlinkedBaselineCode(baselineRef.releaseNonNull());
+-            codeBlock->ownerExecutable()->installCode(codeBlock);
+-            codeBlock->jitNextInvocation();
+-            return true;
+-        }
+-    }
++    auto installSharedBaselineCode = [&] {
++        RefPtr<BaselineJITCode> baselineRef = codeBlock->unlinkedCodeBlock()->m_unlinkedBaselineCode;
++        if (!baselineRef)
++            return false;
++        codeBlock->setupWithUnlinkedBaselineCode(baselineRef.releaseNonNull());
++        codeBlock->ownerExecutable()->installCode(codeBlock);
++        codeBlock->jitNextInvocation();
++        return true;
++    };
++
++    if (codeBlock->jitType() != JITType::BaselineJIT && installSharedBaselineCode())
++        return true;
+ 
+     if (!codeBlock->checkIfJITThresholdReached()) {
+         CODEBLOCK_LOG_EVENT(codeBlock, "delayJITCompile", ("threshold not reached, counter = ", codeBlock->llintExecuteCounter()));
+@@ -398,19 +402,28 @@ static inline bool jitCompileAndSetHeuristics(VM& vm, CodeBlock* codeBlock)
+         return false;
+     }
+ 
++    // Must precede the worklist query so that a plan becoming ready afterwards can still force the slow path. finalize() overrides it.
++    codeBlock->jitSoon();
++
+     JITWorklist::State worklistState = JITWorklist::ensureGlobalWorklist().completeAllReadyPlansForVM(vm, JITCompilationKey(codeBlock->unlinkedCodeBlock(), JITCompilationMode::Baseline));
+ 
+     if (codeBlock->jitType() == JITType::BaselineJIT) {
+         dataLogLnIf(Options::verboseOSR(), "    Code was already compiled.");
+-        codeBlock->jitSoon();
++        codeBlock->jitNextInvocation();
+         return true;
+     }
+ 
+-    if (worklistState == JITWorklist::NotKnown) {
++    switch (worklistState) {
++    case JITWorklist::NotKnown:
+         g_compilerHooks.enqueueBaselinePlan(codeBlock);
+         return codeBlock->jitType() == JITType::BaselineJIT;
++    case JITWorklist::Compiled:
++        // Either our compile failed, or the plan belonged to another CodeBlock sharing this UnlinkedCodeBlock.
++        return installSharedBaselineCode();
++    case JITWorklist::Compiling:
++        return false;
+     }
+-
++    RELEASE_ASSERT_NOT_REACHED();
+     return false;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Conway <dylan.conway567@gmail.com>
+Date: Mon, 5 Oct 2026 23:54:39 -0700
+Subject: [PATCH] [JSC] A catch OSR entrypoint needs a sample of every operand
+ (#772)
+
+* [JSC] A catch OSR entrypoint needs a sample of every operand
+
+The DFG takes a SpecNone prediction for code that never ran. getPrediction() puts a
+ForceOSRExit in front of such a node, and later phases rely on that: ArrayMode::refine()
+keeps a Double array mode for a value without a prediction, and FixupPhase turns a
+DoubleRepUse edge to a node that does not predict a number into
+DoubleRep(NotCellNorBigIntUse), which is ToNumber and not a check.
+
+op_catch made an entrypoint wherever its value-profile buffer existed and gave each
+ExtractCatchLocal / SetArgumentDefinitely whatever the buffer predicted, SpecNone
+included. That operand is reachable. Where the rest of the function made it a double,
+a local or an argument that held null, true, undefined or false when the exception was
+caught went on as 0, 1, NaN or 0:
+
+    function f(record, bad) {
+        const t = record.p;              // a double on the hot path
+        try { risky(bad); } catch { }
+        return JSON.stringify({ t });    // {"t":0} for record.p === null
+    }
+
+There were two ways to such an operand.
+
+1. Options::useLazyCatchLiveness() creates the buffer at the first DFG threshold, apart
+   from an execution of the catch. If the catch does not run again during the one
+   warm-up it is given, the buffer has no sample at all. DFG::compile() also created
+   buffers right before the parse so that the parser would make an entrypoint from them.
+
+2. With or without the option: an empty bucket means "no sample", and profiling stored
+   each operand as it was. An operand that held the empty value (a local in its TDZ, the
+   completion value of an enclosing finally, |this| before super()) left no sample and
+   erased the one waiting in the bucket. A handler that had run with doubles could end up
+   with SpecNone for them.
+
+ValueProfileAndVirtualRegister::sample() now merges SpecEmpty into the prediction for the
+empty value and leaves the bucket alone, so one pass over the buffer gives every operand a
+prediction. The parser computes the predictions first and makes the entrypoint only if
+none is SpecNone; otherwise the catch is treated like one that has yet to execute. That
+also covers a compiler thread that reads a buffer the mutator is still filling for the
+first time. A try/catch inside a try/finally always has an empty operand, and keeps its
+entrypoint because that operand now predicts Empty.
+
+DFG::compile() no longer creates buffers: one created there cannot have a sample for the
+plan it was created for. operationOptimize still creates them and delays the tier-up.
+
+* JSTests/stress/catch-osr-entry-operand-without-sample.js: Added.
+* Source/JavaScriptCore/bytecode/CodeBlock.h:
+* Source/JavaScriptCore/bytecode/ValueProfile.h:
+(JSC::ValueProfileAndVirtualRegister::sample):
+* Source/JavaScriptCore/dfg/DFGByteCodeParser.cpp:
+(JSC::DFG::ByteCodeParser::parseBlock):
+* Source/JavaScriptCore/dfg/DFGDriver.cpp:
+(JSC::DFG::compileImpl):
+* Source/JavaScriptCore/jit/JITOperations.cpp:
+* Source/JavaScriptCore/llint/LLIntSlowPaths.cpp:
+
+* Test that sample() keeps an entrypoint, and make the test of the values stricter
+
+No change in behavior.
+
+JSTests/stress/catch-osr-entry-is-made.js asks the handler of a try/catch inside a
+try/finally whether it ever runs in optimized code. It fails if sample() stores the empty
+value in the bucket again: the completion value of the finally then has no prediction and
+the parser makes no entrypoint. The values stay right in that case, so no test noticed.
+
+catch-osr-entry-operand-without-sample.js:
+
+- Every shape returns a string, so that one exact answer is accepted.
+- sampledWhileEmpty runs its handler with a double once instead of ten times. With
+  --thresholdForJITAfterWarmUp=100, which every no-cjit configuration of the harness passes,
+  the Baseline plan started during those ten calls and merged the double into the
+  prediction, so that with the option off the case passed on an engine without the fix.
+- Its comment said that t is in its TDZ in each sample that reaches the prediction, which
+  is what the fix changes.
+- It is in the style of its neighbours.
+
+The comment in the parser also names the buffer that the mutator is still filling.
+
+* JSTests/stress/catch-osr-entry-is-made.js: Added.
+* JSTests/stress/catch-osr-entry-operand-without-sample.js:
+* Source/JavaScriptCore/bytecode/CodeBlock.h:
+* Source/JavaScriptCore/dfg/DFGByteCodeParser.cpp:
+(JSC::DFG::ByteCodeParser::parseBlock):
+
+* sample() sets a flag for the empty value instead of writing the prediction
+
+sample() merged SpecEmpty into m_prediction on the mutator, with a plain load, or and store.
+computeUpdatedPrediction() does the same on a compiler thread after it has cleared the
+bucket, so one of the two merges could overwrite the other: either the sample from the
+bucket or SpecEmpty was lost. The values stay right, since a prediction only chooses which
+checks are made. The cost was a narrower prediction than the samples support.
+
+The empty value now follows the protocol of the bucket: the mutator only stores, into
+m_sawEmptyValue, and whoever updates the prediction merges SpecEmpty for it. The flag is
+never cleared, so SpecEmpty cannot be lost. The two places that update the prediction of a
+catch profile, the parser and CodeBlock::updateAllNonLazyValueProfilePredictionsAndCountLiveness(),
+both take a ValueProfileAndVirtualRegister&. The struct stays 24 bytes.
+
+* Source/JavaScriptCore/bytecode/ValueProfile.h:
+(JSC::ValueProfileAndVirtualRegister::sample):
+(JSC::ValueProfileAndVirtualRegister::computeUpdatedPrediction):
+
+* Revert "sample() sets a flag for the empty value instead of writing the prediction"
+
+This reverts commit 7a52d8f2138ee10771c550efdd2adc3f5efb472a.
+
+It took one writer of m_prediction away and left the race. The mutator, the Baseline plan,
+the concurrent markers and the DFG / FTL parser all still merge into that word with a plain
+load, or and store, through computeUpdatedPrediction(), and the flag was itself a plain
+bool written on one thread and read on others. It also hid a non-virtual method of the base
+class. A lost merge costs a narrower prediction, which only chooses which checks are made.
+
+* Source/JavaScriptCore/bytecode/ValueProfile.h:
+(JSC::ValueProfileAndVirtualRegister::sample):
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit f590e0d0fe.
+---
+ JSTests/stress/catch-osr-entry-is-made.js     | 35 +++++++
+ .../catch-osr-entry-operand-without-sample.js | 98 +++++++++++++++++++
+ Source/JavaScriptCore/bytecode/CodeBlock.h    |  2 +-
+ Source/JavaScriptCore/bytecode/ValueProfile.h |  9 ++
+ .../JavaScriptCore/dfg/DFGByteCodeParser.cpp  | 16 ++-
+ Source/JavaScriptCore/dfg/DFGDriver.cpp       |  2 -
+ Source/JavaScriptCore/jit/JITOperations.cpp   |  2 +-
+ .../JavaScriptCore/llint/LLIntSlowPaths.cpp   |  2 +-
+ 8 files changed, 157 insertions(+), 9 deletions(-)
+ create mode 100644 JSTests/stress/catch-osr-entry-is-made.js
+ create mode 100644 JSTests/stress/catch-osr-entry-operand-without-sample.js
+
+diff --git a/JSTests/stress/catch-osr-entry-is-made.js b/JSTests/stress/catch-osr-entry-is-made.js
+new file mode 100644
+index 0000000000..956c9879d8
+--- /dev/null
++++ b/JSTests/stress/catch-osr-entry-is-made.js
+@@ -0,0 +1,35 @@
++//@ runFTLNoCJIT; run("ftl-no-cjit-eager-catch-liveness", "--useFTLJIT=true", "--useConcurrentJIT=false", "--useLazyCatchLiveness=false")
++
++// This handler has to get a catch OSR entrypoint: at some point it runs in optimized code.
++
++function thrower(shouldThrow) {
++    if (shouldThrow)
++        throw new Error("thrown");
++}
++noInline(thrower);
++
++function shouldEnter(f) {
++    for (let i = 0; i < 10 * testLoopCount; ++i) {
++        if (f(!(i % 10)))
++            return;
++    }
++    if ($vm.useDFGJIT())
++        throw new Error(f.name + ": the handler never ran in optimized code");
++}
++
++// The completion value of the finally is live at the catch and always the empty value there.
++function catchInsideFinally(shouldThrow) {
++    let optimized = false;
++    try {
++        try {
++            thrower(shouldThrow);
++        } catch {
++            optimized = $vm.dfgTrue();
++        }
++    } finally {
++        thrower(false);
++    }
++    return optimized;
++}
++noInline(catchInsideFinally);
++shouldEnter(catchInsideFinally);
+diff --git a/JSTests/stress/catch-osr-entry-operand-without-sample.js b/JSTests/stress/catch-osr-entry-operand-without-sample.js
+new file mode 100644
+index 0000000000..14fbe224ce
+--- /dev/null
++++ b/JSTests/stress/catch-osr-entry-operand-without-sample.js
+@@ -0,0 +1,98 @@
++//@ defaultRun; run("eager-catch-liveness", "--useLazyCatchLiveness=false")
++
++// A catch OSR entrypoint must not give the DFG an operand without a prediction. The DFG takes SpecNone for code that
++// never ran: a double use of such a value is DoubleRep(NotCellNorBigIntUse), which is ToNumber, not a check.
++
++function shouldBe(actual, expected, name) {
++    if (actual !== expected)
++        throw new Error(name + ": expected " + expected + " but got " + actual);
++}
++
++function thrower(shouldThrow) {
++    if (shouldThrow)
++        throw new Error("thrown");
++}
++noInline(thrower);
++
++const notNumbers = [null, true, undefined, false];
++
++// With Options::useLazyCatchLiveness() these catches run before their value-profile buffer exists and not again
++// until the DFG has compiled the function, so the buffer has no sample at all.
++const neverSampled = {
++    localAfterCatch(value, shouldThrow) {
++        const t = value.p;
++        try {
++            thrower(shouldThrow);
++        } catch { }
++        return String(t);
++    },
++
++    localInFinally(value, shouldThrow) {
++        const t = value.p;
++        let result;
++        try {
++            try {
++                thrower(shouldThrow);
++            } finally {
++                result = String(t);
++            }
++        } catch { }
++        return result;
++    },
++
++    localInNewArrayInCatch(value, shouldThrow) {
++        const t = value.p;
++        try {
++            thrower(shouldThrow);
++        } catch {
++            return String([t][0]);
++        }
++        return t;
++    },
++
++    argumentInNewArrayInCatch(value, shouldThrow, t) {
++        try {
++            thrower(shouldThrow);
++        } catch {
++            return String([t][0]);
++        }
++        return t;
++    },
++};
++
++for (const name in neverSampled) {
++    const f = neverSampled[name];
++    noInline(f);
++    f({ p: 0.5 }, true, 0.5);
++    for (let i = 0; i < testLoopCount; ++i)
++        f({ p: i + 0.5 }, false, i + 0.5);
++    for (const value of notNumbers)
++        shouldBe(f({ p: value }, true, value), String(value), name);
++}
++
++// With or without the option: the last sample before each update of the prediction has t in its TDZ, the empty value.
++function sampledWhileEmpty(skipDeclaration, value, shouldThrow, array) {
++    switch (skipDeclaration) {
++    case 0:
++        let t = value.p;
++    case 1:
++        try {
++            thrower(shouldThrow);
++        } catch {
++            if (!skipDeclaration) {
++                array[0] = t;
++                return String(array[0]);
++            }
++        }
++    }
++}
++noInline(sampledWhileEmpty);
++
++sampledWhileEmpty(0, { p: 0.5 }, true, [0.5]);
++for (let i = 0; i < testLoopCount; ++i) {
++    sampledWhileEmpty(0, { p: i + 0.5 }, false, [0.5]);
++    if (!(i % 20))
++        sampledWhileEmpty(1, { p: 0.5 }, true, [0.5]);
++}
++for (const value of notNumbers)
++    shouldBe(sampledWhileEmpty(0, { p: value }, true, [0.5]), String(value), "sampledWhileEmpty");
+diff --git a/Source/JavaScriptCore/bytecode/CodeBlock.h b/Source/JavaScriptCore/bytecode/CodeBlock.h
+index 77cc1c679d..6fc04d2cae 100644
+--- a/Source/JavaScriptCore/bytecode/CodeBlock.h
++++ b/Source/JavaScriptCore/bytecode/CodeBlock.h
+@@ -933,7 +933,7 @@ public:
+ 
+     // Null while Options::useLazyCatchLiveness() defers creating the buffer; op_catch does not profile until then.
+     ValueProfileAndVirtualRegisterBuffer* ensureCatchLivenessIsComputedForBytecodeIndex(BytecodeIndex);
+-    // Mutator only, on the baseline block, before a DFG / FTL plan parses it: creates the buffers useLazyCatchLiveness deferred. True if it created one.
++    // Mutator only, on the baseline block: creates the buffers useLazyCatchLiveness deferred. True if it created one, which has no samples.
+     bool ensureCatchLivenessIsComputedForExecutedCatches()
+     {
+         if (m_hasCatchThatExecutedWithoutBuffer) [[unlikely]]
+diff --git a/Source/JavaScriptCore/bytecode/ValueProfile.h b/Source/JavaScriptCore/bytecode/ValueProfile.h
+index ef614b64c0..0b721800ec 100644
+--- a/Source/JavaScriptCore/bytecode/ValueProfile.h
++++ b/Source/JavaScriptCore/bytecode/ValueProfile.h
+@@ -157,6 +157,15 @@ struct ArgumentValueProfile : public ValueProfileBase<1, 1> {
+ };
+ 
+ struct ValueProfileAndVirtualRegister : public ValueProfile {
++    // An empty bucket means no sample, so the empty value goes to the prediction: a sampled operand never predicts SpecNone.
++    void sample(JSValue value)
++    {
++        if (value)
++            m_buckets[0] = JSValue::encode(value);
++        else
++            mergeSpeculation(m_prediction, SpecEmpty);
++    }
++
+     VirtualRegister m_operand;
+ };
+ 
+diff --git a/Source/JavaScriptCore/dfg/DFGByteCodeParser.cpp b/Source/JavaScriptCore/dfg/DFGByteCodeParser.cpp
+index 5e3765d4e7..100c111c7a 100644
+--- a/Source/JavaScriptCore/dfg/DFGByteCodeParser.cpp
++++ b/Source/JavaScriptCore/dfg/DFGByteCodeParser.cpp
+@@ -10217,18 +10217,16 @@ void ByteCodeParser::parseBlock(unsigned limit)
+                 NEXT_OPCODE(op_catch); // This catch has yet to execute. Note: this load can be racy with the main thread.
+             }
+ 
+-            // We're now committed to compiling this as an entrypoint.
+-            m_currentBlock->isCatchEntrypoint = true;
+-            m_graph.m_roots.append(m_currentBlock);
+-
+             Vector<SpeculatedType> argumentPredictions(m_numArguments);
+             Vector<SpeculatedType> localPredictions;
+             UncheckedKeyHashSet<unsigned, WTF::IntHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> seenArguments;
++            bool everyOperandIsSampled = true;
+ 
+             {
+                 buffer->forEach([&](ValueProfileAndVirtualRegister& profile) {
+                     VirtualRegister operand(profile.m_operand);
+                     SpeculatedType prediction = profile.computeUpdatedPrediction();
++                    everyOperandIsSampled &= prediction != SpecNone;
+                     if (operand.isLocal())
+                         localPredictions.append(prediction);
+                     else {
+@@ -10246,6 +10244,16 @@ void ByteCodeParser::parseBlock(unsigned limit)
+                 }
+             }
+ 
++            if (!everyOperandIsSampled) {
++                // A buffer exists before its first sample: Options::useLazyCatchLiveness() creates it at a tier-up check, and the
++                // mutator may still be filling it. The DFG takes SpecNone for code that never ran and converts the value unchecked.
++                NEXT_OPCODE(op_catch);
++            }
++
++            // We're now committed to compiling this as an entrypoint.
++            m_currentBlock->isCatchEntrypoint = true;
++            m_graph.m_roots.append(m_currentBlock);
++
+             // We're not allowed to exit here since we would not properly recover values.
+             // We first need to bootstrap the catch entrypoint state.
+             m_exitOK = false; 
+diff --git a/Source/JavaScriptCore/dfg/DFGDriver.cpp b/Source/JavaScriptCore/dfg/DFGDriver.cpp
+index b555922a65..c74df71019 100644
+--- a/Source/JavaScriptCore/dfg/DFGDriver.cpp
++++ b/Source/JavaScriptCore/dfg/DFGDriver.cpp
+@@ -147,8 +147,6 @@ static CompilationResult compileImpl(
+         vm.typeProfilerLog()->processLogEntries(vm, "Preparing for DFG compilation."_s);
+ 
+     prepareLazyStateOfInlineCandidates(vm, codeBlock, profiledDFGCodeBlock, mode);
+-    if (mode != JITCompilationMode::FTLForOSREntry)
+-        codeBlock->baselineAlternative()->ensureCatchLivenessIsComputedForExecutedCatches(); // the parser makes a catch OSR entrypoint only where the buffer exists
+ 
+     Ref<Plan> plan = adoptRef(*new Plan(codeBlock, profiledDFGCodeBlock, mode, osrEntryBytecodeIndex, WTF::move(mustHandleValues)));
+ 
+diff --git a/Source/JavaScriptCore/jit/JITOperations.cpp b/Source/JavaScriptCore/jit/JITOperations.cpp
+index 751085f3f6..75e1f10368 100644
+--- a/Source/JavaScriptCore/jit/JITOperations.cpp
++++ b/Source/JavaScriptCore/jit/JITOperations.cpp
+@@ -3254,7 +3254,7 @@ JSC_DEFINE_JIT_OPERATION(operationTryOSREnterAtCatchAndValueProfile, UGPRPair, (
+     if (!buffer)
+         OPERATION_RETURN(scope, encodeResult(nullptr, nullptr));
+     buffer->forEach([&] (ValueProfileAndVirtualRegister& profile) {
+-        profile.m_buckets[0] = JSValue::encode(callFrame->uncheckedR(profile.m_operand).jsValue());
++        profile.sample(callFrame->uncheckedR(profile.m_operand).jsValue());
+     });
+ 
+     OPERATION_RETURN(scope, encodeResult(nullptr, nullptr));
+diff --git a/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp b/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp
+index bfe3df838f..028b315a31 100644
+--- a/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp
++++ b/Source/JavaScriptCore/llint/LLIntSlowPaths.cpp
+@@ -2611,7 +2611,7 @@ LLINT_SLOW_PATH_DECL(slow_path_profile_catch)
+     if (!buffer)
+         LLINT_END();
+     buffer->forEach([&] (ValueProfileAndVirtualRegister& profile) {
+-        profile.m_buckets[0] = JSValue::encode(callFrame->uncheckedR(profile.m_operand).jsValue());
++        profile.sample(callFrame->uncheckedR(profile.m_operand).jsValue());
+     });
+ 
+     LLINT_END();
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dylan Conway <dylan.conway567@gmail.com>
+Date: Thu, 22 Oct 2026 20:40:37 -0700
+Subject: [PATCH] [JSC] A direct tail call from the FTL builds the callee's
+ frame above the stack pointer
+
+A signal that arrived during a direct tail call from the FTL could
+overwrite the callee's arguments.
+
+The FTL reserved stack for the callee's frame for every kind of call
+except DirectTailCall. When the callee's frame was larger than the
+caller's, CallFrameShuffler wrote it below the stack pointer, which it
+moves only after the last write. The OS builds signal frames there. The
+caller's stack check did not cover that memory either, so near the stack
+limit the frame could reach past the end of the stack.
+
+A large frame is easy to get: the arguments elimination phase turns
+`return f(...a, ...a)` with array literals into a tail call with a
+static argument count, with no upper bound.
+
+DirectTailCall now reserves the call argument area like the other calls.
+CallFrameShuffler::prepareForTailCall asserts that the new frame does
+not reach below the stack pointer.
+
+Backported to Pi-Bolt's WebKit pin from oven-sh/WebKit#887 (three commits: the fix and its two tests, squashed).
+---
+ ...l-call-callee-frame-below-stack-pointer.js | 45 +++++++++++
+ ...il-call-stack-check-covers-callee-frame.js | 77 +++++++++++++++++++
+ Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp | 11 +--
+ .../JavaScriptCore/jit/CallFrameShuffler.cpp  |  4 +
+ 4 files changed, 132 insertions(+), 5 deletions(-)
+ create mode 100644 JSTests/stress/ftl-direct-tail-call-callee-frame-below-stack-pointer.js
+ create mode 100644 JSTests/stress/ftl-direct-tail-call-stack-check-covers-callee-frame.js
+
+diff --git a/JSTests/stress/ftl-direct-tail-call-callee-frame-below-stack-pointer.js b/JSTests/stress/ftl-direct-tail-call-callee-frame-below-stack-pointer.js
+new file mode 100644
+index 0000000000..3fa97cd156
+--- /dev/null
++++ b/JSTests/stress/ftl-direct-tail-call-callee-frame-below-stack-pointer.js
+@@ -0,0 +1,45 @@
++//@ runDefault("--useConcurrentJIT=0", "--thresholdForJITAfterWarmUp=20", "--thresholdForOptimizeAfterWarmUp=100", "--thresholdForFTLOptimizeAfterWarmUp=400")
++//@ runDefault("--useConcurrentJIT=0", "--thresholdForJITAfterWarmUp=20", "--thresholdForOptimizeAfterWarmUp=100", "--thresholdForFTLOptimizeAfterWarmUp=400", "--useSamplingProfiler=1", "--sampleInterval=50")
++
++// A direct tail call from the FTL must not write the callee's frame below the
++// stack pointer. The OS builds a signal frame there whenever a signal arrives,
++// which overwrites the arguments that are already in place. Where threads are
++// suspended with a signal, the sampling profiler sends one per sample.
++//
++// CallFrameShuffler::prepareForTailCall asserts this when it generates the
++// code, so a build with assertions fails on every run, not once in a while.
++
++"use strict";
++
++function sum() {
++    let t = arguments.length;
++    for (let i = 0; i < arguments.length; i++)
++        t = (t * 31 + arguments[i]) % 1000003;
++    return t;
++}
++noInline(sum);
++
++function test(f) {
++    noInline(f);
++
++    // Below the FTL: gives the call site a profile, and the result to expect.
++    const expected = f(0, true);
++
++    for (let i = 0; i < testLoopCount; i++)
++        f(i, false);
++
++    for (let i = 0; i < 20; i++) {
++        const got = f(0, true);
++        if (got !== expected)
++            throw new Error(`${f.name}: got ${got} from the FTL, expected ${expected}`);
++    }
++}
++
++const values = Array.from({ length: 1000 }, (_, i) => (i * 7 + 3) % 11);
++
++// More arguments than the caller's own frame has slots.
++test(new Function("sum", `"use strict"; return function few(x, rare) { if (rare) return sum(${values.slice(0, 64).join(",")}); return x + 1; }`)(sum));
++
++// Spreads of an array literal: the arguments elimination phase turns the
++// varargs tail call into one with a static argument count, here 60000.
++test(new Function("sum", `"use strict"; return function many(x, rare) { if (rare) { const a = [${values.join(",")}]; return sum(${Array(60).fill("...a").join(",")}); } return x + 1; }`)(sum));
+diff --git a/JSTests/stress/ftl-direct-tail-call-stack-check-covers-callee-frame.js b/JSTests/stress/ftl-direct-tail-call-stack-check-covers-callee-frame.js
+new file mode 100644
+index 0000000000..494df4aaff
+--- /dev/null
++++ b/JSTests/stress/ftl-direct-tail-call-stack-check-covers-callee-frame.js
+@@ -0,0 +1,77 @@
++//@ runDefault("--useConcurrentJIT=0", "--thresholdForJITAfterWarmUp=20", "--thresholdForOptimizeAfterWarmUp=100", "--thresholdForFTLOptimizeAfterWarmUp=400", "--maxPerThreadStackUsage=4294967295")
++
++// The stack check of an FTL function must cover the frame that a direct tail
++// call builds for its callee. The callee does check the stack, but only once
++// its arguments are in place, and the LLInt prologue calls into C++ before it.
++//
++// The callee's frame here is 192KB, more than the zone that is reserved below
++// the stack limit, so at the limit a frame that nothing checked reaches past
++// the end of the stack. With no cap on the stack usage the limit is that zone
++// above the end of the stack, however large the agent's stack is.
++
++"use strict";
++
++function agent() {
++    "use strict";
++
++    function count() { return arguments.length; }
++    noInline(count);
++
++    const chunk = Array.from({ length: 1000 }, (_, i) => i % 11);
++    const spreads = 24;
++    const f = new Function("count", `"use strict"; return function many(x, rare) { if (rare) { const a = [${chunk.join(",")}]; return count(${Array(spreads).fill("...a").join(",")}); } return x + 1; }`)(count);
++    noInline(f);
++
++    // Once below the FTL, so that the call site has a profile.
++    if (f(3, true) !== chunk.length * spreads)
++        throw new Error("wrong count before the FTL");
++    for (let i = 0; i < testLoopCount; i++)
++        f(i, false);
++
++    // Down to the stack limit, then the call from each frame on the way back
++    // up until there is room for it. The frames above catch whatever is thrown
++    // here, so a failure is kept for later.
++    let overflows = 0;
++    let done = false;
++    let failure = null;
++    function recurse() {
++        try {
++            recurse();
++        } catch { }
++        if (done)
++            return;
++        try {
++            if (f(3, true) !== chunk.length * spreads)
++                failure = "wrong count from the FTL";
++            done = true;
++        } catch (e) {
++            if (!(e instanceof RangeError))
++                failure = "unexpected " + e;
++            overflows++;
++        }
++    }
++    noInline(recurse);
++    recurse();
++
++    if (failure)
++        throw new Error(failure);
++    if (!overflows)
++        throw new Error("the call never ran out of stack");
++    if (!done)
++        throw new Error("the call never had room");
++}
++
++$.agent.start(`
++    try {
++        (${agent})();
++        $.agent.report("ok");
++    } catch (e) {
++        $.agent.report(String(e));
++    }
++`);
++
++let report;
++while (!(report = $.agent.getReport()))
++    $.agent.sleep(1);
++if (report !== "ok")
++    throw new Error(report);
+diff --git a/Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp b/Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp
+index 2b1d40c454..1e68868486 100644
+--- a/Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp
++++ b/Source/JavaScriptCore/ftl/FTLLowerDFGToB3.cpp
+@@ -14203,12 +14203,13 @@ IGNORE_CLANG_WARNINGS_END
+ 
+         LValue jsCallee = lowJSValue(m_graph.varArgChild(node, 0));
+ 
+-        if (!isTail) {
+-            unsigned frameSize = (CallFrame::headerSizeInRegisters + numAllocatedArgs) * sizeof(EncodedJSValue);
+-            unsigned alignedFrameSize = WTF::roundUpToMultipleOf<stackAlignmentBytes()>(frameSize);
++        // A tail call needs this too. The shuffler writes the callee's frame before it moves the stack
++        // pointer, so our frame has to reach at least as low as the callee's: what is below the stack
++        // pointer is overwritten by a signal frame, and is not covered by our stack check.
++        unsigned frameSize = (CallFrame::headerSizeInRegisters + numAllocatedArgs) * sizeof(EncodedJSValue);
++        unsigned alignedFrameSize = WTF::roundUpToMultipleOf<stackAlignmentBytes()>(frameSize);
+ 
+-            m_proc.requestCallArgAreaSizeInBytes(alignedFrameSize);
+-        }
++        m_proc.requestCallArgAreaSizeInBytes(alignedFrameSize);
+ 
+         Vector<ConstrainedValue> arguments;
+ 
+diff --git a/Source/JavaScriptCore/jit/CallFrameShuffler.cpp b/Source/JavaScriptCore/jit/CallFrameShuffler.cpp
+index d6df2e6501..38c2a82037 100644
+--- a/Source/JavaScriptCore/jit/CallFrameShuffler.cpp
++++ b/Source/JavaScriptCore/jit/CallFrameShuffler.cpp
+@@ -370,6 +370,10 @@ void CallFrameShuffler::prepareForTailCall()
+     UNREACHABLE_FOR_PLATFORM();
+ #endif
+ 
++    // The stack pointer moves only once the new frame is complete, and until then a signal frame
++    // overwrites whatever is below it.
++    ASSERT(newAsOld(firstNew() - m_newFrameOffset) >= firstOld());
++
+     if (verbose)
+         dataLog("  Emitting code for computing the new frame base\n");
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Fri, 27 Nov 2026 13:09:26 -0600
+Subject: [PATCH] Static heap: a worker that finds no room for its realm's
+ block runs without it
+
+Each realm that runs the program (the main one, and one for each worker) takes a block of the
+static region for its compiled code's data (StaticHeap::allocateBlock()). The blocks had room
+for 14 realms at once on Linux and macOS and 15 on Windows, and the next worker's realm stopped
+the process with "The static region is too small for the program".
+
+- A VM other than the first takes its block when it is made (StaticHeap::install()). A VM that
+  finds none left does not use the static heap: it runs as a worker of a JIT-on build does, with
+  cells of its own and its code from the bytecode or the source. The first VM takes its block
+  there too.
+- On Linux and macOS, once the first blocks are taken, the scratch arena holds 15 more: only a
+  build of a heap uses it, and a process that runs a program with a static heap builds none. It
+  is reserved then, as addresses only, and a block is made writable when it is taken. On Windows
+  the blocks' reservation is 8 GB instead of 4.
+- RELEASE_ASSERT_WITH_MESSAGE prints its message in a release build, before the crash.
+- A process that runs compiled code keeps no declared names or function assignments for the
+  compiler: what its VMs generate as they run would be kept by code blocks that other threads
+  free and make again.
+---
+ Source/JavaScriptCore/aot/AOTProgram.cpp  |  12 ++-
+ Source/JavaScriptCore/aot/AOTRuntime.cpp  |  33 +++++--
+ Source/JavaScriptCore/aot/AOTRuntime.h    |   3 +
+ Source/JavaScriptCore/heap/StaticHeap.cpp | 111 +++++++++++++++++++---
+ Source/WTF/wtf/Assertions.h               |  14 ++-
+ Source/bmalloc/bmalloc/StaticRegion.cpp   |  45 +++++++++
+ Source/bmalloc/bmalloc/StaticRegion.h     |  13 ++-
+ 7 files changed, 207 insertions(+), 24 deletions(-)
+
+diff --git a/Source/JavaScriptCore/aot/AOTProgram.cpp b/Source/JavaScriptCore/aot/AOTProgram.cpp
+index f39918a262..f63db90a94 100644
+--- a/Source/JavaScriptCore/aot/AOTProgram.cpp
++++ b/Source/JavaScriptCore/aot/AOTProgram.cpp
+@@ -38,9 +38,17 @@ static UncheckedKeyHashMap<UnlinkedCodeBlock*, RefPtr<DeclaredNamesLink>>& decla
+     return map;
+ }
+ 
++// What the compiler is told of code it is going to compile. A process that runs compiled code (an image is registered) compiles
++// none, and what its VMs generate as they run (a worker without the static heap, code loaded at run time) is not kept: it would
++// only pile up here, by code blocks that other threads free and make again, the names of one thread's freed on another's.
++static bool isForCompiler()
++{
++    return !Image::hasAny();
++}
++
+ void noteDeclaredNames(UnlinkedCodeBlock* codeBlock, RefPtr<DeclaredNamesLink>&& names)
+ {
+-    if (!names)
++    if (!names || !isForCompiler())
+         return;
+     Locker locker { s_declaredNamesLock };
+     declaredNames().set(codeBlock, WTF::move(names));
+@@ -61,6 +69,8 @@ static UncheckedKeyHashMap<UnlinkedCodeBlock*, Vector<FunctionAssignment>>& func
+ 
+ void recordFunctionAssignments(UnlinkedCodeBlock* codeBlock, Vector<FunctionAssignment>&& functions)
+ {
++    if (!isForCompiler())
++        return;
+     Locker locker { s_declaredNamesLock };
+     functionAssignments().set(codeBlock, WTF::move(functions));
+ }
+diff --git a/Source/JavaScriptCore/aot/AOTRuntime.cpp b/Source/JavaScriptCore/aot/AOTRuntime.cpp
+index 54e75eb396..851d7ca579 100644
+--- a/Source/JavaScriptCore/aot/AOTRuntime.cpp
++++ b/Source/JavaScriptCore/aot/AOTRuntime.cpp
+@@ -233,6 +233,26 @@ Data* SharedData::get()
+     return std::bit_cast<Data*>(s_sharedData.data());
+ }
+ 
++// (Addresses. It is memory once it is touched.)
++static constexpr size_t roomForDatas = 256 * MB;
++
++static size_t startOfDatasFor(size_t numberOfFunctions)
++{
++    return std::max<size_t>(roundUpToMultipleOf(WTF::pageSize(), sizeof(Instance) + numberOfFunctions * sizeof(uint32_t)), static_cast<size_t>(Instance::leastStateWithData) << Instance::shiftOfStateWithData);
++}
++
++static size_t sizeFromInstanceFor(size_t numberOfFunctions)
++{
++    return startOfDatasFor(numberOfFunctions) + roomForDatas;
++}
++
++size_t Instance::sizeOfBlockOfProgram()
++{
++    if (!Image::environmentsSize())
++        return 0;
++    return roundUpToMultipleOf(WTF::pageSize(), Image::environmentsSize()) + sizeFromInstanceFor(Image::numberOfFunctionsOfImageWithEnvironments());
++}
++
+ Instance& Instance::ensure(JSGlobalObject* globalObject)
+ {
+     if (Instance* instance = globalObject->aotInstance())
+@@ -245,17 +265,14 @@ Instance& Instance::ensure(JSGlobalObject* globalObject)
+     size_t environmentsSize = 0;
+     size_t size;
+     size_t numberOfFunctions;
+-    // (Addresses. It is memory once it is touched.)
+-    constexpr size_t roomForDatas = 256 * MB;
+-    auto startOfDatasFor = [](size_t numberOfFunctions) {
+-        return std::max<size_t>(roundUpToMultipleOf(WTF::pageSize(), sizeof(Instance) + numberOfFunctions * sizeof(uint32_t)), static_cast<size_t>(leastStateWithData) << shiftOfStateWithData);
+-    };
+-    auto sizeFor = [&](size_t numberOfFunctions) { return startOfDatasFor(numberOfFunctions) + roomForDatas; };
++    // (A VM that uses the static heap has its block: StaticHeap::install() took it for it, and one that found no room for it does not
++    // use the heap, and goes on below.)
+     if (Image::environmentsSize() && !vm.m_aotInstanceOfProgram && StaticHeap::canPlaceCellsOf(vm)) {
+         // Where cells can be that the collector did not allocate.
+         environmentsSize = roundUpToMultipleOf(WTF::pageSize(), Image::environmentsSize());
+         numberOfFunctions = Image::numberOfFunctionsOfImageWithEnvironments();
+-        size = sizeFor(numberOfFunctions);
++        size = sizeFromInstanceFor(numberOfFunctions);
++        ASSERT(environmentsSize + size == sizeOfBlockOfProgram());
+ #if OS(WINDOWS)
+         // (Writable up to the room for datas, which is made so as it is used: the region is committed page by page, and 256 MB
+         // of it at once would count against the commit limit, as reserving it does not elsewhere.)
+@@ -271,7 +288,7 @@ Instance& Instance::ensure(JSGlobalObject* globalObject)
+         // against an address space limit or strict overcommit.
+         Image* image = Image::withCode();
+         numberOfFunctions = image ? image->header().numberOfFunctions : maxFunctions;
+-        size = sizeFor(numberOfFunctions);
++        size = sizeFromInstanceFor(numberOfFunctions);
+         size_t committed = startOfDatasFor(numberOfFunctions);
+ #if OS(WINDOWS)
+         void* reserved = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
+diff --git a/Source/JavaScriptCore/aot/AOTRuntime.h b/Source/JavaScriptCore/aot/AOTRuntime.h
+index c17acc2a26..b1cd634b16 100644
+--- a/Source/JavaScriptCore/aot/AOTRuntime.h
++++ b/Source/JavaScriptCore/aot/AOTRuntime.h
+@@ -422,6 +422,9 @@ static_assert(sizeof(FunctionInfo) == 32);
+ // One per realm that runs ahead-of-time compiled code.
+ struct Instance {
+     static Instance& ensure(JSGlobalObject*);
++    // The size of the block of the realm that runs the program (StaticHeap::allocateBlock()): the environments of its modules, below
++    // the Instance, then the Instance and its room for datas. Zero if the program has no environments to place (no static heap).
++    static size_t sizeOfBlockOfProgram();
+     static bool convertToTypedLayout(VM&, JSObject*, uint16_t layoutID); // TypedLayoutTable::ConvertFunction
+     Structure* emptyStructureForLayout(uint16_t layoutID);
+     Structure* emptyStructureForLayout(uint16_t layoutID, JSObject* prototype); // Creates a new Structure. The caller must keep it alive.
+diff --git a/Source/JavaScriptCore/heap/StaticHeap.cpp b/Source/JavaScriptCore/heap/StaticHeap.cpp
+index aa49ed28a7..e0e96c78fe 100644
+--- a/Source/JavaScriptCore/heap/StaticHeap.cpp
++++ b/Source/JavaScriptCore/heap/StaticHeap.cpp
+@@ -181,6 +181,9 @@ struct StaticHeapOfVM {
+ 
+     uint64_t number { 0 }; // No other VM of the process has it, or has had it. (Another may well come to be where this one was.)
+     PreciseAllocation* container { nullptr };
++    // The block of its program's realm, taken for it by install() until the realm asks for it (allocateBlock()). Null once it has.
++    void* block { nullptr };
++    size_t sizeOfBlock { 0 };
+     Vector<ScriptExecutable*> topLevelExecutables; // By module.
+     UncheckedKeyHashMap<Decoder*, Ref<Decoder>> decoders;
+     UncheckedKeyHashMap<const UnlinkedFunctionExecutable*, std::array<Strong<UnlinkedFunctionCodeBlock>, 2>> code;
+@@ -207,10 +210,20 @@ static constexpr unsigned maxBlocks = 256;
+ static OwnerOfBlock s_ownersOfBlocks[maxBlocks];
+ static std::atomic<unsigned> s_numberOfOwnersEverUsed { 0 }; // The first so many.
+ 
++// Whether the address is in StaticHeap::allocateBlock()'s blocks.
++static bool isInBlocks(uintptr_t address)
++{
++#if !OS(WINDOWS)
++    if (address - Region::startOfMoreBlocks() < Region::sizeOfMoreBlocks())
++        return true;
++#endif
++    return address - Region::startOfBlocks() < Region::sizeOfBlocks();
++}
++
+ PreciseAllocation* StaticHeap::containerOfSlow(const void* cell)
+ {
+     uintptr_t address = std::bit_cast<uintptr_t>(cell);
+-    if (address - Region::startOfBlocks() < Region::sizeOfBlocks()) {
++    if (isInBlocks(address)) {
+         for (unsigned i = 0, count = s_numberOfOwnersEverUsed.load(std::memory_order_acquire); i < count; ++i) {
+             auto& owner = s_ownersOfBlocks[i];
+             if (address - owner.start.load(std::memory_order_relaxed) < owner.size.load(std::memory_order_acquire))
+@@ -295,30 +308,76 @@ bool StaticHeap::canPlaceCellsOf(VM& vm)
+ 
+ static Lock s_blocksLock;
+ static size_t s_blocksUsed WTF_GUARDED_BY_LOCK(s_blocksLock) = 0;
++#if !OS(WINDOWS)
++static size_t s_moreBlocksUsed WTF_GUARDED_BY_LOCK(s_blocksLock) = 0; // Of Region::startOfMoreBlocks().
++#endif
+ static Vector<std::pair<void*, size_t>>& freeBlocks() WTF_REQUIRES_LOCK(s_blocksLock)
+ {
+     static NeverDestroyed<Vector<std::pair<void*, size_t>>> blocks;
+     return blocks;
+ }
++// The first VM's block, taken for it as for the others (StaticHeapOfVM::block).
++static void* s_blockOfFirstVM WTF_GUARDED_BY_LOCK(s_blocksLock) = nullptr;
++static size_t s_sizeOfBlockOfFirstVM WTF_GUARDED_BY_LOCK(s_blocksLock) = 0;
+ 
+-void* StaticHeap::allocateBlock(VM& vm, size_t size, size_t sizeToMakeWritable)
++// Room for a block that nobody has: one that was given back, or the next of the blocks, or of the blocks after them once those are
++// taken. Zeroed. Null if there is none (the blocks are an arena's room, enough for some thirty realms at once).
++static void* takeRoomForBlock(size_t size) WTF_REQUIRES_LOCK(s_blocksLock)
+ {
+-    RELEASE_ASSERT(!(size % WTF::pageSize()));
+-    Locker locker { s_blocksLock };
+-    void* result = nullptr;
+     auto& free = freeBlocks();
+     for (unsigned i = 0; i < free.size(); ++i) {
+         if (free[i].second == size) {
+-            result = free[i].first;
++            void* result = free[i].first;
+             free.removeAt(i);
+-            break;
++            return result;
+         }
+     }
+-    if (!result) {
+-        RELEASE_ASSERT_WITH_MESSAGE(s_blocksUsed <= Region::sizeOfBlocks() && size <= Region::sizeOfBlocks() - s_blocksUsed, "The static region is too small for the program (an address space limit?): run with BUN_AOT=0");
+-        result = reinterpret_cast<void*>(Region::startOfBlocks() + s_blocksUsed);
++    if (s_blocksUsed <= Region::sizeOfBlocks() && size <= Region::sizeOfBlocks() - s_blocksUsed) {
++        void* result = reinterpret_cast<void*>(Region::startOfBlocks() + s_blocksUsed);
+         s_blocksUsed += size;
++        return result;
+     }
++#if !OS(WINDOWS)
++    if (Region::reserveMoreBlocks() && s_moreBlocksUsed <= Region::sizeOfMoreBlocks() && size <= Region::sizeOfMoreBlocks() - s_moreBlocksUsed) {
++        void* result = reinterpret_cast<void*>(Region::startOfMoreBlocks() + s_moreBlocksUsed);
++        if (!Region::makeWritableInMoreBlocks(result, size))
++            return nullptr;
++        s_moreBlocksUsed += size;
++        return result;
++    }
++#endif
++    return nullptr;
++}
++
++static void giveBackRoomForBlock(void* block, size_t size) WTF_REQUIRES_LOCK(s_blocksLock)
++{
++    freeBlocks().append({ block, size });
++}
++
++// The block that install() took for the VM, if it is of this size.
++static void* takeBlockOf(VM& vm, size_t size) WTF_REQUIRES_LOCK(s_blocksLock)
++{
++    void** block = &s_blockOfFirstVM;
++    size_t* sizeOfBlock = &s_sizeOfBlockOfFirstVM;
++    if (auto* ofVM = JSC::ofVM(vm)) {
++        block = &ofVM->block;
++        sizeOfBlock = &ofVM->sizeOfBlock;
++    } else if (!StaticHeap::isFirst(vm))
++        return nullptr;
++    if (!*block || *sizeOfBlock != size)
++        return nullptr;
++    *sizeOfBlock = 0;
++    return std::exchange(*block, nullptr);
++}
++
++void* StaticHeap::allocateBlock(VM& vm, size_t size, size_t sizeToMakeWritable)
++{
++    RELEASE_ASSERT(!(size % WTF::pageSize()));
++    Locker locker { s_blocksLock };
++    void* result = takeBlockOf(vm, size);
++    if (!result)
++        result = takeRoomForBlock(size);
++    RELEASE_ASSERT_WITH_MESSAGE(result, "The static region is too small for the program (an address space limit?): run with BUN_AOT=0");
+     RELEASE_ASSERT_WITH_MESSAGE(Region::makeWritable(result, std::min(size, sizeToMakeWritable)), "The static region could not be made writable (the commit limit?)");
+     for (unsigned i = 0; i < maxBlocks; ++i) {
+         auto& owner = s_ownersOfBlocks[i];
+@@ -343,7 +402,7 @@ void StaticHeap::freeBlock(void* block, size_t size)
+ #if OS(WINDOWS)
+     // Zeroed again, and nobody's memory until it is written to: decommitted (the blocks are a reservation of their own,
+     // bmalloc::StaticRegion::startOfBlocks()), and committed again when it is used (allocateBlock()).
+-    RELEASE_ASSERT(std::bit_cast<uintptr_t>(block) - Region::startOfBlocks() < Region::sizeOfBlocks());
++    RELEASE_ASSERT(isInBlocks(std::bit_cast<uintptr_t>(block)));
+     RELEASE_ASSERT(VirtualFree(block, size, MEM_DECOMMIT));
+ #else
+     // Zeroed again, and nobody's memory until it is written to.
+@@ -355,7 +414,7 @@ void StaticHeap::freeBlock(void* block, size_t size)
+ #endif
+ #endif
+     Locker locker { s_blocksLock };
+-    freeBlocks().append({ block, size });
++    giveBackRoomForBlock(block, size);
+ }
+ 
+ void StaticHeap::didPlaceCell(VM& vm, JSCell* cell)
+@@ -2090,6 +2149,11 @@ void StaticHeap::willDestroy(VM& vm)
+     auto* ofVM = JSC::ofVM(vm);
+     if (!ofVM)
+         return;
++    if (ofVM->block) {
++        // (Never written to: its realm did not ask for it.)
++        Locker locker { s_blocksLock };
++        giveBackRoomForBlock(std::exchange(ofVM->block, nullptr), ofVM->sizeOfBlock);
++    }
+     if (t_ofVMOfThread == ofVM)
+         t_ofVMOfThread = nullptr;
+     vm.m_staticHeapOfVM = nullptr;
+@@ -2103,9 +2167,26 @@ void StaticHeap::install(VM& vm)
+         // What has locks that are not taken (needsNoLocking()) is not for the compiler's threads to look at, whoever's they are.
+         if (!t_threadIsPrepared || !s_hasNoCompilerThreads || t_ofVMOfThread)
+             return;
++        // The block of its program's realm (Instance::ensure()), taken now, before anything of the heap is the VM's: a VM for which
++        // there is no room left (some thirty realms have theirs) does not use the heap, and runs as it would with the JIT on, its
++        // own cells and its code from the bytecode or the source; rather than find out when the realm is made, too late to do so.
++        void* block = nullptr;
++        size_t sizeOfBlock = AOT::Instance::sizeOfBlockOfProgram();
++        if (sizeOfBlock) {
++            Locker locker { s_blocksLock };
++            block = takeRoomForBlock(sizeOfBlock);
++        }
++        if (sizeOfBlock && !block) {
++            static const bool verbose = !!getenv("BUN_STATIC_HEAP_VERBOSE");
++            if (verbose)
++                fprintf(stderr, "[static heap] no room for another realm's block: this VM runs without the static heap\n");
++            return;
++        }
+         static std::atomic<uint64_t> lastNumber { 1 };
+         auto* ofVM = new StaticHeapOfVM;
+         ofVM->number = ++lastNumber;
++        ofVM->block = block;
++        ofVM->sizeOfBlock = sizeOfBlock;
+         ofVM->container = PreciseAllocation::createForStaticCells(vm.heap, &vm.heap.cellSpace);
+         ofVM->topLevelExecutables.fill(nullptr, s_header->numberOfModules);
+         vm.symbolRegistry().setStaticRegistry(std::bit_cast<const SymbolRegistry*>(s_header->symbolRegistries[0]));
+@@ -2130,6 +2211,12 @@ void StaticHeap::install(VM& vm)
+     vm.privateSymbolRegistry().setStaticRegistry(std::bit_cast<const SymbolRegistry*>(s_header->symbolRegistries[1]));
+     makeContainer(vm);
+     s_vm = &vm;
++    // Its block first, as for the others (install() of a VM other than the first takes one before it uses the heap).
++    if (size_t size = AOT::Instance::sizeOfBlockOfProgram()) {
++        Locker locker { s_blocksLock };
++        s_blockOfFirstVM = takeRoomForBlock(size);
++        s_sizeOfBlockOfFirstVM = s_blockOfFirstVM ? size : 0;
++    }
+ }
+ 
+ std::unique_ptr<DecoderStringTable> StaticHeap::tryCreateStringTable(VM& vm, std::span<const uint8_t> strings)
+diff --git a/Source/WTF/wtf/Assertions.h b/Source/WTF/wtf/Assertions.h
+index c37b4df8aa..a905693056 100644
+--- a/Source/WTF/wtf/Assertions.h
++++ b/Source/WTF/wtf/Assertions.h
+@@ -910,7 +910,19 @@ inline const char* wtfLogPriorityName(int priority)
+     if (UNLIKELY_FOR_C_ASSERTIONS(!(assertion))) \
+         CRASH_WITH_INFO(__VA_ARGS__); \
+ } while (0)
+-#define RELEASE_ASSERT_WITH_MESSAGE(assertion, ...) RELEASE_ASSERT(assertion)
++// The message is printed (to stderr) before the crash: it is meant for whoever runs the program ("run with BUN_AOT=0"), and a crash
++// report says only where it crashed.
++#if defined(__FILE_NAME__)
++#define WTF_RELEASE_ASSERT_FILE_NAME __FILE_NAME__
++#else
++#define WTF_RELEASE_ASSERT_FILE_NAME __FILE__
++#endif
++#define RELEASE_ASSERT_WITH_MESSAGE(assertion, ...) do { \
++    if (UNLIKELY_FOR_C_ASSERTIONS(!(assertion))) { \
++        WTFReportAssertionFailureWithMessage(WTF_RELEASE_ASSERT_FILE_NAME, __LINE__, __func__, #assertion, __VA_ARGS__); \
++        CRASH_WITH_INFO(); \
++    } \
++} while (0)
+ #define RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(assertion) RELEASE_ASSERT(assertion)
+ #define RELEASE_ASSERT_NOT_REACHED(...) CRASH_WITH_INFO(__VA_ARGS__)
+ #define RELEASE_ASSERT_NOT_REACHED_UNDER_CONSTEXPR_CONTEXT() CRASH_UNDER_CONSTEXPR_CONTEXT();
+diff --git a/Source/bmalloc/bmalloc/StaticRegion.cpp b/Source/bmalloc/bmalloc/StaticRegion.cpp
+index f34fc8e5d8..56c7ee5ced 100644
+--- a/Source/bmalloc/bmalloc/StaticRegion.cpp
++++ b/Source/bmalloc/bmalloc/StaticRegion.cpp
+@@ -355,6 +355,9 @@ bool StaticRegion::beginBuilding()
+     return true;
+ #else
+     RELEASE_BASSERT(!s_isBuilding);
++    // Arena::Scratch holds blocks of a running program's realms (reserveMoreBlocks()).
++    if (sizeOfMoreBlocks())
++        return false;
+     constexpr size_t size = numberOfArenasInFile * arenaReservation;
+     // MAP_NORESERVE: the reservation is far larger than what is used of it, and Linux's default overcommit heuristic refuses a
+     // mapping much larger than the machine's memory when it counts it (building on a machine with 16 GB failed).
+@@ -504,6 +507,48 @@ size_t StaticRegion::sizeOfBlocks()
+ {
+     return s_bssMapped > offsetOfBlocksInBss ? s_bssMapped - offsetOfBlocksInBss : 0;
+ }
++
++static std::atomic<size_t> s_sizeOfMoreBlocks { 0 };
++static bool s_moreBlocksWereRefused = false;
++
++size_t StaticRegion::sizeOfMoreBlocks()
++{
++    return s_sizeOfMoreBlocks.load(std::memory_order_acquire);
++}
++
++bool StaticRegion::reserveMoreBlocks()
++{
++    // (Called with JSC::StaticHeap's lock of the blocks held: one thread at a time.)
++    if (s_sizeOfMoreBlocks.load(std::memory_order_relaxed))
++        return true;
++    if (s_isBuilding || s_moreBlocksWereRefused)
++        return false;
++    // Addresses only: nothing is charged for them, not even under vm.overcommit_memory=2, until a block is made writable. Only when
++    // the first blocks are taken, so that a program with fewer realms reserves no more than before (RLIMIT_AS counts addresses).
++    void* wanted = reinterpret_cast<void*>(startOfMoreBlocks());
++    void* result = mmap(wanted, arenaReservation, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++    if (result != wanted) {
++        if (result != MAP_FAILED)
++            munmap(result, arenaReservation);
++        s_moreBlocksWereRefused = true;
++        return false;
++    }
++    s_sizeOfMoreBlocks.store(arenaReservation, std::memory_order_release);
++    return true;
++}
++
++bool StaticRegion::makeWritableInMoreBlocks(void* start, size_t size)
++{
++    RELEASE_BASSERT(reinterpret_cast<uintptr_t>(start) - startOfMoreBlocks() < sizeOfMoreBlocks() && size <= sizeOfMoreBlocks() - (reinterpret_cast<uintptr_t>(start) - startOfMoreBlocks()));
++    // (mprotect() rather than a new mapping: if it is refused, the addresses stay reserved.)
++    if (mprotect(start, size, PROT_READ | PROT_WRITE))
++        return false;
++#if BOS(LINUX)
++    // Small pages, as the other blocks (mapBss()).
++    madvise(start, size, MADV_NOHUGEPAGE);
++#endif
++    return true;
++}
+ #endif
+ 
+ bool StaticRegion::map(Arena arena, int fileDescriptor, off_t offsetInFile, size_t size, size_t offsetInArena, bool isCode)
+diff --git a/Source/bmalloc/bmalloc/StaticRegion.h b/Source/bmalloc/bmalloc/StaticRegion.h
+index 860441b75b..c574d23ca5 100644
+--- a/Source/bmalloc/bmalloc/StaticRegion.h
++++ b/Source/bmalloc/bmalloc/StaticRegion.h
+@@ -112,6 +112,14 @@ public:
+     // StaticHeap::allocateBlock()'s blocks: the end of Arena::Bss.
+     static uintptr_t startOfBlocks() { return startOf(Arena::Bss) + offsetOfBlocksInBss; }
+     BEXPORT static size_t sizeOfBlocks();
++    // More of them, once those are taken: Arena::Scratch, which only a build uses (a process that runs a program with a static heap
++    // builds none, and one that has reserved these builds none). Addresses only, reserved the first time they are asked for
++    // (reserveMoreBlocks(): false if the addresses cannot be had, an address space limit, or a build is going on); a block of them is
++    // made writable when it is taken (makeWritableInMoreBlocks(): false at the commit limit, vm.overcommit_memory=2).
++    static uintptr_t startOfMoreBlocks() { return startOf(Arena::Scratch); }
++    BEXPORT static size_t sizeOfMoreBlocks(); // Zero until they are reserved.
++    BEXPORT static bool reserveMoreBlocks();
++    BEXPORT static bool makeWritableInMoreBlocks(void*, size_t);
+ #endif
+ 
+     // ---- When the program is built. One thread does it.
+@@ -167,8 +175,9 @@ public:
+     static constexpr size_t sizeOfBssInImage = 32 << 20;
+     static constexpr size_t offsetOfBlocksInBss = sizeOfBssInImage; // (Not where they are: for code that is the same everywhere.)
+     // Each program realm's block is its 256 MB of room for its compiled code's data and a little more, and every worker has one:
+-    // room for fifteen at once, as elsewhere. Addresses only (startOfBlocks()).
+-    static constexpr size_t defaultSizeOfBlocks = 4ULL << 30;
++    // room for some thirty at once, as elsewhere (a worker that finds none runs without the static heap: JSC::StaticHeap::install()).
++    // Addresses only (startOfBlocks()), committed as they are used.
++    static constexpr size_t defaultSizeOfBlocks = 8ULL << 30;
+     // What mapBss() makes writable at once: the strings, symbols, tables, the VM and the global object (2 MB for it). The rest is
+     // made writable as it is used.
+     static constexpr size_t sizeOfBssMadeWritableAtStart = offsetOfGlobalObjectInBss + (2 << 20);
+-- 
+2.53.0
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Fri, 27 Nov 2026 13:57:39 -0600
+Subject: [PATCH] Static heap: half the blocks' reservation on Windows when the
+ whole cannot be had
+
+- Windows: when 8 GB of addresses for the realms' blocks cannot be reserved, 4 GB are, rather
+  than none (which would leave the program without its prebuilt heap).
+- The size of a program realm's block, which StaticHeap::install() takes for a VM, is checked
+  against the one the realm asks for in release builds too.
+---
+ Source/JavaScriptCore/aot/AOTRuntime.cpp |  3 ++-
+ Source/bmalloc/bmalloc/StaticRegion.cpp  | 19 +++++++++++--------
+ 2 files changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/Source/JavaScriptCore/aot/AOTRuntime.cpp b/Source/JavaScriptCore/aot/AOTRuntime.cpp
+index 851d7ca579..600f2221d8 100644
+--- a/Source/JavaScriptCore/aot/AOTRuntime.cpp
++++ b/Source/JavaScriptCore/aot/AOTRuntime.cpp
+@@ -272,7 +272,8 @@ Instance& Instance::ensure(JSGlobalObject* globalObject)
+         environmentsSize = roundUpToMultipleOf(WTF::pageSize(), Image::environmentsSize());
+         numberOfFunctions = Image::numberOfFunctionsOfImageWithEnvironments();
+         size = sizeFromInstanceFor(numberOfFunctions);
+-        ASSERT(environmentsSize + size == sizeOfBlockOfProgram());
++        // (The size StaticHeap::install() took the VM's block of.)
++        RELEASE_ASSERT(environmentsSize + size == sizeOfBlockOfProgram());
+ #if OS(WINDOWS)
+         // (Writable up to the room for datas, which is made so as it is used: the region is committed page by page, and 256 MB
+         // of it at once would count against the commit limit, as reserving it does not elsewhere.)
+diff --git a/Source/bmalloc/bmalloc/StaticRegion.cpp b/Source/bmalloc/bmalloc/StaticRegion.cpp
+index 56c7ee5ced..ff393b2143 100644
+--- a/Source/bmalloc/bmalloc/StaticRegion.cpp
++++ b/Source/bmalloc/bmalloc/StaticRegion.cpp
+@@ -285,15 +285,18 @@ void StaticRegion::initializeLayout()
+     // StaticHeap::allocateBlock()'s blocks: addresses only, committed as they are used. High in the address space, where an
+     // address looks like no small number (the writer of an executable refuses a heap that points to them, and a pair of 32-bit
+     // numbers would otherwise look like an address of theirs).
+-    if (void* blocks = reserveBlocks(defaultSizeOfBlocks, s_layout.magic == StaticRegionLayout::expectedMagic)) {
+-        s_layout.blocksStart = reinterpret_cast<uintptr_t>(blocks);
+-        s_layout.blocksSize = defaultSizeOfBlocks;
+-    } else {
+-        // None (an address space limit): no blocks, rather than whatever the executable's layout says (the program then runs
+-        // without its prebuilt heap: Bun__StaticHeap__map()).
+-        s_layout.blocksStart = 0;
+-        s_layout.blocksSize = 0;
++    // (Half as many if that is all the address space allows; the realms that find no block run without the static heap.)
++    s_layout.blocksStart = 0;
++    s_layout.blocksSize = 0;
++    for (size_t size : { defaultSizeOfBlocks, defaultSizeOfBlocks / 2 }) {
++        if (void* blocks = reserveBlocks(size, s_layout.magic == StaticRegionLayout::expectedMagic)) {
++            s_layout.blocksStart = reinterpret_cast<uintptr_t>(blocks);
++            s_layout.blocksSize = size;
++            break;
++        }
+     }
++    // None (an address space limit): no blocks, rather than whatever the executable's layout says (the program then runs without
++    // its prebuilt heap: Bun__StaticHeap__map()).
+     RELEASE_BASSERT(VirtualProtect(&s_layout, sizeof(s_layout), PAGE_READONLY, &old));
+ }
+ 
+-- 
+2.53.0
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenSec <contactus@opensec.in>
+Date: Sat, 28 Nov 2026 00:28:46 -0600
+Subject: [PATCH] Static heap: workers under an address space limit leave room
+ for one another
+
+A VM that found no block of the static region (StaticHeap::install()) runs no code of the image:
+findInImage() turns it down. But linking each module of the program asked its realm's Instance
+for a place for the module's environment (CyclicModuleRecord::initializeEnvironment()), and
+Instance::ensure() made one for the realm: 256 MB of addresses for datas that nothing would
+use. Under an address space limit (ulimit -v) the reservation failed and ended the process,
+"Out of address space for a realm's ahead-of-time code", with 30 to 40 workers at 10 to 16 GB.
+
+- AOT::runsCodeOfImage(VM&): whether a VM's realms may run the image's code (not a VM that does
+  not use the static heap the image came with). findInImage() and the environment's place go by
+  it; a worker without a block makes no Instance and reserves nothing for one.
+- Linux: the blocks after the first (4 GB of addresses at once, StaticRegion::reserveMoreBlocks())
+  are reserved only when an address space limit leaves as much room again besides them. Taking
+  the last of the room for blocks left the workers themselves none (a crash in the next
+  allocation, with 51 workers at 16 GB); workers past the first blocks now run without the static
+  heap instead.
+- Realms that run the image's code (ShadowRealm, a worker's own realms) still reserve their room
+  as before.
+---
+ Source/JavaScriptCore/aot/AOTImage.cpp        | 12 +++++--
+ Source/JavaScriptCore/aot/AOTImage.h          |  4 +++
+ Source/JavaScriptCore/aot/AOTRuntime.cpp      |  1 +
+ .../runtime/CyclicModuleRecord.cpp            |  3 +-
+ Source/bmalloc/bmalloc/StaticRegion.cpp       | 36 +++++++++++++++++++
+ 5 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/Source/JavaScriptCore/aot/AOTImage.cpp b/Source/JavaScriptCore/aot/AOTImage.cpp
+index 6597b2d34e..528683ba11 100644
+--- a/Source/JavaScriptCore/aot/AOTImage.cpp
++++ b/Source/JavaScriptCore/aot/AOTImage.cpp
+@@ -2030,6 +2030,14 @@ bool moduleIsLinkedAsCompiled(JSScope* scope)
+     return record && record->isLinkedAsInImage(scope->globalObject());
+ }
+ 
++// An image that came with a static heap was built for the VMs that use the heap: what the heap holds of each function (its
++// FunctionInfo, environments, constants) is what the code goes by. Another VM in the process (a worker thread without a block) runs
++// its own code.
++bool runsCodeOfImage(VM& vm)
++{
++    return !StaticHeap::isMapped() || StaticHeap::isUsedBy(vm);
++}
++
+ ImageCode findInImage(ScriptExecutable* executable, CodeSpecializationKind kind, UnlinkedCodeBlock* unlinkedCodeBlock, JSScope* scope)
+ {
+     if (!Options::useAOT())
+@@ -2043,9 +2051,7 @@ ImageCode findInImage(ScriptExecutable* executable, CodeSpecializationKind kind,
+     });
+     if (!Image::hasAny())
+         return { };
+-    // An image that came with a static heap was built for the VM that uses the heap: what the heap holds of each function (its
+-    // FunctionInfo, environments, constants) is what the code goes by. Another VM in the process (a worker thread) runs its own code.
+-    if (StaticHeap::isMapped() && !StaticHeap::isUsedBy(executable->vm()))
++    if (!runsCodeOfImage(executable->vm()))
+         return { };
+ 
+     Image* image = nullptr;
+diff --git a/Source/JavaScriptCore/aot/AOTImage.h b/Source/JavaScriptCore/aot/AOTImage.h
+index 451019f649..a7e3ae1b9a 100644
+--- a/Source/JavaScriptCore/aot/AOTImage.h
++++ b/Source/JavaScriptCore/aot/AOTImage.h
+@@ -351,6 +351,10 @@ JS_EXPORT_PRIVATE void collectQuotes(CompiledFunctionInfo&, UnlinkedCodeBlock*,
+ // `text` is the source containing the function, if known. The function's own source starts at sourceOffset.
+ JS_EXPORT_PRIVATE void collectConstructSites(CompiledFunctionInfo&, UnlinkedCodeBlock*, StringView text = { }, unsigned sourceOffset = 0);
+ ImageCode findInImage(ScriptExecutable*, CodeSpecializationKind, UnlinkedCodeBlock*, JSScope*);
++// Whether the VM's realms may run code of an image. Not those of a VM that does not use the static heap the image came with (a
++// worker that found no block of the static region, StaticHeap::install()): such a VM runs its code from the bytecode or the source,
++// and makes no Instance, whose room for datas it would reserve for nothing.
++bool runsCodeOfImage(VM&);
+ // Whether the module containing `scope` is linked the way it was at compile time, so that code with
+ // ImageFunction::usesStaticImports may run.
+ bool moduleIsLinkedAsCompiled(JSScope*);
+diff --git a/Source/JavaScriptCore/aot/AOTRuntime.cpp b/Source/JavaScriptCore/aot/AOTRuntime.cpp
+index 600f2221d8..4a469ef9d1 100644
+--- a/Source/JavaScriptCore/aot/AOTRuntime.cpp
++++ b/Source/JavaScriptCore/aot/AOTRuntime.cpp
+@@ -287,6 +287,7 @@ Instance& Instance::ensure(JSGlobalObject* globalObject)
+         // the image with code, so that image's count is enough; and the room for datas is only address space until it is used
+         // (commitDatasThrough()): a realm costs what its code touches, not the 400 MB that committing all of it would count
+         // against an address space limit or strict overcommit.
++        ASSERT(runsCodeOfImage(vm));
+         Image* image = Image::withCode();
+         numberOfFunctions = image ? image->header().numberOfFunctions : maxFunctions;
+         size = sizeFromInstanceFor(numberOfFunctions);
+diff --git a/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp b/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp
+index 16a64d2446..d065c9ebb6 100644
+--- a/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp
++++ b/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp
+@@ -235,7 +235,8 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
+         // Code that was compiled with the whole program in front of it finds the variables of a module without looking for the
+         // module: see AOT::Instance::placeForEnvironment().
+         void* place = nullptr;
+-        if (isPrelinked() && AOT::Image::environmentsSize()) {
++        // (Not in a VM that runs no compiled code: it has no place for them, and asking its realm's Instance for one would make it.)
++        if (isPrelinked() && AOT::Image::environmentsSize() && AOT::runsCodeOfImage(vm)) {
+             AOT::ImageEnvironment environment = AOT::Image::environmentOf(prelinkedIndex());
+             if (environment.distance && environment.size == JSModuleEnvironment::allocationSize(symbolTable, jsModule->importSlotCount())) {
+                 place = AOT::Instance::ensure(globalObject).placeForEnvironment(environment);
+diff --git a/Source/bmalloc/bmalloc/StaticRegion.cpp b/Source/bmalloc/bmalloc/StaticRegion.cpp
+index ff393b2143..d6350b82de 100644
+--- a/Source/bmalloc/bmalloc/StaticRegion.cpp
++++ b/Source/bmalloc/bmalloc/StaticRegion.cpp
+@@ -17,6 +17,11 @@
+ #else
+ #include <sys/mman.h>
+ #endif
++#if BOS(LINUX)
++#include <fcntl.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
+ 
+ #if BUSE(MIMALLOC)
+ #include "mimalloc.h"
+@@ -519,6 +524,31 @@ size_t StaticRegion::sizeOfMoreBlocks()
+     return s_sizeOfMoreBlocks.load(std::memory_order_acquire);
+ }
+ 
++#if BOS(LINUX)
++// Whether the address space limit (RLIMIT_AS, ulimit -v), if there is one, leaves room for `size` more addresses and as many again
++// besides. The realms the blocks are for need addresses of their own too (some 70 MB a worker), and so does whatever else the
++// program does: blocks that took the last of the room would leave the next worker, or the next allocation, none. A worker that
++// finds no block runs without the static heap, and takes no more room than that.
++static bool addressSpaceLimitLeavesRoomFor(size_t size)
++{
++    struct rlimit limit;
++    if (getrlimit(RLIMIT_AS, &limit) || limit.rlim_cur == RLIM_INFINITY)
++        return true;
++    // (What the process has mapped, in pages: the first field. Not known, the blocks are not reserved.)
++    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return false;
++    char text[64] = { };
++    ssize_t length = read(fd, text, sizeof(text) - 1);
++    close(fd);
++    if (length <= 0)
++        return false;
++    size_t used = static_cast<size_t>(strtoull(text, nullptr, 10)) * static_cast<size_t>(sysconf(_SC_PAGESIZE));
++    size_t room = static_cast<size_t>(limit.rlim_cur);
++    return used <= room && size <= (room - used) / 2;
++}
++#endif
++
+ bool StaticRegion::reserveMoreBlocks()
+ {
+     // (Called with JSC::StaticHeap's lock of the blocks held: one thread at a time.)
+@@ -526,6 +556,12 @@ bool StaticRegion::reserveMoreBlocks()
+         return true;
+     if (s_isBuilding || s_moreBlocksWereRefused)
+         return false;
++#if BOS(LINUX)
++    if (!addressSpaceLimitLeavesRoomFor(arenaReservation)) {
++        s_moreBlocksWereRefused = true;
++        return false;
++    }
++#endif
+     // Addresses only: nothing is charged for them, not even under vm.overcommit_memory=2, until a block is made writable. Only when
+     // the first blocks are taken, so that a program with fewer realms reserves no more than before (RLIMIT_AS counts addresses).
+     void* wanted = reinterpret_cast<void*>(startOfMoreBlocks());
+-- 
+2.53.0
+

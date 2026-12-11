@@ -2,8 +2,9 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../../../src/core/agent-session.ts";
+import type { AgentSessionRuntimeDiagnostic } from "../../../src/core/agent-session-runtime.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
-import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
+import { getMarkdownTheme, initTheme, setShadedCodeBlocks } from "../../../src/modes/interactive/theme/theme.ts";
 import { createHarness, createTestUiContext } from "../harness.ts";
 
 type LoadedResourcesResult<T> = { [K in keyof T]: T[K] } & { diagnostics: [] };
@@ -55,21 +56,25 @@ type ReloadCommandContext = {
 	session: {
 		isStreaming: boolean;
 		isCompacting: boolean;
-		reload: (options?: { beforeSessionStart?: () => void | Promise<void> }) => Promise<void>;
 		resourceLoader: { getThemes: () => { themes: [] } };
 		extensionRunner: unknown;
-		modelRegistry: { getError: () => string | undefined };
+		modelRuntime: { getError: () => string | undefined };
+	};
+	runtimeHost: {
+		reload: (options?: { beforeSessionStart?: () => void | Promise<void> }) => Promise<void>;
+		takeUnreportedDiagnostics: () => AgentSessionRuntimeDiagnostic[];
 	};
 	settingsManager: {
 		getHttpIdleTimeoutMs: () => number;
 		getHideThinkingBlock: () => boolean;
+		getShadedCodeBlocks: () => boolean;
 		getOutputPad: () => 0 | 1;
 		getEditorPaddingX: () => number;
 		getAutocompleteMaxVisible: () => number;
 		getShowHardwareCursor: () => boolean;
 		getClearOnShrink: () => boolean;
 	};
-	keybindings: { reload: () => void };
+	keybindings: { reload: () => void; getLoadError: () => string | undefined };
 	customHeader?: unknown;
 	builtInHeader?: unknown;
 	editorContainer: { clear: () => void; addChild: (component: unknown) => void };
@@ -87,6 +92,8 @@ type ReloadCommandContext = {
 	setupAutocompleteProvider: () => void;
 	setupExtensionShortcuts: (runner: unknown) => void;
 	showLoadedResources: (options: unknown) => void;
+	applyRuntimeSettings: () => void;
+	showRuntimeDiagnostics: (diagnostics: readonly AgentSessionRuntimeDiagnostic[]) => void;
 	maybeSaveImplicitProjectTrustAfterReload: () => boolean;
 	showStatus: (message: string) => void;
 	showWarning: (message: string) => void;
@@ -106,9 +113,17 @@ const interactiveModePrototype = InteractiveMode.prototype as unknown as Interac
 
 type ReloadCommandContextOverrides = Omit<
 	Partial<ReloadCommandContext>,
-	"session" | "settingsManager" | "keybindings" | "editorContainer" | "ui" | "defaultEditor" | "themeController"
+	| "session"
+	| "runtimeHost"
+	| "settingsManager"
+	| "keybindings"
+	| "editorContainer"
+	| "ui"
+	| "defaultEditor"
+	| "themeController"
 > & {
 	session?: Partial<ReloadCommandContext["session"]>;
+	runtimeHost?: Partial<ReloadCommandContext["runtimeHost"]>;
 	settingsManager?: Partial<ReloadCommandContext["settingsManager"]>;
 	keybindings?: Partial<ReloadCommandContext["keybindings"]>;
 	editorContainer?: Partial<ReloadCommandContext["editorContainer"]>;
@@ -124,17 +139,22 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 		session: {
 			isStreaming: false,
 			isCompacting: false,
+			resourceLoader: { getThemes: () => ({ themes: [] }) },
+			extensionRunner: {},
+			modelRuntime: { getError: () => undefined },
+			...overrides.session,
+		},
+		runtimeHost: {
 			reload: async (options) => {
 				await options?.beforeSessionStart?.();
 			},
-			resourceLoader: { getThemes: () => ({ themes: [] }) },
-			extensionRunner: {},
-			modelRegistry: { getError: () => undefined },
-			...overrides.session,
+			takeUnreportedDiagnostics: () => [],
+			...overrides.runtimeHost,
 		},
 		settingsManager: {
 			getHttpIdleTimeoutMs: () => 0,
 			getHideThinkingBlock: () => false,
+			getShadedCodeBlocks: () => false,
 			getOutputPad: () => 1,
 			getEditorPaddingX: () => 1,
 			getAutocompleteMaxVisible: () => 10,
@@ -142,7 +162,7 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 			getClearOnShrink: () => false,
 			...overrides.settingsManager,
 		},
-		keybindings: { reload: () => {}, ...overrides.keybindings },
+		keybindings: { reload: () => {}, getLoadError: () => undefined, ...overrides.keybindings },
 		editorContainer: { clear: () => {}, addChild: () => {}, ...overrides.editorContainer },
 		ui: {
 			setFocus: () => {},
@@ -161,6 +181,8 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 		setupAutocompleteProvider: overrides.setupAutocompleteProvider ?? (() => {}),
 		setupExtensionShortcuts: overrides.setupExtensionShortcuts ?? (() => {}),
 		showLoadedResources: overrides.showLoadedResources ?? (() => {}),
+		applyRuntimeSettings: overrides.applyRuntimeSettings ?? (() => {}),
+		showRuntimeDiagnostics: overrides.showRuntimeDiagnostics ?? (() => {}),
 		maybeSaveImplicitProjectTrustAfterReload: overrides.maybeSaveImplicitProjectTrustAfterReload ?? (() => false),
 		showStatus: overrides.showStatus ?? (() => {}),
 		showWarning: overrides.showWarning ?? (() => {}),
@@ -416,13 +438,36 @@ describe("regression #5943: session_start transient UI", () => {
 		}
 	});
 
+	it("refreshes shadedCodeBlocks before rebuilding chat during reload", async () => {
+		initTheme("dark", false);
+		setShadedCodeBlocks(false);
+		const shadedAtRebuild: boolean[] = [];
+		const context = createReloadCommandContext({
+			settingsManager: { getShadedCodeBlocks: () => true },
+			runtimeHost: {
+				reload: async (options) => {
+					await options?.beforeSessionStart?.();
+				},
+			},
+			rebuildChatFromMessages: () => {
+				shadedAtRebuild.push(getMarkdownTheme().codeBlockBg !== undefined);
+			},
+		});
+		try {
+			await interactiveModePrototype.handleReloadCommand.call(context);
+			expect(shadedAtRebuild).toEqual([true]);
+		} finally {
+			setShadedCodeBlocks(false);
+		}
+	});
+
 	it("refreshes hideThinkingBlock before rebuilding chat during reload", async () => {
 		initTheme("dark", false);
 		const events: string[] = [];
 		let context: ReloadCommandContext;
 		context = createReloadCommandContext({
 			settingsManager: { getHideThinkingBlock: () => true },
-			session: {
+			runtimeHost: {
 				reload: async (options) => {
 					events.push("reload");
 					await options?.beforeSessionStart?.();
@@ -438,6 +483,31 @@ describe("regression #5943: session_start transient UI", () => {
 
 		expect(context.hideThinkingBlock).toBe(true);
 		expect(events).toEqual(["reload", "rebuild:true", "start:true"]);
+	});
+
+	// Reload drains settings errors into the runtime diagnostics; /reload must show them like /new does.
+	it("shows the runtime diagnostics collected by reload", async () => {
+		initTheme("dark", false);
+		const warning: AgentSessionRuntimeDiagnostic = {
+			type: "warning",
+			message: "Invalid settings file settings.json",
+		};
+		const shown: AgentSessionRuntimeDiagnostic[] = [];
+		const errors: string[] = [];
+		const context = createReloadCommandContext({
+			runtimeHost: { takeUnreportedDiagnostics: () => [warning] },
+			showRuntimeDiagnostics: (diagnostics) => {
+				shown.push(...diagnostics);
+			},
+			showError: (message) => {
+				errors.push(message);
+			},
+		});
+
+		await interactiveModePrototype.handleReloadCommand.call(context);
+
+		expect(errors).toEqual([]);
+		expect(shown).toEqual([warning]);
 	});
 
 	it("keeps the reload blocker focused until async reload completes", async () => {
@@ -456,7 +526,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		const context = createReloadCommandContext({
 			editor,
-			session: {
+			runtimeHost: {
 				reload: async (options) => {
 					await options?.beforeSessionStart?.();
 					markReloadWaiting();

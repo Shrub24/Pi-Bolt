@@ -9,6 +9,7 @@ import type {
 	ClassifierContext,
 	ImageContent,
 	ImagesContext,
+	ImagesOptions,
 	ModelType,
 	ModelTypeMap,
 	TextContent,
@@ -22,15 +23,15 @@ import {
 	loadQuickJSWasm,
 	parseCodemodeSource,
 	renderToolSample,
-	toCodemodeIdentifier,
 } from "@earendil-works/pi-codemode";
+import { DISCOVERY_GLOBALS, type DiscoveryCatalog, discover } from "@earendil-works/pi-codemode/discovery";
 import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../config.ts";
 import type { ExtensionToolContext, ToolNamespace } from "../../core/extensions/types.ts";
+import { NESTED_CALL_LIMITS } from "../../core/nested-tool-calls.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
-import { formatSize } from "../../core/tools/truncate.ts";
+import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.ts";
-import { Bm25Ranker, createToolSearchDocument, DEFAULT_TOOL_SEARCH_LIMIT } from "../tool-search/tool.ts";
 import {
 	CODEMODE_DOCS_PATH,
 	CODEMODE_STORE_ENTRY_TYPE,
@@ -55,12 +56,64 @@ const MAX_CONCURRENT_MODEL_CALLS = 4;
  */
 const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 // Shared across calls and sessions. Allow one replacement while a cancelled worker is still exiting.
-const MAX_CONCURRENT_CODEMODE_WORKERS = 2;
+const DEFAULT_MAX_CODEMODE_WORKERS = 2;
+
+/** `PI_CODEMODE_MAX_WORKERS` if it is a positive integer. Read per call so SDK hosts can set it at runtime. */
+function maxCodemodeWorkers(): number {
+	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
+	return Number.isInteger(value) && value > 0 ? value : DEFAULT_MAX_CODEMODE_WORKERS;
+}
+/**
+ * How long a script waits for a free worker before failing. Bounds the wait when every worker is
+ * held by a script that waits on another script, for example an in-process subagent that uses codemode.
+ */
+const CODEMODE_WORKER_WAIT_MS = 60_000;
 let activeCodemodeWorkers = 0;
+/** Scripts waiting for a worker, in arrival order. */
+const codemodeWorkerWaiters: (() => void)[] = [];
+
+/**
+ * Reserve one worker slot, waiting in arrival order while all are taken. Resolves with why it could
+ * not reserve one: the signal aborted, or `timeoutMs` passed.
+ */
+function reserveCodemodeWorker(
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): Promise<"reserved" | "aborted" | "timeout"> {
+	if (signal?.aborted) return Promise.resolve("aborted");
+	return new Promise((resolve) => {
+		const settle = (outcome: "reserved" | "aborted" | "timeout") => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			const index = codemodeWorkerWaiters.indexOf(grant);
+			if (index >= 0) codemodeWorkerWaiters.splice(index, 1);
+			resolve(outcome);
+		};
+		const grant = () => settle("reserved");
+		const onAbort = () => settle("aborted");
+		const timer = setTimeout(() => settle("timeout"), timeoutMs);
+		codemodeWorkerWaiters.push(grant);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		admitCodemodeWorkers();
+	});
+}
+
+/** Give free slots to waiting scripts in arrival order. */
+function admitCodemodeWorkers(): void {
+	while (codemodeWorkerWaiters.length > 0 && activeCodemodeWorkers < maxCodemodeWorkers()) {
+		activeCodemodeWorkers++;
+		codemodeWorkerWaiters.shift()?.();
+	}
+}
+
+function releaseCodemodeWorker(): void {
+	activeCodemodeWorkers--;
+	admitCodemodeWorkers();
+}
 const MODEL_TYPES: ReadonlySet<string> = new Set<ModelType>(["chat", "image", "classifier"]);
 
 function truncateText(text: string, maxChars: number): string {
-	return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
+	return text.length > maxChars ? `${sliceHead(text, maxChars - 3)}...` : text;
 }
 
 function previewArgs(args: unknown): string {
@@ -203,6 +256,39 @@ function checkImagesContext(context: unknown): ImagesContext {
 	return context as unknown as ImagesContext;
 }
 
+type CodemodeImagesOptions = Pick<ImagesOptions, "aspectRatio" | "size">;
+
+const IMAGES_OPTION_KEYS = new Set(["aspectRatio", "size"]);
+
+/** Validate optional generation options from a script; unknown keys throw, so typos and request fields such as `apiKey` never pass silently. */
+function checkImagesOptions(options: unknown): CodemodeImagesOptions | undefined {
+	if (options === undefined || options === null) return undefined;
+	const fail = (problem: string) =>
+		new Error(
+			`models.generateImages() ${problem}. Expected options: { aspectRatio?, size? }. See "Generate images" in ${CODEMODE_DOCS_PATH}.`,
+		);
+	if (typeof options !== "object" || Array.isArray(options)) {
+		throw fail(`expects an options object as its third argument, got ${describeValue(options)}`);
+	}
+	const record = options as Record<string, unknown>;
+	const unknownKey = Object.keys(record).find((key) => !IMAGES_OPTION_KEYS.has(key));
+	if (unknownKey !== undefined) throw fail(`does not accept options.${unknownKey}`);
+	const checked: CodemodeImagesOptions = {};
+	if (record.aspectRatio !== undefined) {
+		if (typeof record.aspectRatio !== "string" || record.aspectRatio.trim().length === 0) {
+			throw fail(`options.aspectRatio must be a non-empty string, got ${describeValue(record.aspectRatio)}`);
+		}
+		checked.aspectRatio = record.aspectRatio.trim();
+	}
+	if (record.size !== undefined) {
+		if (typeof record.size !== "string" || record.size.trim().length === 0) {
+			throw fail(`options.size must be a non-empty string, got ${describeValue(record.size)}`);
+		}
+		checked.size = record.size.trim();
+	}
+	return Object.keys(checked).length > 0 ? checked : undefined;
+}
+
 /** The fields of `ClassifierResult` and `AssistantImages` that a nested call row reports. */
 interface ModelCallResult {
 	stopReason: "stop" | "error" | "aborted";
@@ -319,12 +405,13 @@ function joinAdjacentText(items: (TextContent | ImageContent)[]): (TextContent |
 	return joined;
 }
 
-function formatCallSummary(calls: readonly CodemodeNestedCall[]): string {
+function formatCallSummary({ calls, omittedCalls }: CodemodeToolDetails): string {
 	if (calls.length === 0) return "No tool calls were made.";
-	return `Tool calls made before the failure (they are not undone): ${calls.map((call) => `${call.name} (${call.status})`).join(", ")}`;
+	const omitted = omittedCalls ? `, and ${omittedCalls} later calls not listed` : "";
+	return `Tool calls made before the failure (they are not undone): ${calls.map((call) => `${call.name} (${call.status})`).join(", ")}${omitted}`;
 }
 
-function formatError(result: Extract<CodemodeResult, { ok: false }>, calls: readonly CodemodeNestedCall[]): string {
+function formatError(result: Extract<CodemodeResult, { ok: false }>, details: CodemodeToolDetails): string {
 	const { error } = result;
 	const head =
 		error.kind === "script"
@@ -334,7 +421,7 @@ function formatError(result: Extract<CodemodeResult, { ok: false }>, calls: read
 				: error.kind === "aborted"
 					? `Script aborted: ${error.message}`
 					: `Script sandbox failed: ${error.message}`;
-	return `${head}\n\n${formatCallSummary(calls)}`;
+	return `${head}\n\n${formatCallSummary(details)}`;
 }
 
 /** Write the full text output to a temp file, like bash does for truncated output. */
@@ -405,8 +492,8 @@ async function truncateOutput(
 	const headChars = Math.floor(budget / 2);
 	const tailChars = budget - headChars;
 	const removed = combined.length - headChars - tailChars;
-	const head = combined.slice(0, headChars);
-	const tail = tailChars > 0 ? combined.slice(-tailChars) : "";
+	const head = sliceHead(combined, headChars);
+	const tail = sliceTail(combined, tailChars);
 	let text = `Warning: truncated output (original token count: ${Math.ceil(combined.length / CHARS_PER_TOKEN)})\nTotal output lines: ${combined.split("\n").length}\n\n${head}…${Math.ceil(removed / CHARS_PER_TOKEN)} tokens truncated…${tail}`;
 	const spilled = await spillOutput(combined);
 	text +=
@@ -434,6 +521,57 @@ function toScriptValue(tool: AgentTool<any>, outcome: AgentToolCallOutcome): unk
 }
 
 /**
+ * The nested call rows of one script, published through `onUpdate` as they change. Each update
+ * copies every row, so a script that loops over calls would cost quadratic time and memory (in RPC
+ * mode, every update is queued as a JSON line). Like the session's nested-call record, it lists at
+ * most `NESTED_CALL_LIMITS.maxCalls` rows; later calls are only counted, with their cost.
+ */
+class CodemodeCallLog {
+	readonly calls: CodemodeNestedCall[] = [];
+	private omittedCalls = 0;
+	private omittedCost = 0;
+	private readonly onUpdate: ((result: AgentToolResult<CodemodeToolDetails>) => void) | undefined;
+
+	constructor(onUpdate: ((result: AgentToolResult<CodemodeToolDetails>) => void) | undefined) {
+		this.onUpdate = onUpdate;
+	}
+
+	/** Add the row of a starting call, or count the call once the list is full. */
+	start(record: CodemodeNestedCall): void {
+		if (this.calls.length >= NESTED_CALL_LIMITS.maxCalls) {
+			this.omittedCalls++;
+			// One update marks the list incomplete; omitted calls publish nothing else.
+			if (this.omittedCalls === 1) this.publish();
+			return;
+		}
+		this.calls.push(record);
+		this.publish();
+	}
+
+	/** Publish the finished row, or add the cost of an omitted call. */
+	finish(record: CodemodeNestedCall): void {
+		if (!this.calls.includes(record)) {
+			this.omittedCost += record.cost ?? 0;
+			return;
+		}
+		this.publish();
+	}
+
+	snapshot(): CodemodeToolDetails {
+		const details: CodemodeToolDetails = { calls: this.calls.map((call) => ({ ...call })) };
+		if (this.omittedCalls > 0) {
+			details.omittedCalls = this.omittedCalls;
+			details.omittedCost = this.omittedCost;
+		}
+		return details;
+	}
+
+	publish(): void {
+		this.onUpdate?.({ content: [], details: this.snapshot() });
+	}
+}
+
+/**
  * Run one script. Without a session context (a plain Agent or a direct call) scripts cannot call
  * tools, `store()` starts empty, and writes are dropped.
  */
@@ -447,7 +585,7 @@ export async function executeCodemode(
 ): Promise<AgentToolResult<CodemodeToolDetails>> {
 	const startedAt = performance.now();
 	const { code, options: sourceOptions } = parseCodemodeSource(input.code);
-	const calls: CodemodeNestedCall[] = [];
+	const log = new CodemodeCallLog(onUpdate);
 	// Usage of the script's `models.*` calls. Nested tool calls report theirs through the session.
 	let modelUsage: Usage | undefined;
 	// Images returned by `models.generateImages()`, to notice a script that never shows them.
@@ -459,10 +597,8 @@ export async function executeCodemode(
 		modelUsage = modelUsage ? combineUsage(modelUsage, usage) : usage;
 	};
 
-	const snapshot = (): CodemodeToolDetails => ({ calls: calls.map((call) => ({ ...call })) });
-	const publish = () => onUpdate?.({ content: [], details: snapshot() });
 	// Show the script as running before its first nested call, so the row's timer starts.
-	publish();
+	log.publish();
 
 	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
 	// ALL_TOOLS entries carry the declaration.
@@ -480,8 +616,7 @@ export async function executeCodemode(
 				args: previewArgs(args),
 				status: "running",
 			};
-			calls.push(record);
-			publish();
+			log.start(record);
 			const callStartedAt = performance.now();
 			// Only tools from ctx.tools are callable, so ctx is set here.
 			if (!ctx) throw new Error("Tool calls need a session");
@@ -494,45 +629,78 @@ export async function executeCodemode(
 			} else {
 				record.status = "ok";
 			}
-			publish();
+			log.finish(record);
 			return toScriptValue(tool, outcome);
 		},
 	}));
 
-	const sandbox = new CodemodeSandbox({
-		tools: sandboxTools,
-		globals: [
-			...createDiscoveryGlobals(callable, samples, options),
-			...(options.models && ctx
-				? createModelGlobals(ctx.modelRegistry, toolCallId, calls, publish, addModelUsage, addGeneratedImages)
-				: []),
-		],
-		timeoutMs: sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY,
-		memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
-		wasm: loadQuickJSWasm(getQuickJSWasmPath()),
-		workerUrl: getCodemodeWorkerSpecifier(),
-		acquireWorker: () => {
-			if (activeCodemodeWorkers >= MAX_CONCURRENT_CODEMODE_WORKERS) {
-				throw new Error(
-					`Codemode worker limit reached (${MAX_CONCURRENT_CODEMODE_WORKERS} workers are still running or shutting down). Retry after they exit.`,
-				);
-			}
-			activeCodemodeWorkers++;
-			return () => {
-				activeCodemodeWorkers--;
-			};
-		},
-	});
+	// The wait for a worker counts toward the script's deadline.
+	const deadline = sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY;
+	const waitStartedAt = performance.now();
+	const admission = await reserveCodemodeWorker(signal, Math.min(deadline, CODEMODE_WORKER_WAIT_MS));
+	const waitedMs = performance.now() - waitStartedAt;
+	if (admission !== "reserved") {
+		const waited = ((performance.now() - startedAt) / 1000).toFixed(1);
+		const reason = signal?.reason;
+		const error =
+			admission === "aborted"
+				? `Script aborted: ${reason instanceof Error ? reason.message : "Execution aborted"}`
+				: deadline <= CODEMODE_WORKER_WAIT_MS
+					? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
+					: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxCodemodeWorkers()} workers, shared by every session in this process, are held by other scripts. Retry after they finish.`;
+		return {
+			content: [
+				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
+				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
+			],
+			details: log.snapshot(),
+			isError: true,
+		};
+	}
+	// The reservation covers the one worker this script starts. A launch that resumes after the result
+	// settled finds it released and starts no worker.
+	let reserved = true;
 
+	let sandbox: CodemodeSandbox | undefined;
 	let result: CodemodeResult;
 	try {
+		sandbox = new CodemodeSandbox({
+			tools: sandboxTools,
+			globals: [
+				...createDiscoveryGlobals(callable, options),
+				...(options.models && ctx
+					? createModelGlobals(
+							ctx.modelRegistry,
+							toolCallId,
+							ctx.sessionManager.getSessionId(),
+							log,
+							addModelUsage,
+							addGeneratedImages,
+						)
+					: []),
+			],
+			timeoutMs: Math.max(1, Math.round(deadline - waitedMs)),
+			memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
+			wasm: loadQuickJSWasm(getQuickJSWasmPath()),
+			workerUrl: getCodemodeWorkerSpecifier(),
+			acquireWorker: () => {
+				if (!reserved) throw new Error("The script already settled");
+				// From here the sandbox releases the slot when the worker actually exits.
+				reserved = false;
+				return releaseCodemodeWorker;
+			},
+		});
 		const store = ctx ? readCodemodeStore(ctx.sessionManager.getBranch()) : {};
 		result = await sandbox.execute(code, { signal, store });
 	} finally {
-		await sandbox.close();
+		await sandbox?.close();
+		if (reserved) {
+			reserved = false;
+			releaseCodemodeWorker();
+		}
 	}
 	// Calls still marked running were cut off by the script ending, a timeout, or an abort.
-	for (const call of calls) {
+	for (const call of log.calls) {
 		if (call.status === "running") call.status = "cancelled";
 	}
 
@@ -546,7 +714,7 @@ export async function executeCodemode(
 		if (result.value !== undefined) scriptOutput.push({ type: "text", text: valueText(result.value) });
 	}
 	const items = formatOutput(scriptOutput);
-	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
+	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, log.snapshot())}` });
 	if (generatedImages > 0 && !items.some((item) => item.type === "image")) {
 		items.push({
 			type: "text",
@@ -563,7 +731,7 @@ export async function executeCodemode(
 	const output = joinAdjacentText(await saveImages(truncated.items));
 	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
-	const details = snapshot();
+	const details = log.snapshot();
 	if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
 	return {
 		content: [{ type: "text", text: header }, ...output],
@@ -574,86 +742,30 @@ export async function executeCodemode(
 }
 
 /**
- * Whether `query` names the namespace: its name or one of its aliases, as written or as the same
- * script identifier (`dev-radius` and `dev_radius` are both `dev_radius`).
+ * `api()`, `searchTools()`, `describeTool()`, and `describeNamespace()`: lookup and ranked search over the script's
+ * nested tools and their namespaces. The catalog is built on the first call, so scripts that look nothing up do not
+ * pay for it.
  */
-function isNamespaceName(namespace: ToolNamespace, query: string): boolean {
-	const queryId = toCodemodeIdentifier(query);
-	return [namespace.name, ...(namespace.aliases ?? [])].some(
-		(name) => name === query || toCodemodeIdentifier(name) === queryId,
-	);
-}
-
-/**
- * `searchTools()`, `describeTool()`, and `describeNamespace()`: ranked search and lookup over the
- * script's nested tools and their namespaces.
- */
-function createDiscoveryGlobals(
-	tools: readonly AgentTool<any>[],
-	samples: ReadonlyMap<string, string>,
-	options: CodemodeToolOptions,
-): CodemodeTool[] {
-	const ranker = new Bm25Ranker();
-	const entry = (name: string) => ({ name: toCodemodeIdentifier(name), description: samples.get(name) ?? "" });
-	return [
-		{
-			name: "searchTools",
-			spread: true,
-			execute: (args) => {
-				const [query, searchOptions] = args as [unknown, { limit?: unknown; namespace?: unknown } | undefined];
-				if (typeof query !== "string") throw new Error("searchTools() expects a query string");
-				const limit = searchOptions?.limit ?? DEFAULT_TOOL_SEARCH_LIMIT;
-				if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) {
-					throw new Error("searchTools() limit must be a positive integer");
-				}
-				const namespace = searchOptions?.namespace;
-				if (namespace !== undefined && namespace !== null && typeof namespace !== "string") {
-					throw new Error("searchTools() namespace must be a string");
-				}
-				const documents = tools.flatMap((tool) => {
-					const toolNamespace = options.getToolNamespace?.(tool.name);
-					if (namespace && (!toolNamespace || !isNamespaceName(toolNamespace, namespace))) return [];
-					return [createToolSearchDocument(tool, toolNamespace)];
-				});
-				return ranker.rank(query, documents, limit).map((match) => entry(match.name));
-			},
+function createDiscoveryGlobals(tools: readonly AgentTool<any>[], options: CodemodeToolOptions): CodemodeTool[] {
+	let catalog: DiscoveryCatalog | undefined;
+	const buildCatalog = (): DiscoveryCatalog => {
+		const guidelines = options.getToolGuidelines?.();
+		const namespaces = new Map<string, ToolNamespace>();
+		const catalogTools = tools.map((tool) => {
+			const namespace = options.getToolNamespace?.(tool.name);
+			if (namespace && !namespaces.has(namespace.name)) namespaces.set(namespace.name, namespace);
+			return { ...toCodemodeDeclaration(tool, guidelines?.get(tool.name)), namespace: namespace?.name };
+		});
+		return { tools: catalogTools, namespaces: [...namespaces.values()] };
+	};
+	return DISCOVERY_GLOBALS.map((name) => ({
+		name,
+		spread: true,
+		execute: (args) => {
+			catalog ??= buildCatalog();
+			return discover(catalog, name, args as unknown[]);
 		},
-		{
-			name: "describeTool",
-			spread: true,
-			execute: (args) => {
-				const [name] = args as unknown[];
-				if (typeof name !== "string") throw new Error("describeTool() expects a tool name");
-				const tool = tools.find(
-					(candidate) => candidate.name === name || toCodemodeIdentifier(candidate.name) === name,
-				);
-				return tool ? samples.get(tool.name) : undefined;
-			},
-		},
-		{
-			name: "describeNamespace",
-			spread: true,
-			execute: (args) => {
-				const [name] = args as unknown[];
-				if (typeof name !== "string") throw new Error("describeNamespace() expects a namespace name");
-				let namespace: ToolNamespace | undefined;
-				const names: string[] = [];
-				for (const tool of tools) {
-					const toolNamespace = options.getToolNamespace?.(tool.name);
-					if (!toolNamespace || !isNamespaceName(toolNamespace, name)) continue;
-					namespace ??= toolNamespace;
-					names.push(toCodemodeIdentifier(tool.name));
-				}
-				if (!namespace) return undefined;
-				return {
-					name: namespace.name,
-					...(namespace.description ? { description: namespace.description } : {}),
-					...(namespace.instructions ? { instructions: namespace.instructions } : {}),
-					tools: names,
-				};
-			},
-		},
-	];
+	}));
 }
 
 /**
@@ -664,8 +776,8 @@ function createDiscoveryGlobals(
 function createModelGlobals(
 	models: CodemodeModelRuntime,
 	toolCallId: string,
-	calls: CodemodeNestedCall[],
-	publish: () => void,
+	sessionId: string | undefined,
+	log: CodemodeCallLog,
 	addUsage: (usage: Usage) => void,
 	addGeneratedImages: (count: number) => void,
 ): CodemodeTool[] {
@@ -717,8 +829,7 @@ function createModelGlobals(
 			args: `${resolved.provider}/${resolved.id}`,
 			status: "running",
 		};
-		calls.push(record);
-		publish();
+		log.start(record);
 		const startedAt = performance.now();
 		const result = await limit(() => run(resolved, checked));
 		record.durationMs = performance.now() - startedAt;
@@ -728,7 +839,7 @@ function createModelGlobals(
 			record.cost = result.usage.cost.total;
 			addUsage(result.usage);
 		}
-		publish();
+		log.finish(record);
 		return result;
 	};
 	const implementations: Record<string, CodemodeTool["execute"]> = {
@@ -753,20 +864,26 @@ function createModelGlobals(
 		},
 		"models.classify": (args, { signal }) =>
 			runModelCall("models.classify", "classifier", args as unknown[], checkClassifierContext, (resolved, context) =>
-				models.classify(resolved, context, { signal }),
+				models.classify(resolved, context, { signal, ...(sessionId ? { sessionId } : {}) }),
 			),
-		"models.generateImages": (args, { signal }) =>
-			runModelCall(
+		"models.generateImages": (args, { signal }) => {
+			const [, , rawOptions] = args as unknown[];
+			return runModelCall(
 				"models.generateImages",
 				"image",
 				args as unknown[],
-				checkImagesContext,
-				async (resolved, context) => {
-					const result = await models.generateImages(resolved, context, { signal });
+				(context) => ({ context: checkImagesContext(context), options: checkImagesOptions(rawOptions) }),
+				async (resolved, { context, options }) => {
+					const result = await models.generateImages(resolved, context, {
+						...options,
+						signal,
+						...(sessionId ? { sessionId } : {}),
+					});
 					addGeneratedImages(result.output.filter((block) => block.type === "image").length);
 					return result;
 				},
-			),
+			);
+		},
 	};
 	return Object.entries(implementations).map(([name, execute]) => ({ name, spread: true, execute }));
 }

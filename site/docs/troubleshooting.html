@@ -15,6 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>@font-face { font-family: "Departure Mono"; src: url("../departure-mono.woff2") format("woff2"); font-weight: 400; font-display: swap; }</style>
 <link rel="stylesheet" href="docs.css">
 </head>
 <body>
@@ -24,7 +25,7 @@
     <button class="menu" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Open the documentation menu">
       <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
     </button>
-    <a class="brand" href="../"><img src="../logo.svg" alt="">Pi-Bolt</a>
+    <a class="brand" href="../"><img src="../logo.svg" alt=""><span>Pi-<b>Bolt</b></span></a>
     <a class="section-name" href="./">Docs</a>
     <button class="search-open" type="button" aria-haspopup="dialog">
       <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.6"/></svg>
@@ -33,7 +34,7 @@
     <nav class="top" aria-label="Main">
       <a href="../#benchmarks">Benchmarks</a>
       <a href="https://github.com/opensec-git/Pi-Bolt/releases/latest">Releases</a>
-      <a class="gh" href="https://github.com/opensec-git/Pi-Bolt">GitHub</a>
+      <a class="gh" href="https://github.com/opensec-git/Pi-Bolt"><span>GitHub</span><i aria-hidden="true">↗</i></a>
     </nav>
   </div>
 </header>
@@ -75,7 +76,7 @@
 [aot] image of 42467328 bytes mapped, 35635200 of them code
 [static heap] 94109736 bytes in executable, mapped: true
 [aot] image registered: true
-1.1.0 (Pi-Bolt 0.8.0, linux-x64, JIT off)</pre>
+1.4.0 (Pi-Bolt 1.0.0, linux-x64, JIT off)</pre>
 <p><code>image registered: true</code> means Pi runs its ahead-of-time compiled code. Without the variable, a healthy executable
   prints nothing extra.</p>
 
@@ -101,7 +102,10 @@
   Windows, open a new terminal after installing, or run the installer again and let it add Pi-Bolt to your PATH.</p>
 
 <h3 id="glibc-2-xx-not-found-or-no-such-file-or-directory-on-linux"><code>GLIBC_2.xx not found</code>, or <code>No such file or directory</code> on Linux<a class="anchor" href="#glibc-2-xx-not-found-or-no-such-file-or-directory-on-linux" aria-label="Link to this section">#</a></h3>
-<p>The system uses musl (Alpine) or a glibc older than 2.17. Pi-Bolt needs glibc 2.17 or later.</p>
+<p>The system has a glibc older than 2.17, or a glibc build is on a musl system (Alpine). Pi-Bolt needs glibc 2.17 or later,
+  or on musl its musl builds (<code>PIBOLT_VARIANT</code> <code>x64-musl</code>, <code>x64-musl-baseline</code> or
+  <code>x64-musl-jit</code>, which the installer picks there by itself) and <code>libstdc++</code>. Alpine on ARM64 is not
+  supported.</p>
 
 <h3 id="illegal-instruction"><code>Illegal instruction</code><a class="anchor" href="#illegal-instruction" aria-label="Link to this section">#</a></h3>
 <p>The CPU has no SSE4.2 (older than Intel Nehalem, 2008, or AMD Bulldozer, 2011). No Pi-Bolt build runs on it.</p>
@@ -184,9 +188,9 @@
 
 <footer>
   <div class="foot">
-    <p><strong>Pi-Bolt</strong> is an independent fork of <a href="https://github.com/earendil-works/pi">Pi</a>, not affiliated with
-      Pi's authors or with Oven. MIT licensed.</p>
-    <p><a href="../">Home</a> · <a href="https://github.com/opensec-git/Pi-Bolt">GitHub</a> ·
+    <p>© 2026 OpenSec · <strong>Pi-Bolt</strong> is an independent fork of <a href="https://github.com/earendil-works/pi">Pi</a>, not
+      affiliated with Pi's authors or with Oven. MIT licensed.</p>
+    <p class="micro"><a href="../">Home</a> · <a href="https://github.com/opensec-git/Pi-Bolt">GitHub</a> ·
       <a href="https://www.npmjs.com/package/pi-bolt">npm</a> · <a href="https://pi.dev/docs/latest">Pi documentation</a></p>
   </div>
 </footer>

@@ -1,20 +1,23 @@
-import * as os from "node:os";
 import { pathToFileURL } from "node:url";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import { getCapabilities, getImageDimensions, hyperlink, imageFallback } from "@earendil-works/pi-tui";
+import {
+	getCapabilities,
+	getImageDimensions,
+	hyperlink,
+	imageFallback,
+	type SanitizedTerminalText,
+	sanitizeTerminalText,
+	sanitizeTerminalTextFrom,
+} from "@earendil-works/pi-tui";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
-import { resolvePath } from "../../utils/paths.ts";
+import { resolvePath, shortenHomePath } from "../../utils/paths.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
 import type { ToolRenderContext } from "../extensions/types.ts";
 
 export function shortenPath(path: unknown): string {
 	if (typeof path !== "string") return "";
-	const home = os.homedir();
-	if (path.startsWith(home)) {
-		return `~${path.slice(home.length)}`;
-	}
-	return path;
+	return shortenHomePath(path);
 }
 
 export function linkPath(styledText: string, rawPath: string, cwd: string): string {
@@ -23,10 +26,43 @@ export function linkPath(styledText: string, rawPath: string, cwd: string): stri
 	return hyperlink(styledText, pathToFileURL(absolutePath).href);
 }
 
+/**
+ * A tool call argument as text to show, or null when it is not a string. The model wrote it: escape sequences in it are
+ * removed (sanitizeTerminalText()), so it cannot draw over the call's header or its command line.
+ */
 export function str(value: unknown): string | null {
-	if (typeof value === "string") return value;
+	if (typeof value === "string") return sanitizeArgument(value);
 	if (value == null) return "";
 	return null;
+}
+
+/**
+ * Long arguments str() sanitised last, most recent last. An argument streaming in (a file's content) is shown again for
+ * each chunk: what was sanitised of it the time before is kept, and only the text added since is gone through.
+ */
+const sanitizedArguments: SanitizedTerminalText[] = [];
+const SANITIZED_ARGUMENTS_KEPT = 4;
+/** Shorter arguments (a path, a pattern) are sanitised whole: that costs less than looking for them. */
+const SANITIZED_ARGUMENT_MIN_LENGTH = 1024;
+
+/** sanitizeTerminalText(text), from what a shorter text it begins with was sanitised to when there is one. */
+function sanitizeArgument(text: string): string {
+	if (text.length < SANITIZED_ARGUMENT_MIN_LENGTH) return sanitizeTerminalText(text);
+	let previous: SanitizedTerminalText | undefined;
+	for (let i = sanitizedArguments.length - 1; i >= 0; i--) {
+		const entry = sanitizedArguments[i];
+		if (text.length >= entry.raw.length && text.startsWith(entry.raw)) {
+			previous = entry;
+			sanitizedArguments.splice(i, 1);
+			break;
+		}
+	}
+	const sanitized = sanitizeTerminalTextFrom(text, previous);
+	sanitizedArguments.push(sanitized);
+	if (sanitizedArguments.length > SANITIZED_ARGUMENTS_KEPT) {
+		sanitizedArguments.shift();
+	}
+	return sanitized.text;
 }
 
 function parseLineNumber(value: unknown): number | undefined {
@@ -55,16 +91,21 @@ export function normalizeDisplayText(text: string): string {
 	return text.replace(/\r/g, "");
 }
 
+function cleanToolText(block: { text?: string }): string {
+	return normalizeDisplayText(sanitizeBinaryOutput(stripAnsi(block.text || "")));
+}
+
 export function getTextOutput(
 	result: { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> } | undefined,
 	showImages: boolean,
 ): string {
 	if (!result) return "";
+	if (result.content.length === 1 && result.content[0]?.type === "text") return cleanToolText(result.content[0]);
 
 	const textBlocks = result.content.filter((c) => c.type === "text");
 	const imageBlocks = result.content.filter((c) => c.type === "image");
 
-	let output = textBlocks.map((c) => sanitizeBinaryOutput(stripAnsi(c.text || "")).replace(/\r/g, "")).join("\n");
+	let output = textBlocks.map(cleanToolText).join("\n");
 
 	const caps = getCapabilities();
 	if (imageBlocks.length > 0 && (!caps.images || !showImages)) {
@@ -95,7 +136,9 @@ const COLLAPSED_ARGS_CHARS = 100;
  * line below the title, with strings shown raw and continuation lines indented.
  */
 export function formatToolCallWithArgs(title: string, args: unknown, theme: Theme, expanded: boolean): string {
-	const header = theme.fg("toolTitle", theme.bold(title));
+	// (The title can come from an MCP server, the arguments from the model: sanitizeTerminalText() keeps escape sequences in
+	// either from acting on the terminal. JSON.stringify() escapes C0 controls, but not DEL and C1 controls.)
+	const header = theme.fg("toolTitle", theme.bold(sanitizeTerminalText(title)));
 	if (args == null) return header;
 	const entries =
 		typeof args === "object" && !Array.isArray(args)
@@ -105,13 +148,14 @@ export function formatToolCallWithArgs(title: string, args: unknown, theme: Them
 	if (expanded) {
 		const lines = entries.map(([key, value]) => {
 			const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
-			return `  ${key}: ${replaceTabs(text).replace(/\r/g, "").split("\n").join("\n    ")}`;
+			const shown = replaceTabs(sanitizeTerminalText(text)).replace(/\r/g, "");
+			return `  ${sanitizeTerminalText(key)}: ${shown.split("\n").join("\n    ")}`;
 		});
 		return `${header}\n${theme.fg("muted", lines.join("\n"))}`;
 	}
 	const pairs = entries.map(([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`).join(" ");
 	const preview = pairs.length > COLLAPSED_ARGS_CHARS ? `${pairs.slice(0, COLLAPSED_ARGS_CHARS - 3)}...` : pairs;
-	return `${header} ${theme.fg("muted", preview)}`;
+	return `${header} ${theme.fg("muted", sanitizeTerminalText(preview))}`;
 }
 
 /** Duration as `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`. */
@@ -128,7 +172,7 @@ export function formatToolDuration(ms: number): string {
 }
 
 /** Renderer state of {@link startToolTimer} and {@link toolTimerText}, kept in `ToolRenderContext.state`. */
-interface ToolTimerState {
+export interface ToolTimerState {
 	startedAt?: number;
 	endedAt?: number;
 	interval?: ReturnType<typeof setInterval>;
@@ -144,13 +188,25 @@ export function startToolTimer(context: ToolRenderContext<ToolTimerState>): void
 }
 
 /**
+ * Stop the row's clock for good: for a row that gets no final result (it left the transcript, or its run ended).
+ * Claim T5: otherwise its 1 s timer keeps asking for frames, and keeps the row alive, for the rest of the session.
+ */
+export function stopToolTimer(state: ToolTimerState): void {
+	if (state.startedAt !== undefined) state.endedAt ??= Date.now();
+	if (state.interval) {
+		clearInterval(state.interval);
+		state.interval = undefined;
+	}
+}
+
+/**
  * The row's timing line, from `renderResult`: `Elapsed 4.2s` while the result is partial, redrawn
  * every second, and `Took 4.2s` once it is final. Undefined when the row has no start time and no
  * recorded duration.
  */
 export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPartial: boolean): string | undefined {
 	const state = context.state;
-	if (state.startedAt !== undefined && isPartial && !state.interval) {
+	if (state.startedAt !== undefined && state.endedAt === undefined && isPartial && !state.interval) {
 		state.interval = setInterval(() => context.invalidate(), 1000);
 	}
 	if (!isPartial || context.isError) {

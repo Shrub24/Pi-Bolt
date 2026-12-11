@@ -13,12 +13,39 @@ import type {
 import { estimateContextTokens } from "../utils/estimate.ts";
 
 const CONTEXT_SAFETY_TOKENS = 4096;
+// OpenRouter counts the input with its own tokenizer and rejects input + max_tokens above the
+// window before routing. It counted prose up to 12% above the provider's count (#10497).
+const CONTEXT_SAFETY_RATIO = 0.15;
+// The 15% margin is kept only while it leaves at least this much output. Otherwise (a nearly full
+// large window, or any small window such as a 32k local model) only the fixed margin is kept, and
+// output is capped at this size so an OpenRouter overcount still fits for a while before compaction.
+const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
 const MIN_MAX_TOKENS = 1;
+// Least output worth a request. With less room the request fails as a context overflow instead of being sent with a
+// cap of a few tokens, so overflow recovery compacts first (upstream #12626, #12293, #12482).
+const MIN_USABLE_OUTPUT_TOKENS = 1024;
 
+/**
+ * Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. Throws a
+ * context overflow error when the room left is below the least usable output (or below `maxTokens`, when that is
+ * smaller), unless the window itself is too small for that.
+ */
 export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
 	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
-	const available = model.contextWindow - estimateContextTokens(context).tokens - CONTEXT_SAFETY_TOKENS;
-	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, available));
+	const input = estimateContextTokens(context).tokens;
+	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
+	let room = model.contextWindow - input - margin;
+	if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {
+		room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
+	}
+	// A window smaller than the margin plus the least usable output (test and toy models) keeps the old floor of 1.
+	const usableWindow = model.contextWindow > CONTEXT_SAFETY_TOKENS + MIN_USABLE_OUTPUT_TOKENS;
+	if (usableWindow && room < Math.max(MIN_MAX_TOKENS, Math.min(maxTokens, MIN_USABLE_OUTPUT_TOKENS))) {
+		throw new Error(
+			`Context window exceeded: the input (about ${input} tokens) leaves ${Math.max(0, room)} tokens for output in the ${model.contextWindow}-token context window`,
+		);
+	}
+	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
 }
 
 export function resolveSamplingParams(
@@ -45,16 +72,22 @@ export function buildBaseOptions(
 		samplingParams,
 		maxTokens: clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens),
 		signal: options?.signal,
-		telemetryContext: options?.telemetryContext,
+		telemetry: options?.telemetry,
 		apiKey: apiKey || options?.apiKey,
 		fetch: options?.fetch,
 		transport: options?.transport,
 		cacheRetention: options?.cacheRetention,
 		sessionId: options?.sessionId,
+		immutableMessages: options?.immutableMessages,
+		disableContinuation: options?.disableContinuation,
 		headers: options?.headers,
+		identity: options?.identity,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onProviderStreamEvent: options?.onProviderStreamEvent,
+		skipToolArgumentPreviews: options?.skipToolArgumentPreviews,
+		skipTextDeltas: options?.skipTextDeltas,
+		coalesceTextDeltas: options?.coalesceTextDeltas,
 		timeoutMs: options?.timeoutMs,
 		websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,
 		maxRetries: options?.maxRetries,

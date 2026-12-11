@@ -1,5 +1,7 @@
+import { isUtf8 } from "node:buffer";
 import { open } from "node:fs/promises";
-import { createOutputFile, type OutputFile } from "../../utils/output-files.ts";
+import { createOutputFile, type OutputFile, type OutputFileResult } from "../../utils/output-files.ts";
+import { nativeByteScans } from "../native-byte-scans.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
 export interface OutputAccumulatorOptions {
@@ -11,7 +13,8 @@ export interface OutputAccumulatorOptions {
 export interface OutputSnapshot {
 	content: string;
 	truncation: TruncationResult;
-	fullOutputPath?: string;
+	/** Set once the full output goes to a file. While output streams in, `saved` means the file is being written. */
+	fullOutputFile?: OutputFileResult;
 }
 
 export interface FullOutput {
@@ -20,6 +23,8 @@ export interface FullOutput {
 	truncated: boolean;
 }
 
+const useBunLineCount = Boolean(process.versions.bun);
+
 function byteLength(text: string): number {
 	return Buffer.byteLength(text, "utf-8");
 }
@@ -27,8 +32,8 @@ function byteLength(text: string): number {
 /**
  * Incrementally tracks streaming output with bounded memory.
  *
- * Appends decode chunks with a streaming UTF-8 decoder, keeps only a decoded
- * tail for display snapshots, and opens a temp file when the full output needs
+ * Appends handle streaming UTF-8, keep a bounded tail for display snapshots,
+ * and open a temp file when the full output needs
  * to be preserved.
  */
 export class OutputAccumulator {
@@ -40,22 +45,23 @@ export class OutputAccumulator {
 
 	private rawChunks: Buffer[] = [];
 	private tailText = "";
+	// In byte mode each code unit holds one UTF-8 byte until a display snapshot is requested.
+	private tailIsBytes = false;
+	private sawMultibyteText = false;
 	private tailBytes = 0;
 	private tailStartsAtLineBoundary = true;
 	private totalRawBytes = 0;
 	private totalDecodedBytes = 0;
 	private completedLines = 0;
+	// Average code units per LF in the last chunk. Sparse lines only need a few indexOf calls.
+	private previousCharsPerLf = Infinity;
 	private totalLines = 0;
 	private currentLineBytes = 0;
 	private hasOpenLine = false;
 	private finished = false;
 
-	private tempFilePath: string | undefined;
+	/** The full output file, kept after it is closed for its result. */
 	private tempFile: OutputFile | undefined;
-	/** The full output file was asked for and is missing output: not created, or a write to it failed. */
-	private tempFileFailed = false;
-	/** The full output file reached its size limit: the end of the output is only in memory. */
-	private tempFileCapped = false;
 
 	constructor(options: OutputAccumulatorOptions = {}) {
 		this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
@@ -70,11 +76,10 @@ export class OutputAccumulator {
 		}
 
 		this.totalRawBytes += data.length;
-		this.appendDecodedText(this.decoder.decode(data, { stream: true }));
+		this.appendChunk(data);
 
 		if (this.tempFile || this.shouldUseTempFile()) {
-			this.ensureTempFile();
-			this.tempFile?.write(data);
+			this.ensureTempFile().write(data);
 		} else if (data.length > 0) {
 			this.rawChunks.push(data);
 		}
@@ -92,7 +97,7 @@ export class OutputAccumulator {
 	}
 
 	snapshot(options: { persistIfTruncated?: boolean } = {}): OutputSnapshot {
-		const tailTruncation = truncateTail(this.getSnapshotText(), {
+		const tailTruncation = truncateTail(this.getRetainedText(), {
 			maxLines: this.maxLines,
 			maxBytes: this.maxBytes,
 		});
@@ -114,43 +119,39 @@ export class OutputAccumulator {
 			this.ensureTempFile();
 		}
 
-		return {
-			content: truncation.content,
-			truncation,
-			fullOutputPath: this.tempFilePath,
-		};
+		return { content: truncation.content, truncation, fullOutputFile: this.tempFile?.result };
 	}
 
-	/** Close the full output file. Throws the error of a failed write to it. */
+	/** Close the full output file. Never throws: a failed file shows up as `failed` in later snapshots. */
 	closeTempFile(): void {
-		const file = this.tempFile;
-		this.tempFile = undefined;
-		if (file?.failed) this.tempFileFailed = true;
-		if (file?.capped) this.tempFileCapped = true;
-		file?.close();
+		this.tempFile?.close();
 	}
 
 	/**
 	 * The complete output, for callers that can take more than the display snapshot. Call after
 	 * `finish()` and `closeTempFile()`. Output longer than `maxBytes` raw bytes keeps its first and
-	 * last `maxBytes / 2` bytes around an omission marker.
+	 * last `maxBytes / 2` bytes around an omission marker. When the temp file could not be saved, only
+	 * the retained tail is left: up to its last `maxBytes` bytes, behind the same marker when output is
+	 * missing.
 	 */
 	async readFullOutput(maxBytes: number): Promise<FullOutput> {
-		if (this.tempFileFailed) {
-			return this.readTailOutput(maxBytes);
-		}
-		if (!this.tempFilePath) {
+		const fullOutputFile = this.tempFile?.result;
+		if (!fullOutputFile) {
 			return { content: new TextDecoder().decode(Buffer.concat(this.rawChunks)), truncated: false };
+		}
+		if (fullOutputFile.kind === "failed") {
+			return this.readRetainedOutput(maxBytes);
 		}
 		let file: Awaited<ReturnType<typeof open>>;
 		try {
-			file = await open(this.tempFilePath, "r");
+			file = await open(fullOutputFile.path, "r");
 		} catch {
-			return this.readTailOutput(maxBytes);
+			return this.readRetainedOutput(maxBytes);
 		}
+		const capped = this.tempFile?.capped ?? false;
 		try {
 			const size = (await file.stat()).size;
-			if (size <= maxBytes && !this.tempFileCapped) {
+			if (size <= maxBytes && !capped) {
 				return { content: new TextDecoder().decode(await file.readFile()), truncated: false };
 			}
 			const headBytes = Math.floor(maxBytes / 2);
@@ -160,7 +161,7 @@ export class OutputAccumulator {
 			// Cut at character boundaries: streaming decode holds back an incomplete trailing sequence,
 			// and the tail skips leading continuation bytes.
 			const headText = new TextDecoder().decode(head.subarray(0, bytesRead), { stream: true });
-			if (this.tempFileCapped) {
+			if (capped) {
 				// The file stops at its size limit, so its end is not the output's: that is the tail kept in memory.
 				const tailText = truncateTail(this.getSnapshotText(), {
 					maxLines: Number.MAX_SAFE_INTEGER,
@@ -181,42 +182,122 @@ export class OutputAccumulator {
 		}
 	}
 
-	/** What is kept in memory, the end of the output, for when the full output file cannot be read. */
-	private readTailOutput(maxBytes: number): FullOutput {
-		const tail = truncateTail(this.getSnapshotText(), { maxLines: Number.MAX_SAFE_INTEGER, maxBytes });
-		return { content: tail.content, truncated: true };
+	/** The retained tail within `maxBytes`, marked as truncated only when output is missing. */
+	private readRetainedOutput(maxBytes: number): FullOutput {
+		let bytes = Buffer.from(this.getRetainedText(), "utf-8");
+		if (bytes.length > maxBytes) {
+			let start = bytes.length - maxBytes;
+			while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+			bytes = bytes.subarray(start);
+		}
+		const tail = bytes.toString("utf-8");
+		const omitted = this.totalDecodedBytes - bytes.length;
+		if (omitted === 0) {
+			return { content: tail, truncated: false };
+		}
+		return { content: `[... ${omitted} bytes omitted ...]\n\n${tail}`, truncated: true };
 	}
 
 	getLastLineBytes(): number {
 		return this.currentLineBytes;
 	}
 
-	private appendDecodedText(text: string): void {
-		if (text.length === 0) {
-			return;
+	private appendChunk(data: Buffer): void {
+		// UTF-8 decoding can replace a malformed sequence or hold a partial character.
+		// Neither operation adds or removes an ASCII LF from this chunk.
+		const lineFeeds =
+			this.previousCharsPerLf <= 256 && data.length >= 8192 && this.totalRawBytes > this.maxRollingBytes
+				? nativeByteScans()?.(data)
+				: undefined;
+		if (
+			(this.sawMultibyteText || this.tailIsBytes) &&
+			data.length >= 8192 &&
+			this.totalRawBytes > this.maxRollingBytes
+		) {
+			const start = data.indexOf(0x0a) + 1;
+			const end = data.lastIndexOf(0x0a) + 1;
+			if (start > 0 && end - start >= 4096 && isUtf8(data.subarray(start, end))) {
+				// LF ends a UTF-8 sequence. The streaming decoder handles the initial BOM and
+				// split characters at the edges. Valid complete lines already have the exact
+				// bytes that decoding and encoding again would produce.
+				const head = this.decoder.decode(data.subarray(0, start), { stream: true });
+				const tail = this.decoder.decode(data.subarray(end), { stream: true });
+				if (!this.tailIsBytes) {
+					this.tailText = Buffer.from(this.tailText).toString("latin1");
+					this.tailIsBytes = true;
+				}
+				const text =
+					Buffer.from(head).toString("latin1") +
+					data.toString("latin1", start, end) +
+					Buffer.from(tail).toString("latin1");
+				this.appendText(text, text.length, lineFeeds);
+				return;
+			}
 		}
+		this.appendDecodedText(this.decoder.decode(data, { stream: true }), lineFeeds);
+	}
 
-		const bytes = byteLength(text);
+	private appendDecodedText(text: string, lineFeeds?: number): void {
+		if (!text) return;
+		if (this.tailIsBytes) {
+			const encoded = Buffer.from(text).toString("latin1");
+			this.appendText(encoded, encoded.length, lineFeeds);
+		} else {
+			const bytes = byteLength(text);
+			this.sawMultibyteText = bytes !== text.length && !text.includes("\ufffd");
+			this.appendText(text, bytes, lineFeeds);
+		}
+	}
+
+	private appendText(text: string, bytes: number, lineFeeds?: number): void {
 		this.totalDecodedBytes += bytes;
-		this.tailText += text;
-		this.tailBytes += bytes;
-		if (this.tailBytes > this.maxRollingBytes * 2) {
-			this.trimTail();
+		const tailLength = this.tailText.length;
+		if (this.tailBytes + bytes > this.maxRollingBytes * 2 && bytes === text.length && this.tailBytes === tailLength) {
+			// In byte mode and in ASCII text, indices are UTF-8 byte offsets. When the
+			// entire retained suffix is in this chunk, skip joining it with the old tail.
+			let start = tailLength + bytes - this.maxRollingBytes;
+			while (this.tailIsBytes) {
+				const byte = start < tailLength ? this.tailText.charCodeAt(start) : text.charCodeAt(start - tailLength);
+				if ((byte & 0xc0) !== 0x80) break;
+				start++;
+			}
+			const before =
+				start - 1 < tailLength ? this.tailText.charCodeAt(start - 1) : text.charCodeAt(start - 1 - tailLength);
+			this.tailStartsAtLineBoundary = before === 0x0a;
+			this.tailText = start >= tailLength ? text.slice(start - tailLength) : this.tailText.slice(start) + text;
+			this.tailBytes = tailLength + bytes - start;
+		} else {
+			this.tailText += text;
+			this.tailBytes += bytes;
+			if (this.tailBytes > this.maxRollingBytes * 2) {
+				this.trimTail();
+			}
 		}
 
 		let newlines = 0;
 		let lastNewline = -1;
-		for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
-			newlines++;
-			lastNewline = i;
+		if (lineFeeds !== undefined) {
+			newlines = lineFeeds;
+			if (newlines > 0) lastNewline = text.lastIndexOf("\n");
+		} else if (useBunLineCount && this.previousCharsPerLf <= 16 && text.length >= 8192) {
+			// JSC removes matching characters in native code. On short-line logs this
+			// avoids a JS-to-native indexOf call per line. Limit the temporary to one chunk.
+			newlines = text.length - text.replace(/\n/g, "").length;
+			lastNewline = text.lastIndexOf("\n");
+		} else {
+			for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+				newlines++;
+				lastNewline = i;
+			}
 		}
+		this.previousCharsPerLf = text.length / newlines;
 		if (newlines === 0) {
 			this.currentLineBytes += bytes;
 			this.hasOpenLine = true;
 		} else {
 			this.completedLines += newlines;
 			const tail = text.slice(lastNewline + 1);
-			this.currentLineBytes = byteLength(tail);
+			this.currentLineBytes = this.tailIsBytes ? tail.length : byteLength(tail);
 			this.hasOpenLine = tail.length > 0;
 		}
 		this.totalLines = this.completedLines + (this.hasOpenLine ? 1 : 0);
@@ -239,13 +320,21 @@ export class OutputAccumulator {
 		this.tailBytes = byteLength(this.tailText);
 	}
 
-	private getSnapshotText(): string {
-		if (this.tailStartsAtLineBoundary) {
-			return this.tailText;
-		}
+	/**
+	 * The retained tail, for display and as the fallback of `readFullOutput()`. Clipping drops the partial
+	 * first line of the tail. When the tail is only the end of one over-long line (plus blank lines),
+	 * nothing is left, so it keeps the end of that line instead.
+	 */
+	private getRetainedText(): string {
+		const clippedText = this.getSnapshotText();
+		if (clippedText.trim().length > 0) return clippedText;
+		return this.tailIsBytes ? Buffer.from(this.tailText, "latin1").toString("utf8") : this.tailText;
+	}
 
-		const firstNewline = this.tailText.indexOf("\n");
-		return firstNewline === -1 ? this.tailText : this.tailText.slice(firstNewline + 1);
+	private getSnapshotText(): string {
+		const firstNewline = this.tailStartsAtLineBoundary ? -1 : this.tailText.indexOf("\n");
+		const tail = this.tailText.slice(firstNewline + 1);
+		return this.tailIsBytes ? Buffer.from(tail, "latin1").toString("utf8") : tail;
 	}
 
 	private shouldUseTempFile(): boolean {
@@ -254,22 +343,18 @@ export class OutputAccumulator {
 		);
 	}
 
-	private ensureTempFile(): void {
-		if (this.tempFilePath || this.tempFileFailed) {
-			return;
+	private ensureTempFile(): OutputFile {
+		if (this.tempFile) {
+			return this.tempFile;
 		}
+		// A file that could not be created (no temp directory, no free descriptor) takes no writes and reports why: the
+		// output keeps its tail in memory.
 		const file = createOutputFile(this.tempFilePrefix, ".log");
-		if (!file.opened) {
-			// Not created (no temp directory, no free descriptor): the output keeps its tail in memory, and says so.
-			this.tempFileFailed = true;
-			this.rawChunks = [];
-			return;
-		}
-		this.tempFilePath = file.path;
 		this.tempFile = file;
 		for (const chunk of this.rawChunks) {
 			file.write(chunk);
 		}
 		this.rawChunks = [];
+		return file;
 	}
 }

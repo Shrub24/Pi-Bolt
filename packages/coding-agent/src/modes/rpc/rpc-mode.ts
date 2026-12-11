@@ -11,32 +11,39 @@
  * - Extension UI: Extension UI requests are emitted, client responds with extension_ui_response
  */
 
-import * as crypto from "node:crypto";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
-	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionUIHost,
 	ExtensionWidgetOptions,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import type { ViewChannel, ViewClientEvent, ViewSheetAnswer } from "../../core/mobile-ui/host.ts";
+import { VIEWS_FEATURE } from "../../core/mobile-ui/types.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import { SubagentStreams } from "../../core/subagent-stream.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+import { writeDiagnosticsToStderr } from "../diagnostics-stderr.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
+import { exitOnUncaughtErrors } from "../uncaught-errors.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
-import type {
-	RpcCommand,
-	RpcExtensionUIRequest,
-	RpcExtensionUIResponse,
-	RpcResponse,
-	RpcSessionState,
-	RpcSlashCommand,
+import { describeProviders } from "./rpc-providers.ts";
+import {
+	type RpcCommand,
+	type RpcExtensionUIRequest,
+	type RpcExtensionUIResponse,
+	type RpcResponse,
+	type RpcSessionState,
+	type RpcSlashCommand,
+	rpcPages,
 } from "./rpc-types.ts";
+import { serializeTreeResponse } from "./serialize-tree.ts";
 
 // Re-export types for consumers
 export type {
@@ -60,6 +67,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		writeRawStdout(serializeJsonLine(obj));
 	};
+	/** Subagent runs the client follows (`subagent_subscribe`), made on the first. */
+	let subagentStreams: SubagentStreams | undefined;
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -82,10 +91,48 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		{ resolve: (value: any) => void; reject: (error: Error) => void }
 	>();
 
-	// Shutdown request flag
+	// The client renders views (the mobile UI kit): it sent `set_client_features` with "views".
+	let clientViews = false;
+	const viewChannel: ViewChannel = {
+		hasNative: () => clientViews,
+		keepText: false,
+		send: (request) => output({ type: "extension_ui_request", id: crypto.randomUUID(), ...request }),
+		// A sheet the host closes first (its timeout, an abort, the session ending) is closed on the client too.
+		sheet: (request, signal) => {
+			const id = crypto.randomUUID();
+			return new Promise<ViewSheetAnswer | undefined>((resolve) => {
+				if (signal.aborted) {
+					resolve(undefined);
+					return;
+				}
+				const done = (answer: ViewSheetAnswer | undefined) => {
+					signal.removeEventListener("abort", onAbort);
+					pendingExtensionRequests.delete(id);
+					resolve(answer);
+				};
+				const onAbort = () => {
+					if (pendingExtensionRequests.has(id)) output({ type: "extension_ui_dismissed", id });
+					done(undefined);
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+				pendingExtensionRequests.set(id, {
+					resolve: (response: RpcExtensionUIResponse) =>
+						done("nodeId" in response || "cancelled" in response ? response : undefined),
+					reject: () => done(undefined),
+				});
+				output({ type: "extension_ui_request", id, ...request });
+			});
+		},
+	};
+
+	// Extension shutdown requests (ctx.shutdown()) wait until input is attached, no command is
+	// being handled, and the session is idle. See checkShutdownRequested().
 	let shutdownRequested = false;
 	let shuttingDown = false;
-	const signalCleanupHandlers: Array<() => void> = [];
+	let inputReady = false;
+	let activeCommands = 0;
+	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
+	let signalCount = 0;
 
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
@@ -133,7 +180,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	/**
 	 * Create an extension UI context that uses the RPC protocol.
 	 */
-	const createExtensionUIContext = (): ExtensionUIContext => ({
+	const createExtensionUIContext = (): ExtensionUIHost => ({
 		select: (title, options, opts) =>
 			createDialogPromise(opts, undefined, { method: "select", title, options, timeout: opts?.timeout }, (r) =>
 				"cancelled" in r && r.cancelled ? undefined : "value" in r ? r.value : undefined,
@@ -312,13 +359,27 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
+		// stderr, never stdout: stdout carries the RPC protocol.
+		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 	});
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		subagentStreams?.clear();
+		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the client.
+		unsubscribe?.();
+		unsubscribeBackpressure?.();
+		unsubscribe = session.subscribe((event) => {
+			output(toJsonEvent(event));
+			if (event.type === "agent_settled") {
+				checkShutdownRequested();
+			}
+		});
+		unsubscribeBackpressure = session.agent.subscribe(() => waitForRawStdoutBackpressure());
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
 			mode: "rpc",
+			viewChannel,
 			commandContextActions: {
 				waitForIdle: () => session.waitForIdle(),
 				newSession: async (options) => runtimeHost.newSession(options),
@@ -339,48 +400,47 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return runtimeHost.switchSession(sessionPath, options);
 				},
 				reload: async () => {
-					await session.reload();
+					await runtimeHost.reload();
+					// stderr, never stdout: stdout carries the RPC protocol.
+					writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 				},
 			},
 			shutdownHandler: () => {
 				shutdownRequested = true;
+				// An idle session has no command response or agent_settled left to check the flag.
+				// Check on the next tick so the requesting handler finishes first.
+				setImmediate(checkShutdownRequested);
 			},
 			onError: (err) => {
 				output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
 			},
 		});
-
-		unsubscribe?.();
-		unsubscribeBackpressure?.();
-		unsubscribe = session.subscribe((event) => {
-			output(toJsonEvent(event));
-			if (event.type === "agent_settled") {
-				void checkShutdownRequested();
-			}
-		});
-		unsubscribeBackpressure = session.agent.subscribe(async () => {
-			await waitForRawStdoutBackpressure();
-		});
 	};
 
 	const registerSignalHandlers = (): void => {
-		const signals: NodeJS.Signals[] = ["SIGTERM"];
-		if (process.platform !== "win32") {
-			signals.push("SIGHUP");
-		}
+		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
 
 		for (const signal of signals) {
-			const handler = () => {
+			const exitCode = signal === "SIGHUP" ? 129 : 143;
+			// Handlers stay registered until exit: without one, a signal during shutdown would kill
+			// the process before dispose() finishes (for example a pending MCP token refresh).
+			process.on(signal, () => {
+				signalCount++;
 				killTrackedDetachedChildren();
-				void shutdown(signal === "SIGHUP" ? 129 : 143, signal);
-			};
-			process.on(signal, handler);
-			signalCleanupHandlers.push(() => process.off(signal, handler));
+				if (!shuttingDown) {
+					void shutdown(exitCode, signal);
+				} else if (signalCount > 1) {
+					// Process managers often close stdin and send SIGTERM together, so one signal
+					// during shutdown is not a request to skip cleanup; a repeated one is.
+					process.exit(exitCode);
+				}
+			});
 		}
 	};
 
 	await rebindSession();
 	registerSignalHandlers();
+	exitOnUncaughtErrors();
 
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
@@ -395,6 +455,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
 				let preflightSucceeded = false;
+				// Extension commands run inside prompt(); defer shutdown requests until it settles.
+				activeCommands++;
 				void session
 					.prompt(command.message, {
 						images: command.images,
@@ -409,6 +471,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						if (!preflightSucceeded) {
 							output(error(id, "prompt", e.message));
 						}
+					})
+					.finally(() => {
+						activeCommands--;
+						checkShutdownRequested();
 					});
 				return undefined;
 			}
@@ -435,9 +501,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			case "new_session": {
 				const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
 				const result = await runtimeHost.newSession(options);
-				if (!result.cancelled) {
-					await rebindSession();
-				}
 				return success(id, "new_session", result);
 			}
 
@@ -488,6 +551,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			case "get_available_models": {
 				const models = session.modelRuntime.getAvailableSnapshot();
 				return success(id, "get_available_models", { models });
+			}
+
+			case "get_providers": {
+				const providers = await describeProviders(session.modelRuntime, AbortSignal.timeout(15_000));
+				return success(id, "get_providers", { providers });
 			}
 
 			// =================================================================
@@ -602,17 +670,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "switch_session": {
 				const result = await runtimeHost.switchSession(command.sessionPath);
-				if (!result.cancelled) {
-					await rebindSession();
-				}
 				return success(id, "switch_session", result);
 			}
 
 			case "fork": {
 				const result = await runtimeHost.fork(command.entryId);
-				if (!result.cancelled) {
-					await rebindSession();
-				}
 				return success(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
 			}
 
@@ -622,9 +684,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return error(id, "clone", "Cannot clone session: no current entry selected");
 				}
 				const result = await runtimeHost.fork(leafId, { position: "at" });
-				if (!result.cancelled) {
-					await rebindSession();
-				}
 				return success(id, "clone", { cancelled: result.cancelled });
 			}
 
@@ -635,14 +694,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_entries": {
 				const sessionManager = session.sessionManager;
-				let entries = sessionManager.getEntries();
-				if (command.since !== undefined) {
-					const sinceIndex = entries.findIndex((e) => e.id === command.since);
-					if (sinceIndex === -1) {
-						return error(id, "get_entries", `Entry not found: ${command.since}`);
-					}
-					entries = entries.slice(sinceIndex + 1);
-				}
+				const entries =
+					command.since === undefined
+						? sessionManager.getEntries()
+						: sessionManager.getEntriesAfter(command.since);
+				if (!entries) return error(id, "get_entries", `Entry not found: ${command.since}`);
 				return success(id, "get_entries", { entries, leafId: sessionManager.getLeafId() });
 			}
 
@@ -710,6 +766,56 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "get_commands", { commands });
 			}
 
+			// =================================================================
+			// Subagents (read-only live views)
+			// =================================================================
+
+			case "subagent_subscribe": {
+				subagentStreams ??= new SubagentStreams({
+					getSession: () => session,
+					send: output,
+					sendJson: (json) => writeRawStdout(`${json}\n`),
+				}).withFixedLimits();
+				subagentStreams.subscribe(command.runId);
+				return success(id, "subagent_subscribe");
+			}
+
+			case "subagent_unsubscribe": {
+				subagentStreams?.unsubscribe(command.runId);
+				return success(id, "subagent_unsubscribe");
+			}
+
+			// =================================================================
+			// Client features
+			// =================================================================
+
+			case "set_client_features": {
+				const features = Array.isArray(command.features) ? command.features : [];
+				clientViews = features.includes(VIEWS_FEATURE);
+				// Views set before (at session start, say) reach the client now; their text widgets go.
+				if (clientViews) session.extensionRunner.resyncViews();
+				return success(id, "set_client_features", { features: clientViews ? [VIEWS_FEATURE] : [] });
+			}
+
+			// =================================================================
+			// Package pages and Home tiles
+			// =================================================================
+
+			case "get_pages": {
+				return success(id, "get_pages", { pages: rpcPages(session.extensionRunner.getRegisteredPages()) });
+			}
+
+			case "open_page": {
+				if (!clientViews) return error(id, "open_page", 'Send set_client_features with "views" first');
+				await session.extensionRunner.openPage(command.key);
+				return success(id, "open_page", { viewKey: command.key });
+			}
+
+			case "close_page": {
+				await session.extensionRunner.closePage(command.key);
+				return success(id, "close_page");
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -717,20 +823,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 	};
 
-	/**
-	 * Check if shutdown was requested and perform shutdown if so.
-	 * Called after handling each command when waiting for the next command.
-	 */
 	let detachInput = () => {};
 
-	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<never> {
-		if (shuttingDown) {
-			process.exit(exitCode);
-		}
+	/** Dispose the runtime and exit. Runs once; later calls (stdin EOF after a signal) do nothing. */
+	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
+		if (shuttingDown) return;
 		shuttingDown = true;
-		for (const cleanup of signalCleanupHandlers) {
-			cleanup();
-		}
+		subagentStreams?.clear();
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		await runtimeHost.dispose();
@@ -739,12 +838,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		if (signal !== "SIGTERM") {
 			await flushRawStdout();
 		}
+		// dispose() only starts killing a running `bash` command, which on Windows loses the race with
+		// exit. After the last await, so it also catches a shell spawned after the abort.
+		killTrackedDetachedChildren();
 		process.exit(exitCode);
 	}
 
-	async function checkShutdownRequested(): Promise<void> {
-		if (!shutdownRequested) return;
-		await shutdown();
+	/**
+	 * Shut down if an extension requested it and nothing still needs the process: input is attached,
+	 * no command (including a prompt that has not settled) is being handled, and the session is idle.
+	 * Each of those ending calls this again.
+	 */
+	function checkShutdownRequested(): void {
+		if (!shutdownRequested || shuttingDown || !inputReady || activeCommands > 0 || !session.isIdle) return;
+		void shutdown();
 	}
 
 	const handleInputLine = async (line: string) => {
@@ -759,6 +866,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					`Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
 				),
 			);
+			await waitForRawStdoutBackpressure();
+			return;
+		}
+		// (`null` would fail reading the command's id, also in the error response.)
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			output(error(undefined, "parse", "Failed to parse command: not a JSON object"));
 			await waitForRawStdoutBackpressure();
 			return;
 		}
@@ -779,14 +892,30 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			return;
 		}
 
+		// A view's tap, change or submit: checked against the view, then a `view_event` for extensions. No response.
+		if (typeof parsed === "object" && parsed !== null && "type" in parsed && parsed.type === "extension_ui_event") {
+			session.extensionRunner.handleViewEvent(parsed as ViewClientEvent);
+			return;
+		}
+
 		const command = parsed as RpcCommand;
+		activeCommands++;
 		try {
-			const response = await handleCommand(command);
+			let response: RpcResponse | undefined;
+			try {
+				response = await handleCommand(command);
+			} finally {
+				activeCommands--;
+			}
 			if (response) {
-				output(response);
+				if (response.success && response.command === "get_tree") {
+					writeRawStdout(serializeTreeResponse(response));
+				} else {
+					output(response);
+				}
 				await waitForRawStdoutBackpressure();
 			}
-			await checkShutdownRequested();
+			checkShutdownRequested();
 		} catch (commandError: unknown) {
 			output(
 				error(
@@ -813,6 +942,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			process.stdin.off("end", onInputEnd);
 		};
 	})();
+	inputReady = true;
+	// Handle a shutdown requested during startup (e.g. from session_start).
+	checkShutdownRequested();
 
 	// Keep process alive forever
 	return new Promise(() => {});

@@ -1,9 +1,16 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { colorToHex, okhslColor, styleText } from "@earendil-works/pi-tui";
+import { colorToHex, Markdown, okhslColor, styleText } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadThemeFromPath, setTerminalColors } from "../src/modes/interactive/theme/theme.ts";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import {
+	getMarkdownTheme,
+	initTheme,
+	loadThemeFromPath,
+	setShadedCodeBlocks,
+	setTerminalColors,
+} from "../src/modes/interactive/theme/theme.ts";
 
 const tempDirs: string[] = [];
 
@@ -100,5 +107,68 @@ describe("theme styles", () => {
 		setTerminalColors({ foreground: { r: 200, g: 210, b: 220 }, background: { r: 10, g: 20, b: 30 } });
 		expect(colorToHex(theme.colors.text)).toBe("#c8d2dc");
 		expect(colorToHex(theme.colors.userMessageBg)).toBe("#0a141e");
+	});
+});
+
+describe("mdCodeBlockBg", () => {
+	afterEach(() => setShadedCodeBlocks(false));
+
+	it("falls back to toolPendingBg when a theme omits it", () => {
+		const theme = loadTheme("dark", (json) => {
+			json.colors.toolPendingBg = "#102030";
+			delete json.colors.mdCodeBlockBg;
+		});
+		expect(theme.getBgAnsi("mdCodeBlockBg")).toBe(theme.getBgAnsi("toolPendingBg"));
+	});
+
+	it("is a separate color when a theme sets it", () => {
+		const theme = loadTheme("dark", (json) => {
+			json.colors.toolPendingBg = "#102030";
+			json.colors.mdCodeBlockBg = "#304050";
+		});
+		expect(theme.getBgAnsi("mdCodeBlockBg")).not.toBe(theme.getBgAnsi("toolPendingBg"));
+	});
+
+	it("shares transcript styles until indentation changes and keeps old rows responsive to shading", () => {
+		let indent = "  ";
+		const mode: {
+			runtimeHost: { session: { settingsManager: { getCodeBlockIndent(): string } } };
+			getMarkdownThemeWithSettings(): ReturnType<typeof getMarkdownTheme>;
+		} = Object.create(InteractiveMode.prototype);
+		mode.runtimeHost = { session: { settingsManager: { getCodeBlockIndent: () => indent } } };
+		const original = mode.getMarkdownThemeWithSettings();
+		expect(mode.getMarkdownThemeWithSettings()).toBe(original);
+		indent = "";
+		const updated = mode.getMarkdownThemeWithSettings();
+		expect(updated.codeBlockIndent).toBe("");
+		expect(original.codeBlockIndent).toBe("  ");
+		setShadedCodeBlocks(true);
+		expect(original.codeBlockBg).toBeTypeOf("function");
+		expect(updated.codeBlockBg).toBe(original.codeBlockBg);
+		setShadedCodeBlocks(false);
+		expect(original.codeBlockBg).toBeUndefined();
+	});
+
+	it("only shades code blocks in the markdown theme when enabled", () => {
+		expect(getMarkdownTheme().codeBlockBg).toBeUndefined();
+		setShadedCodeBlocks(true);
+		expect(getMarkdownTheme().codeBlockBg).toBeTypeOf("function");
+	});
+
+	it("applies to a Markdown already shown once it is redrawn, as a streaming answer is", () => {
+		initTheme("dark");
+		const markdown = new Markdown("Code:\n\n```ts\nconst a = 1;\n```", 1, 0, getMarkdownTheme());
+		const plain = (lines: string[]) => lines.map((line) => line.replace(/\x1b\[[0-9;:]*m/g, "").trimEnd());
+		expect(plain(markdown.render(40))).toContain(" ```ts");
+		setShadedCodeBlocks(true);
+		markdown.invalidate();
+		const shaded = markdown.render(40);
+		expect(plain(shaded)).not.toContain(" ```ts");
+		expect(shaded.join("\n")).toContain(getMarkdownTheme().codeBlockBg?.("x").split("x")[0]);
+	});
+
+	it("follows the setting made by another instance of the theme module (an extension's, loaded by jiti)", () => {
+		(globalThis as Record<symbol, boolean>)[Symbol.for("@earendil-works/pi-coding-agent:shadedCodeBlocks")] = true;
+		expect(getMarkdownTheme().codeBlockBg).toBeTypeOf("function");
 	});
 });

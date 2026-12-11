@@ -11,6 +11,8 @@ isolated from the user's Pi configuration and from each other.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import json
 import os
 import re
@@ -21,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +49,8 @@ def done(prompt: int) -> str:
     are on the screen too, and are written again when the screen is redrawn."""
     return f"{DONE} (prompt {prompt})."
 MODEL_ARGS = ["--model", "fake/fake-model"]
+# What Pi shows for a prompt submitted while it is still starting (the prompt stays in the editor).
+STARTUP_IN_PROGRESS = b"Startup is still in progress"
 ANSI = re.compile(rb"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>78]|\x1b[()][A-Z0-9]")
 
 
@@ -83,6 +88,13 @@ def warm_page_cache(builds: list[Build]) -> None:
     for build in builds:
         # (A macOS build's pi is a launcher: the executable is pi-bin beside it.)
         paths = [*build.argv, *(os.path.join(os.path.dirname(p), "pi-bin") for p in build.argv if "/" in p)]
+        # Linux pi-start execs the pi beside the resolved launcher. Warm that inode
+        # too, including through PATH aliases: dirty build output skews Private_Dirty.
+        if sys.platform.startswith("linux"):
+            for arg in build.argv:
+                launcher = os.path.realpath(shutil.which(arg) or arg)
+                if os.path.basename(launcher) == "pi-start":
+                    paths.append(os.path.join(os.path.dirname(launcher), "pi"))
         for path in paths:
             if ("/" in path or os.sep in path) and os.path.isfile(path):
                 with open(path, "rb") as f:
@@ -160,6 +172,66 @@ def workdir():
         shutil.rmtree(d, ignore_errors=True)
 
 
+# The Pi homes a tool can start with: `blank` has only the fake model (pi_home()); `realistic` adds what a home and project in
+# daily use have (realistic_home()).
+HOMES = ("blank", "realistic")
+# (Built-in providers whose pi.dev catalogs a refresh keeps in models-store.json: their API, base URL and number of models.)
+STORE_PROVIDERS = {
+    "anthropic": ("anthropic-messages", "https://api.anthropic.com", 24),
+    "openai": ("openai-responses", "https://api.openai.com/v1", 40),
+    "opencode": ("openai-completions", "https://opencode.ai/zen/v1", 54),
+}
+# The time of the stored catalogs (2100-01-01): later than any build's own catalog, so that Pi uses them as it does a catalog
+# refreshed after the build was made, instead of ignoring them as older.
+STORE_LAST_MODIFIED = 4102444800000
+
+
+def models_store() -> dict:
+    """A models-store.json as Pi writes it after refreshing the catalogs of three built-in providers from pi.dev: 118 chat
+    models, about 120 KB. Generated (the same every time), with model ids of its own, so the merged catalogs grow by 118."""
+    store = {}
+    for provider, (api, base_url, count) in STORE_PROVIDERS.items():
+        models = []
+        for n in range(count):
+            reasoning = n % 3 != 0
+            models.append({
+                "id": f"{provider}-bench-{n:03d}", "name": f"{provider.title()} Bench Model {n}", "api": api,
+                "provider": provider, "baseUrl": base_url, "reasoning": reasoning,
+                "input": ["text", "image"] if n % 4 else ["text"],
+                "cost": {"input": 0.25 * (n % 12 + 1), "output": 1.25 * (n % 12 + 1), "cacheRead": 0.025 * (n % 12 + 1),
+                         "cacheWrite": 0.3125 * (n % 12 + 1)},
+                "contextWindow": (128000, 200000, 400000, 1000000)[n % 4], "maxTokens": (16384, 32000, 64000, 128000)[n % 4],
+                **({"thinkingLevelMap": {"off": None, "xhigh": "xhigh"}} if reasoning else {}),
+                "compat": {"supportsDeveloperRole": n % 2 == 0, "supportsReasoningEffort": reasoning, "maxTokensField": "max_completion_tokens"},
+                "inputLimits": {"images": {"resize": {"maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80}}},
+                "type": "chat",
+            })
+        store[provider] = {"models": models, "lastModified": STORE_LAST_MODIFIED, "checkedAt": STORE_LAST_MODIFIED,
+                           "etag": f'W/"bench-{provider}"'}
+    return store
+
+
+def realistic_home(home: Path, cwd: Path) -> None:
+    """Fills a Pi home (pi_home()) and project folder (workdir()) as they are after daily use: 43 prompt templates and 8 skills
+    with frontmatter, a models-store.json (models_store()), global and project AGENTS.md, and a .git folder in the project."""
+    (home / "prompts").mkdir(exist_ok=True)
+    for i in range(43):
+        (home / "prompts" / f"p{i}.md").write_text(f'---\ndescription: Prompt number {i} does a thing\nargument-hint: "[file]"\n---\n'
+                                                   f"Do the thing {i} with $ARGUMENTS\n" + "body line\n" * 20)
+    for i in range(8):
+        skill = home / "skills" / f"skill{i}"
+        skill.mkdir(parents=True, exist_ok=True)
+        (skill / "SKILL.md").write_text(f"---\nname: skill{i}\ndescription: Use this skill when the user asks for thing {i}\n---\n"
+                                        + "text\n" * 50)
+    # (Indented as Pi writes it.)
+    (home / "models-store.json").write_text(json.dumps(models_store(), indent=2))
+    (home / "AGENTS.md").write_text("# Global rules\n" + "- rule\n" * 40)
+    (Path(cwd) / "AGENTS.md").write_text("# Project rules\n" + "- rule\n" * 80)
+    git = Path(cwd) / ".git"
+    git.mkdir(exist_ok=True)
+    (git / "HEAD").write_text("ref: refs/heads/main\n")
+
+
 def pi_env(home: Path, extra: dict | None = None) -> dict:
     # Nothing from the caller's BUN_* / NODE_* environment: those change what a build does.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BUN_", "NODE_", "PI_"))}
@@ -203,8 +275,8 @@ def alive(pid: int) -> bool:
     return True
 
 
-def _rusage_macos(pid: int):
-    """proc_pid_rusage(RUSAGE_INFO_V4) as a list of its 64-bit fields after the UUID, or None if the process is gone."""
+def _rusage_macos(pid: int, flavor: int = 4):
+    """proc_pid_rusage as a list of its 64-bit fields after the UUID, or None if unavailable."""
     import ctypes
     global _libproc, _ticks_ns
     if "_libproc" not in globals():
@@ -214,7 +286,7 @@ def _rusage_macos(pid: int):
         libc.mach_timebase_info(timebase)
         _ticks_ns = timebase[0] / timebase[1]  # ri_*_time are in Mach absolute time units (24 MHz ticks on Apple silicon)
     buf = (ctypes.c_uint64 * 64)()
-    if _libproc.proc_pid_rusage(pid, 4, buf) != 0:
+    if _libproc.proc_pid_rusage(pid, flavor, buf) != 0:
         return None
     return list(buf)[2:]
 
@@ -247,26 +319,83 @@ def peak_footprint_mb(pid: int, block: bool = True) -> float | None:
 last_exit_counters: dict = {}
 
 
+class PeakOwnSampler:
+    """Linux: the largest private memory a running process reached, the counterpart of macOS's peak footprint. ru_maxrss also
+    counts the clean pages of the files it maps (Pi-Bolt's executable maps its 114 MB static heap and compiled code; a Go
+    binary maps its own text), which the kernel can drop and share. RssAnon (in /proc/<pid>/status) is the process's own
+    resident memory: its heaps, and file pages it has written to. Linux keeps no peak of it, so a thread samples it every
+    `interval` seconds from start() until the process is gone or stop(): a spike shorter than that can be missed.
+    Elsewhere it does nothing and `peak_mb` stays None."""
+
+    def __init__(self, pid: int, interval: float = 0.002):
+        self.pid, self.interval, self.peak_mb = pid, interval, None
+        self._stop = threading.Event()
+        self._thread = None
+        if sys.platform.startswith("linux"):
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def _sample(self) -> bool:
+        try:
+            with open(f"/proc/{self.pid}/status") as f:
+                for line in f:
+                    if line.startswith("RssAnon:"):
+                        mb = round(int(line.split()[1]) / 1024, 1)
+                        self.peak_mb = mb if self.peak_mb is None else max(self.peak_mb, mb)
+                        return True
+        except OSError:
+            pass
+        return False  # gone, or reaped (a zombie's status has no RssAnon line)
+
+    def _run(self):
+        while not self._stop.is_set() and self._sample():
+            self._stop.wait(self.interval)
+
+    def stop(self) -> float | None:
+        """Stops sampling (call it before the process is reaped, or right after) and returns the peak in MB."""
+        if self._thread:
+            self._sample()
+            self._stop.set()
+            self._thread.join()
+        return self.peak_mb
+
+
+_TERMINAL_REPLIES = {
+    b"\x1b[c": b"\x1b[?62;22c",
+    b"\x1b]11;?": b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+    b"\x1b[6n": b"\x1b[1;1R",
+}
+_TERMINAL_QUERIES = re.compile(b"|".join(map(re.escape, _TERMINAL_REPLIES)))
+_QUERY_OVERLAP = max(map(len, _TERMINAL_REPLIES)) - 1
+
+
+def _query_replies(buf: bytes, previous_length: int, *, cursor: bool = False):
+    # One read can contain several device queries or the tail of a split query.
+    # The keyboard and color probes each expect their own DA1 reply, in order.
+    for match in _TERMINAL_QUERIES.finditer(buf, max(0, previous_length - _QUERY_OVERLAP)):
+        if match.end() > previous_length and (cursor or match[0] != b"\x1b[6n"):
+            yield _TERMINAL_REPLIES[match[0]]
+
+
 class WinTty:
     """Tty's counterpart on Windows: Pi in a ConPTY, in a Job object. quit() returns (status, winproc.Usage)."""
 
     def __init__(self, argv, env, cwd, cols=120, rows=40, stderr=None):
         self.console = winproc.ConPty(argv, env, cwd, cols, rows, stderr=stderr)
         self.pid = self.console.proc.pid
+        self.eof = False
         self.buf = b""
 
     def pump(self, timeout):
         data = self.console.read(timeout)
         if not data:
+            self.eof = self.console.proc.poll() is not None
             return False
-        self.buf += data
         # (ConPTY answers most queries itself; these it passes on to the terminal, which is us.)
-        if b"\x1b[c" in data:
-            self.console.write(b"\x1b[?62;22c")
-        if b"\x1b]11;?" in data:
-            self.console.write(b"\x1b]11;rgb:0000/0000/0000\x1b\\")
-        if b"\x1b[6n" in data:
-            self.console.write(b"\x1b[1;1R")
+        previous_length = len(self.buf)
+        self.buf += data
+        for reply in _query_replies(self.buf, previous_length, cursor=True):
+            self.console.write(reply)
         return True
 
     def send(self, data: bytes):
@@ -280,7 +409,8 @@ class WinTty:
     screen_text = lambda self, *a: Tty.screen_text(self, *a)  # noqa: E731
 
     def quit(self, timeout=10):
-        self.send(b"/quit\r")
+        if not self.eof:
+            self.send(b"/quit\r")
         end = time.perf_counter() + timeout
         status = None
         while time.perf_counter() < end:
@@ -312,6 +442,7 @@ class Tty:
                 os.dup2(os.open(stderr, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644), 2)
             os.execvpe(argv[0], argv, env)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.eof = False
         self.buf = b""
 
     def pump(self, timeout):
@@ -320,25 +451,48 @@ class Tty:
             return False
         try:
             data = os.read(self.fd, 1 << 16)
-        except OSError:
+        except OSError as exc:
+            if exc.errno == errno.EIO:  # Linux PTY with its last slave closed.
+                self.eof = True
             return False
+        if not data:
+            self.eof = True
+            return False
+        previous_length = len(self.buf)
         self.buf += data
-        if b"\x1b[c" in data:
-            os.write(self.fd, b"\x1b[?62;22c")
-        if b"\x1b]11;?" in data:
-            os.write(self.fd, b"\x1b]11;rgb:0000/0000/0000\x1b\\")
+        for reply in _query_replies(self.buf, previous_length):
+            os.write(self.fd, reply)
         return True
 
     def send(self, data: bytes):
         os.write(self.fd, data)
 
     def wait_for(self, text, since, deadline):
+        """Until `text` is on the screen (written after `since`). A prompt submitted before Pi has finished starting is
+        kept in the editor with the status "Startup is still in progress" (a tool may see Pi's screen before startup ends,
+        and type at once): Enter is pressed again then, as a person would, until Pi takes it."""
         needle = text.encode()
         scan = since
+        startup_scan = since
+        # (When Pi said so last, and when Enter was pressed again. The status may stay on the screen without being drawn
+        # again, so Enter is pressed every 0.3 s for a while: on an empty editor it does nothing.)
+        startup_seen = sent = -1.0
         while time.perf_counter() < deadline:
             self.pump(0.01)
             if needle in ANSI.sub(b"", self.buf[scan:]):
                 return True
+            if self.eof:
+                return False
+            now = time.perf_counter()
+            if STARTUP_IN_PROGRESS in ANSI.sub(b"", self.buf[startup_scan:]):
+                startup_scan = len(self.buf)
+                startup_seen = now
+            else:
+                # (Only the end is read again: reading all that a long transcript wrote, at every read, took minutes.)
+                startup_scan = max(startup_scan, len(self.buf) - 8192)
+            if startup_seen >= 0 and now - startup_seen < 10 and now - sent > 0.3:
+                self.send(b"\r")
+                sent = now
             scan = max(since, len(self.buf) - 8192)
         return False
 
@@ -352,20 +506,22 @@ class Tty:
     def screen_text(self, since=0):
         return re.sub(r"\s+", " ", ANSI.sub(b" ", self.buf[since:]).decode("utf-8", "replace"))
 
-    def quit(self, timeout=10):
+    def quit(self, timeout=10, keep_tail=None):
         """Sends /quit; returns the exit status, or None if it had to be killed."""
-        if self.slow_quit:
+        if self.slow_quit and not self.eof:
             # (OpenCode opens its command menu on "/": Enter is sent once it is open.)
             self.send(b"/quit")
             end = time.perf_counter() + 0.3
             while time.perf_counter() < end:
                 self.pump(0.02)
             self.send(b"\r")
-        else:
+        elif not self.eof:
             self.send(b"/quit\r")
         end = time.perf_counter() + timeout
         while time.perf_counter() < end:
             self.pump(0.02)
+            if keep_tail is not None:
+                self.buf = self.buf[-keep_tail:]
             if MACOS:
                 # (Before it is reaped, if it has exited. If that cannot be told, wait4 below still can.)
                 self.peak_footprint_mb = peak_footprint_mb(self.pid, block=False) or None
@@ -381,19 +537,24 @@ class Tty:
         return None, ru
 
 
+if not (MACOS or WINDOWS):
+    _process_clock_id = ctypes.CDLL(None).clock_getcpuclockid
+    _process_clock_id.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_int))
+    _process_clock_id.restype = ctypes.c_int
+
+
 def cpu_ms(pid: int) -> float:
-    """CPU time of every thread of a live process: from schedstat (nanoseconds), on macOS from proc_pid_rusage, on Windows
-    from its cycles."""
+    """Cumulative CPU time of a live process, including work by threads that already exited."""
     if WINDOWS:
         return winproc.cpu_ms(pid)
     if MACOS:
         ri = _rusage_macos(pid)
         return (ri[0] + ri[1]) * _ticks_ns / 1e6 if ri else 0.0
-    total = 0
-    for tid in os.listdir(f"/proc/{pid}/task"):
-        with contextlib.suppress(OSError):
-            total += int(open(f"/proc/{pid}/task/{tid}/schedstat").read().split()[0])
-    return total / 1e6
+    clock_id = ctypes.c_int()
+    err = _process_clock_id(pid, ctypes.byref(clock_id))
+    if err:
+        raise OSError(err, os.strerror(err))
+    return time.clock_gettime_ns(clock_id.value) / 1e6
 
 
 def memory_mb(pid: int) -> dict:

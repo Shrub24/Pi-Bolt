@@ -7,10 +7,13 @@
  */
 
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import { sanitizeTerminalText } from "@earendil-works/pi-tui";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
+import { writeDiagnosticsToStderr } from "./diagnostics-stderr.ts";
 import { toJsonEvent } from "./json-event.ts";
+import { exitOnUncaughtErrors } from "./uncaught-errors.ts";
 
 /**
  * Options for print mode.
@@ -27,6 +30,13 @@ export interface PrintModeOptions {
 }
 
 /**
+ * How long disposal may take before pi exits anyway, after the run or after the first SIGTERM/SIGHUP. Disposal can
+ * wait on things outside pi's control, such as a stdio MCP server's descendant that keeps its pipes open
+ * (upstream #12238).
+ */
+const DISPOSE_TIMEOUT_MS = 5_000;
+
+/**
  * Run in print (single-shot) mode.
  * Sends prompts to the agent and outputs the result.
  */
@@ -36,28 +46,35 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
-	let disposed = false;
+	let disposing: Promise<void> | undefined;
+	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during disposal.
+	let signalCount = 0;
 	const signalCleanupHandlers: Array<() => void> = [];
 
-	const disposeRuntime = async (): Promise<void> => {
-		if (disposed) return;
-		disposed = true;
-		unsubscribe?.();
-		unsubscribeBackpressure?.();
-		await runtimeHost.dispose();
+	// Callers share one disposal, so a signal during the final disposal waits for it to finish.
+	const disposeRuntime = (): Promise<void> => {
+		disposing ??= (async () => {
+			unsubscribe?.();
+			unsubscribeBackpressure?.();
+			await runtimeHost.dispose();
+		})();
+		return disposing;
 	};
 
 	const registerSignalHandlers = (): void => {
-		const signals: NodeJS.Signals[] = ["SIGTERM"];
-		if (process.platform !== "win32") {
-			signals.push("SIGHUP");
-		}
+		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
 
 		for (const signal of signals) {
+			const exitCode = signal === "SIGHUP" ? 129 : 143;
 			const handler = () => {
+				signalCount++;
 				killTrackedDetachedChildren();
+				if (signalCount > 1) process.exit(exitCode);
+				// The first signal waits for disposal, but not forever (upstream #12238).
+				const forceExit = setTimeout(() => process.exit(exitCode), DISPOSE_TIMEOUT_MS);
 				void disposeRuntime().finally(() => {
-					process.exit(signal === "SIGHUP" ? 129 : 143);
+					clearTimeout(forceExit);
+					process.exit(exitCode);
 				});
 			};
 			process.on(signal, handler);
@@ -66,13 +83,25 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	};
 
 	registerSignalHandlers();
+	// (Kept after the run: main exits once it returns, and a rejection can surface in between.)
+	exitOnUncaughtErrors();
 
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
+		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 	});
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		// Subscribe before binding so events emitted by session_start handlers (e.g. appended entries) reach the JSON output.
+		unsubscribe?.();
+		unsubscribeBackpressure?.();
+		if (mode === "json") {
+			unsubscribe = session.subscribe((event) => {
+				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
+			});
+			unsubscribeBackpressure = session.agent.subscribe(() => waitForRawStdoutBackpressure());
+		}
 		await session.bindExtensions({
 			mode: mode === "json" ? "json" : "print",
 			commandContextActions: {
@@ -95,27 +124,14 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 					return runtimeHost.switchSession(sessionPath, switchOptions);
 				},
 				reload: async () => {
-					await session.reload();
+					await runtimeHost.reload();
+					writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
 				},
 			},
 			onError: (err) => {
 				console.error(`Extension error (${err.extensionPath}): ${err.error}`);
 			},
 		});
-
-		unsubscribe?.();
-		unsubscribeBackpressure?.();
-		unsubscribe = session.subscribe((event) => {
-			if (mode === "json") {
-				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
-			}
-		});
-		unsubscribeBackpressure =
-			mode === "json"
-				? session.agent.subscribe(async () => {
-						await waitForRawStdoutBackpressure();
-					})
-				: undefined;
 	};
 
 	try {
@@ -143,12 +159,13 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			if (lastMessage?.role === "assistant") {
 				const assistantMsg = lastMessage as AssistantMessage;
 				if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
-					console.error(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
+					console.error(sanitizeTerminalText(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`));
 					exitCode = 1;
 				} else {
 					for (const content of assistantMsg.content) {
 						if (content.type === "text") {
-							writeRawStdout(`${content.text}\n`);
+							// The reply as text: escape sequences in it would act on the terminal it is printed to.
+							writeRawStdout(`${sanitizeTerminalText(content.text)}\n`);
 						}
 					}
 					if (assistantMsg.stopReason === "length") {
@@ -162,12 +179,27 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		return exitCode;
 	} catch (error: unknown) {
 		console.error(error instanceof Error ? error.message : String(error));
+		exitCode = 1;
 		return 1;
 	} finally {
+		// Keep the signal handlers until disposal is done: without one, a signal would kill the
+		// process mid-dispose (for example during a pending MCP token refresh).
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const disposed = await Promise.race([
+			disposeRuntime().then(() => true),
+			new Promise<false>((resolve) => {
+				timer = setTimeout(() => resolve(false), DISPOSE_TIMEOUT_MS);
+			}),
+		]);
+		clearTimeout(timer);
 		for (const cleanup of signalCleanupHandlers) {
 			cleanup();
 		}
-		await disposeRuntime();
 		await flushRawStdout();
+		if (!disposed) {
+			// What disposal still waits on would keep the process alive after the answer (upstream #12238).
+			console.error(`Shutdown did not finish within ${DISPOSE_TIMEOUT_MS / 1000} seconds; exiting.`);
+			process.exit(exitCode);
+		}
 	}
 }

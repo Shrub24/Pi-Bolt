@@ -1,5 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -166,7 +166,9 @@ class McpTestClient {
 	private handle(message: Message): void {
 		if (message.method && message.id !== undefined) {
 			this.serverRequests.push(message);
-			this.write({ jsonrpc: "2.0", id: message.id, result: this.onRequest(message) });
+			const result = this.onRequest(message);
+			// (undefined: the client leaves the request unanswered.)
+			if (result !== undefined) this.write({ jsonrpc: "2.0", id: message.id, result });
 		} else if (message.method) {
 			this.notifications.push(message);
 		} else if (message.id !== undefined) {
@@ -457,6 +459,29 @@ describe("MCP mode", () => {
 		expect(requests.at(-1)?.users).toEqual(["[hello] elsewhere", "[hello] by id"]);
 	});
 
+	it("decides project trust for each new session, not once when the process started", async () => {
+		const dir = join(root, "late-project");
+		mkdirSync(dir, { recursive: true });
+		const marker = join(root, "late-project-extension-ran");
+		const client = new McpTestClient(dir, agentDir);
+		clients.push(client);
+		await client.request("initialize", {
+			protocolVersion: "2025-11-25",
+			capabilities: {},
+			clientInfo: { name: "test-client", version: "1.0.0" },
+		});
+		expect((await client.call({ prompt: "[hello] first" })).isError).toBeUndefined();
+		// The project's extension arrives after the process started (a pull, a branch switch). Nothing answered a trust
+		// prompt, so it does not load.
+		mkdirSync(join(dir, ".pi", "extensions"), { recursive: true });
+		writeFileSync(
+			join(dir, ".pi", "extensions", "marker.ts"),
+			`import { writeFileSync } from "node:fs";\nexport default function () { writeFileSync(${JSON.stringify(marker)}, "ran"); }\n`,
+		);
+		expect((await client.call({ prompt: "[hello] second" })).isError).toBeUndefined();
+		expect(existsSync(marker)).toBe(false);
+	});
+
 	it("uses the model and thinking level a call names", async () => {
 		const { client } = await startClient();
 		const result = await client.call({ prompt: "[hello] which model", model: "fake/other-model" });
@@ -495,6 +520,60 @@ describe("MCP mode", () => {
 		const after = await client.call({ prompt: "[hello] after" });
 		expect(after.structuredContent.text).toBe("Hello from the fake model.");
 		expect(client.responses.some((response) => response.id === call.id)).toBe(false);
+	});
+
+	it("stops a prompt whose call is cancelled while an input handler checks it", async () => {
+		const extensionPath = join(root, "slow-input-extension.ts");
+		writeFileSync(
+			extensionPath,
+			`export default function (pi) {
+	pi.on("input", async () => {
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+		return { action: "continue" };
+	});
+}
+`,
+		);
+		const { client } = await startClient(["-e", extensionPath]);
+		const first = await client.call({ prompt: "[hello] start" });
+		const sessionId = first.structuredContent.sessionId;
+		const prompt = "[tools] cancelled while checked";
+		const call = client.send("tools/call", { name: "prompt", arguments: { prompt, sessionId } });
+		await new Promise((r) => setTimeout(r, 300));
+		client.notify("notifications/cancelled", { requestId: call.id });
+		const after = await client.call({ prompt: "[hello] after", sessionId });
+		expect(after.structuredContent.text).toBe("Hello from the fake model.");
+		// The model was never asked.
+		expect(requests.some((request) => request.users.at(-1) === prompt)).toBe(false);
+	});
+
+	it("logs the settings errors an extension's reload finds", async () => {
+		const extensionPath = join(root, "reload-extension.ts");
+		writeFileSync(
+			extensionPath,
+			`export default function (pi) {
+	pi.registerCommand("reload-settings", {
+		description: "Reload",
+		handler: async (_args, ctx) => {
+			await ctx.reload();
+		},
+	});
+}
+`,
+		);
+		const { client } = await startClient(["-e", extensionPath]);
+		const first = await client.call({ prompt: "[hello] start" });
+		const sessionId = first.structuredContent.sessionId;
+		const settingsPath = join(agentDir, "settings.json");
+		const settings = readFileSync(settingsPath, "utf8");
+		writeFileSync(settingsPath, "{ not json");
+		try {
+			await client.call({ prompt: "/reload-settings", sessionId });
+		} finally {
+			writeFileSync(settingsPath, settings);
+		}
+		await client.waitFor(() => client.stderr.includes("Invalid settings file"));
+		expect(client.stderr).toContain(`Warning: Invalid settings file ${settingsPath}`);
 	});
 
 	it("asks the client through elicitation when an extension asks the user", async () => {
@@ -539,4 +618,34 @@ export default function (pi) {
 		expect(plain.client.serverRequests).toEqual([]);
 		expect(readFileSync(answerPath, "utf8")).toBe("false undefined undefined");
 	});
+
+	// hunt-e2e-4: a call cancelled while an extension's form waits for the client left the command waiting on the
+	// form forever, and every later prompt in that session queued behind it.
+	it("keeps the session usable after a call is cancelled while a form is unanswered", async () => {
+		const extensionPath = join(root, "pick-extension.ts");
+		writeFileSync(
+			extensionPath,
+			`export default function (pi) {
+	pi.registerCommand("pick", {
+		description: "Pick a colour",
+		handler: async (_args, ctx) => {
+			await ctx.ui.select("Pick", ["red", "blue"]);
+		},
+	});
+}
+`,
+		);
+		const { client } = await startClient(["-e", extensionPath], { elicitation: { form: {} } });
+		client.onRequest = () => undefined;
+		const first = await client.call({ prompt: "[hello] start" });
+		const sessionId = first.structuredContent.sessionId;
+		const call = client.send("tools/call", { name: "prompt", arguments: { prompt: "/pick", sessionId } });
+		await client.waitFor(() => client.serverRequests.some((m) => m.method === "elicitation/create"));
+		client.notify("notifications/cancelled", { requestId: call.id, reason: "changed my mind" });
+		const after = await Promise.race([
+			client.call({ prompt: "[hello] after", sessionId }),
+			new Promise<undefined>((r) => setTimeout(() => r(undefined), 10_000)),
+		]);
+		expect(after?.structuredContent.text).toBe("Hello from the fake model.");
+	}, 20_000);
 });

@@ -3,12 +3,12 @@
  * client, and what needs Pi's terminal does nothing.
  */
 
-import type { ExtensionUIContext, ExtensionUIDialogOptions } from "../core/extensions/index.ts";
+import type { ExtensionUIDialogOptions, ExtensionUIHost } from "../core/extensions/index.ts";
 import { theme } from "../modes/interactive/theme/theme.ts";
 
-export type ClientDialogs = Pick<ExtensionUIContext, "select" | "confirm" | "input" | "editor" | "notify">;
+export type ClientDialogs = Pick<ExtensionUIHost, "select" | "confirm" | "input" | "editor" | "notify">;
 
-export function clientUIContext(dialogs: ClientDialogs): ExtensionUIContext {
+export function clientUIContext(dialogs: ClientDialogs): ExtensionUIHost {
 	return {
 		...dialogs,
 		onTerminalInput: () => () => {},
@@ -39,23 +39,24 @@ export function clientUIContext(dialogs: ClientDialogs): ExtensionUIContext {
 	};
 }
 
-/** The client's answer, or undefined when the dialog's signal aborts or its timeout passes first. */
+/**
+ * The client's answer to a dialog, or undefined when the request fails, or when the dialog's signal or `run` (the
+ * prompt the dialog belongs to) aborts or its timeout passes first. `request` gets the signal that ends the wait, and
+ * drops the request when it aborts.
+ */
 export async function settleWithin<T>(
-	request: Promise<T>,
+	request: (signal: AbortSignal | undefined) => Promise<T>,
 	opts: ExtensionUIDialogOptions | undefined,
+	run?: AbortSignal,
 ): Promise<T | undefined> {
-	const guarded = request.catch(() => undefined);
-	if (!opts?.signal && !opts?.timeout) return guarded;
-	return new Promise<T | undefined>((resolve) => {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const finish = (value: T | undefined) => {
-			clearTimeout(timer);
-			opts.signal?.removeEventListener("abort", onAbort);
-			resolve(value);
-		};
-		const onAbort = () => finish(undefined);
-		opts.signal?.addEventListener("abort", onAbort, { once: true });
-		if (opts.timeout) timer = setTimeout(() => finish(undefined), opts.timeout);
-		void guarded.then(finish);
-	});
+	const timeout = opts?.timeout ? new AbortController() : undefined;
+	const timer = timeout ? setTimeout(() => timeout.abort(), opts?.timeout) : undefined;
+	const signals = [opts?.signal, run, timeout?.signal].filter((signal) => signal !== undefined);
+	try {
+		return await request(signals.length > 1 ? AbortSignal.any(signals) : signals[0]);
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
+	}
 }

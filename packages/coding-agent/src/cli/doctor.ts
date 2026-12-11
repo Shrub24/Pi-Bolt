@@ -3,8 +3,10 @@
  * is and how it was installed, whether its release's signature verifies, which extensions are compiled in, run at run time or
  * fail, how Pi's and Pi-Bolt's package lists differ, the Herdr and editor (ACP) setup, and what is known to be wrong.
  *
- * It installs nothing and changes no setting. It loads the extensions that a start would load (their factories run, as at any
- * start; no session starts), and it goes online for the release's signature and the latest version unless asked not to.
+ * It installs nothing and changes no setting. It loads the extensions that a start would load from their files (their factories
+ * run, as at any start; no session starts), and it goes online for the release's signature and the latest version unless asked
+ * not to. Those `pi-bolt compile` compiled in are listed, not loaded: doctor starts without them (core/extensions/compiled.ts,
+ * startsWithoutCompiledExtensions), so that it reports whatever one of them does as it loads.
  * Nothing secret is printed: settings' values are not, environment variables only from a list of Pi-Bolt's own, credentials in
  * URLs and anything shaped like a key are masked, and the home folder is shown as ~.
  *
@@ -15,9 +17,10 @@ import { verify } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { arch, cpus, homedir, release, totalmem } from "node:os";
-import { basename, delimiter, dirname, extname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { CONFIG_DIR_NAME, VERSION } from "../config.ts";
 import { createEventBus } from "../core/event-bus.ts";
+import { compiledExtensionList, compiledStateLines, extensionFingerprint } from "../core/extensions/compiled.ts";
 import { isJitRequiredMessage, JIT_REQUIRED_MESSAGE, jitHint } from "../core/extensions/jit-hint.ts";
 import { createExtensionRuntime, JIT_ONLY_PACKAGES, loadExtensions } from "../core/extensions/loader.ts";
 import type { InlineExtension } from "../core/extensions/types.ts";
@@ -29,12 +32,19 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../core/tr
 import { isHerdrPiIntegration } from "../extensions/herdr/integration-file.ts";
 import { herdrFromEnvironment } from "../extensions/herdr/transport.ts";
 import {
+	type PiBoltPathEntry as PathEntry,
 	PIBOLT,
 	PIBOLT_RELEASE_KEY,
 	PIBOLT_RELEASES_URL,
+	type PiBoltPackageManagerId,
+	piBoltCommandFolder,
 	piBoltInstallDir,
+	piBoltInstalledByInstaller,
 	piBoltInstallMethod,
 	piBoltJitSwitchCommand,
+	piBoltOnPath,
+	piBoltPackageManager,
+	piBoltUpdateCommand,
 } from "../pi-bolt.ts";
 import { findExecutableOnPath, spawnProcessSync } from "../utils/child-process.ts";
 import { getLatestPiRelease, isNewerPackageVersion } from "../utils/version-check.ts";
@@ -105,7 +115,7 @@ interface SelfInfo {
 	/** What to start to run this Pi-Bolt again: the launcher on macOS (and in Termux), else the executable. */
 	command: string;
 	folder: string;
-	method: "npm" | "installer" | "manual" | "not installed";
+	method: "npm" | PiBoltPackageManagerId | "installer" | "manual" | "not installed";
 	installDir: string | undefined;
 }
 
@@ -116,21 +126,12 @@ function selfInfo(): SelfInfo {
 		.map((name) => join(folder, name))
 		.find((path) => existsSync(path));
 	const installDir = piBoltInstallDir();
+	const installMethod = piBoltInstallMethod();
 	let method: SelfInfo["method"];
-	if (piBoltInstallMethod() === "npm") method = "npm";
+	if (installMethod !== "installer") method = installMethod;
 	else if (installDir === undefined) method = "not installed";
-	else method = installedByInstaller(installDir, folder) ? "installer" : "manual";
+	else method = piBoltInstalledByInstaller(installDir, folder) ? "installer" : "manual";
 	return { executable, command: launcher ?? executable, folder, method, installDir };
-}
-
-/**
- * Whether the installer put this installation where it is: its own folder (~/.pi-bolt, or PIBOLT_INSTALL), or a `pi-bolt`
- * on PATH that leads to it. Anything else is an archive unpacked by hand.
- */
-function installedByInstaller(installDir: string, folder: string): boolean {
-	const defaults = [join(homedir(), ".pi-bolt"), process.env.PIBOLT_INSTALL].filter((dir): dir is string => !!dir);
-	if (defaults.some((dir) => realpathOr(dir) === realpathOr(installDir))) return true;
-	return piBoltOnPath().some((entry) => dirname(entry.real) === folder);
 }
 
 function realpathOr(path: string): string {
@@ -165,9 +166,12 @@ function buildSection(self: SelfInfo, report: DoctorReport): DoctorSection {
 	rows.push(["Pi-Bolt", build ? `${build.version} (Pi ${VERSION})` : `not a Pi-Bolt build (Pi ${VERSION})`]);
 	rows.push(["build", `${process.platform}-${build?.variant ?? arch()}, JIT ${build?.jit ? "on" : "off"}`]);
 	const revision = (globalThis as { Bun?: { revision?: string } }).Bun?.revision;
+	// Pi-Bolt's engine is Bun 1.4.3 with 1.4.4's TLS fix (oven-sh/bun#46300: blocked keys, NSS 3.131.1 roots) in its patch
+	// series, so a check of the version number alone reads it as unpatched (#228).
+	const backports = build && process.versions.bun === "1.4.3" ? " with oven-sh/bun#46300 (TLS)" : "";
 	rows.push([
 		"engine",
-		`Bun ${process.versions.bun ?? "-"}${revision ? ` (${revision.slice(0, 12)})` : ""}, runtime stamp ${build?.runtimeStamp ?? "not recorded"}`,
+		`Bun ${process.versions.bun ?? "-"}${revision ? ` (${revision.slice(0, 12)})` : ""}${backports}, runtime stamp ${build?.runtimeStamp ?? "not recorded"}`,
 	]);
 	// `BUN_STATIC_HEAP_VERBOSE=1 pi-bolt --version` (docs/TROUBLESHOOTING.md): the executable says whether its compiled code
 	// is used.
@@ -190,44 +194,6 @@ function buildSection(self: SelfInfo, report: DoctorReport): DoctorSection {
 
 // --- Installation ---------------------------------------------------------------------------------------------------
 
-interface PathEntry {
-	path: string;
-	real: string;
-}
-
-/** Every `pi-bolt` on PATH, in PATH's order, with where each leads. */
-function piBoltOnPath(env: NodeJS.ProcessEnv = process.env): PathEntry[] {
-	const names = process.platform === "win32" ? ["pi-bolt.exe", "pi-bolt.cmd", "pi-bolt.ps1", "pi-bolt"] : ["pi-bolt"];
-	const seen = new Set<string>();
-	const entries: PathEntry[] = [];
-	for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
-		if (!dir) continue;
-		for (const name of names) {
-			const path = join(dir, name);
-			try {
-				if (!statSync(path).isFile()) continue;
-			} catch {
-				continue;
-			}
-			const real = npmShimTarget(path) ?? realpathOr(path);
-			if (seen.has(real)) continue;
-			seen.add(real);
-			entries.push({ path, real });
-		}
-	}
-	return entries;
-}
-
-/**
- * What a shim npm made on Windows starts: pi-bolt.cmd, pi-bolt.ps1 and pi-bolt (for Git Bash) in npm's global folder are
- * scripts that run node_modules\pi-bolt\bin\pi-bolt.exe beside them, which no link leads to.
- */
-function npmShimTarget(path: string): string | undefined {
-	if (process.platform !== "win32" || /\.exe$/i.test(path)) return undefined;
-	const target = join(dirname(path), "node_modules", "pi-bolt", "bin", "pi-bolt.exe");
-	return existsSync(target) ? realpathOr(target) : undefined;
-}
-
 /** The npm package's launcher (npm/bin/pi-bolt): it starts the executable of its version from ~/.pi-bolt/npm. */
 function isNpmLauncher(real: string): boolean {
 	return /[\\/]node_modules[\\/]pi-bolt[\\/]bin[\\/]pi-bolt(\.exe)?$/i.test(real);
@@ -248,7 +214,7 @@ export function analyzePiBoltOnPath(
 	method: SelfInfo["method"],
 ): PathAnalysis {
 	const isThis = (entry: PathEntry) =>
-		dirname(entry.real) === folder || (method === "npm" && isNpmLauncher(entry.real));
+		piBoltCommandFolder(entry.real) === folder || (method === "npm" && isNpmLauncher(entry.real));
 	const [first, ...others] = entries;
 	return { first, firstIsThis: first !== undefined && isThis(first), others };
 }
@@ -367,13 +333,23 @@ async function installSection(
 ): Promise<DoctorSection> {
 	const rows: DoctorSection["rows"] = [];
 	const where = self.installDir ? `, in ${self.installDir}` : `, run from ${self.folder}`;
-	const how: Record<SelfInfo["method"], string> = {
-		npm: "npm (the pi-bolt package)",
-		installer: "the installer",
-		manual: "by hand (an unpacked archive)",
-		"not installed": "not installed (a build run from its folder)",
+	const how = (method: SelfInfo["method"]): string => {
+		switch (method) {
+			case "npm":
+				return "npm (the pi-bolt package)";
+			case "installer":
+				return "the installer";
+			case "manual":
+				return "by hand (an unpacked archive)";
+			case "not installed":
+				return "not installed (a build run from its folder)";
+			default: {
+				const manager = piBoltPackageManager(method);
+				return manager ? `${manager.name} (${manager.source})` : method;
+			}
+		}
 	};
-	rows.push(["installed", `${how[self.method]}${where}`]);
+	rows.push(["installed", `${how(self.method)}${where}`]);
 	if (self.installDir) {
 		const others = otherVariants(self.installDir, self.folder);
 		if (others.length > 0) rows.push(["also there", others.join("\n")]);
@@ -424,7 +400,7 @@ async function installSection(
 		const newer = isNewerPackageVersion(newest, PIBOLT.version);
 		const older = isNewerPackageVersion(PIBOLT.version, newest);
 		rows.push(["latest release", `${newest}${newer ? "" : older ? " (this build is newer)" : " (this one)"}`]);
-		if (newer) report.suggestions.push(`Pi-Bolt ${newest} is out: \`pi-bolt update\`.`);
+		if (newer) report.suggestions.push(`Pi-Bolt ${newest} is out: \`${piBoltUpdateCommand()}\`.`);
 	}
 	return { title: "Installation", rows };
 }
@@ -485,24 +461,34 @@ function systemSection(): DoctorSection {
 
 /**
  * Records calls to the bun:ffi functions that make native code (dlopen, cc, linkSymbols, CFunction, JSCallback) while
- * extensions load: an extension that makes them needs the JIT build. Returns the function that puts them back. (Doctor only:
- * Pi's own starts do not load bun:ffi.)
+ * extensions load, and whether each threw "bun:ffi requires the JIT". An extension that makes such a call needs the JIT build,
+ * unless it catches that error and goes on without bun:ffi, as an extension with a second backend does. Returns the function
+ * that puts them back. (Doctor only: Pi's own starts do not load bun:ffi.)
  */
-function recordFfiCalls(onCall: () => void): () => void {
+function recordFfiCalls(onCall: (jitRequired: boolean) => void): () => void {
 	let ffi: Record<string, unknown>;
 	try {
 		ffi = createRequire(import.meta.url)("bun:ffi") as Record<string, unknown>;
 	} catch {
 		return () => {};
 	}
+	const recorded = <T>(call: () => T): T => {
+		try {
+			const result = call();
+			onCall(false);
+			return result;
+		} catch (error) {
+			onCall(error instanceof Error && error.message.includes(JIT_REQUIRED_MESSAGE));
+			throw error;
+		}
+	};
 	const originals = new Map<string, unknown>();
 	for (const name of ["dlopen", "cc", "linkSymbols", "CFunction"]) {
 		const original = ffi[name];
 		if (typeof original !== "function") continue;
 		originals.set(name, original);
 		ffi[name] = function (this: unknown, ...args: unknown[]) {
-			onCall();
-			return Reflect.apply(original, this, args);
+			return recorded(() => Reflect.apply(original, this, args));
 		};
 	}
 	const OriginalCallback = ffi.JSCallback;
@@ -510,8 +496,7 @@ function recordFfiCalls(onCall: () => void): () => void {
 		originals.set("JSCallback", OriginalCallback);
 		ffi.JSCallback = new Proxy(OriginalCallback, {
 			construct(target, args, newTarget) {
-				onCall();
-				return Reflect.construct(target, args, newTarget);
+				return recorded(() => Reflect.construct(target, args, newTarget));
 			},
 		});
 	}
@@ -562,12 +547,14 @@ export function findBunFfiImport(root: string): string | undefined {
 
 export interface ExtensionReport {
 	name: string;
-	state: "loaded" | "failed" | "skipped" | "disabled";
+	state: "loaded" | "failed" | "skipped" | "disabled" | "compiled";
 	detail: string;
 	/** Load CPU time in ms, for one loaded at run time. */
 	cpuMs?: number;
 	/** It uses bun:ffi's native code (called while loading, or a file of it imports bun:ffi). */
 	ffi?: string;
+	/** A bun:ffi call threw "bun:ffi requires the JIT" while it loaded (and, when it loaded all the same, it went on without). */
+	ffiJitRequired?: boolean;
 }
 
 function sourceOf(entry: unknown): string | undefined {
@@ -647,6 +634,34 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | "tim
 	}
 }
 
+/**
+ * What doctor says about an extension's use of bun:ffi on a build without the JIT (#62). Only what was seen is a problem. A
+ * failure of "bun:ffi requires the JIT" says so itself (core/extensions/jit-hint.ts), and an extension that loaded although a
+ * bun:ffi call threw it caught the error and went on without bun:ffi. One that only imports bun:ffi may call it later, when it
+ * is used: that error then names the JIT build too, so it is a suggestion, not a problem. One that failed after a bun:ffi call
+ * threw it (it rethrew something else) needs the JIT.
+ */
+export function jitFinding(
+	entry: ExtensionReport,
+	jit: boolean,
+): { kind: "problem" | "suggestion"; text: string } | undefined {
+	if (jit || entry.ffi === undefined || isJitRequiredMessage(entry.detail)) return undefined;
+	if (entry.state === "loaded" && entry.ffiJitRequired) return undefined;
+	if (entry.ffiJitRequired) {
+		return {
+			kind: "problem",
+			text: `${jitHint(entry.name)} (a bun:ffi call threw "${JIT_REQUIRED_MESSAGE}" while it loaded).`,
+		};
+	}
+	if (entry.state === "loaded" && entry.ffi !== "called while loading") {
+		return {
+			kind: "suggestion",
+			text: `${jitHint(entry.name)}, if it fails with "${JIT_REQUIRED_MESSAGE}" when used (it imports bun:ffi, and did not call it while loading).`,
+		};
+	}
+	return { kind: "problem", text: `${jitHint(entry.name)} (unless it has a fallback without bun:ffi).` };
+}
+
 /** Formats the extension rows: one line each, compiled-in ones together. */
 export function extensionRows(
 	builtins: { enabled: string[]; disabled: string[] },
@@ -664,10 +679,14 @@ export function extensionRows(
 	const runTime = jit ? "JIT" : "interpreted";
 	for (const extension of extensions) {
 		// (A failure of "bun:ffi requires the JIT" says so already.)
+		const fallback = extension.state === "loaded" && extension.ffiJitRequired ? "; went on without it" : "";
 		const ffi =
-			extension.ffi && !extension.detail.includes(JIT_REQUIRED_MESSAGE) ? `; uses bun:ffi (${extension.ffi})` : "";
+			extension.ffi && !extension.detail.includes(JIT_REQUIRED_MESSAGE)
+				? `; uses bun:ffi (${extension.ffi}${fallback})`
+				: "";
 		if (extension.state === "loaded")
 			rows.push(["run time", `${extension.name}: ${runTime}, ${extension.detail}${ffi}`]);
+		else if (extension.state === "compiled") rows.push(["compiled in", `${extension.name}: ${extension.detail}`]);
 		else rows.push([extension.state, `${extension.name}: ${extension.detail}${ffi}`]);
 	}
 	if (extensions.length === 0) rows.push(["run time", "none"]);
@@ -732,10 +751,19 @@ async function extensionSections(
 		entriesOfPackage.set(root, (entriesOfPackage.get(root) ?? 0) + 1);
 	}
 
+	// (Those `pi-bolt compile` compiled in, by their entry's real path: listed while unchanged, not loaded.)
+	const compiledIn = PIBOLT ? compiledExtensionList() : [];
+	const compiledAt = (path: string) => {
+		if (compiledIn.length === 0) return undefined;
+		const real = realpathOr(path);
+		return compiledIn.find((extension) => extension.entry === path || extension.entry === real);
+	};
 	const extensions: ExtensionReport[] = [];
 	let loading: ExtensionReport | undefined;
-	const restoreFfi = recordFfiCalls(() => {
-		if (loading) loading.ffi = "called while loading";
+	const restoreFfi = recordFfiCalls((jitRequired) => {
+		if (!loading) return;
+		loading.ffi = "called while loading";
+		if (jitRequired) loading.ffiJitRequired = true;
 	});
 	const eventBus = createEventBus();
 	const runtime = createExtensionRuntime();
@@ -763,6 +791,13 @@ async function extensionSections(
 			if (PIBOLT && isHerdrPiIntegration(resource.path)) {
 				entry.state = "skipped";
 				entry.detail = "Herdr's Pi integration; Pi-Bolt's built-in Herdr support reports in its place";
+				continue;
+			}
+			const compiled = compiledAt(resource.path);
+			const changed = compiled !== undefined && extensionFingerprint(compiled) !== compiled.fingerprint;
+			if (compiled && !changed) {
+				entry.state = "compiled";
+				entry.detail = "by pi-bolt compile (doctor does not load it)";
 				continue;
 			}
 			const scanRoot =
@@ -797,7 +832,7 @@ async function extensionSections(
 				continue;
 			}
 			entry.cpuMs = Math.round((cpuUsed.user + cpuUsed.system) / 1000);
-			entry.detail = `loaded in ${Math.round(wall)} ms (CPU ${entry.cpuMs} ms)`;
+			entry.detail = `loaded in ${Math.round(wall)} ms (CPU ${entry.cpuMs} ms)${changed ? "; changed since it was compiled in, so loaded from its files" : ""}`;
 		}
 	} finally {
 		consoleMethods.forEach((method, index) => {
@@ -808,15 +843,18 @@ async function extensionSections(
 
 	for (const entry of extensions) {
 		if (entry.state === "failed") report.problems.push(`Extension ${entry.name} fails to load: ${entry.detail}`);
-		// (A failure of "bun:ffi requires the JIT" says so itself, core/extensions/jit-hint.ts.)
-		if (!jit && entry.ffi !== undefined && !isJitRequiredMessage(entry.detail)) {
-			report.problems.push(`${jitHint(entry.name)} (unless it has a fallback without bun:ffi).`);
-		}
+		const finding = jitFinding(entry, jit);
+		if (finding?.kind === "problem") report.problems.push(finding.text);
+		if (finding?.kind === "suggestion") report.suggestions.push(finding.text);
 		if (!jit && entry.state === "loaded" && (entry.cpuMs ?? 0) >= HEAVY_EXTENSION_CPU_MS) {
 			report.suggestions.push(
 				`${entry.name} takes ${entry.cpuMs} ms of CPU to load, interpreted: the JIT build runs heavy extensions faster (${piBoltJitSwitchCommand()}), or compile it in (docs/PLUGINS.md).`,
 			);
 		}
+	}
+	if (PIBOLT && self.installDir) {
+		const record = readJson(join(self.installDir, "compile.json")) as { extensions?: string[] } | undefined;
+		report.problems.push(...compiledStateLines(compiledIn, record));
 	}
 	if (missing.length > 0) {
 		report.problems.push(

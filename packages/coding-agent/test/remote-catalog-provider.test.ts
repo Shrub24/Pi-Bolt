@@ -2,6 +2,7 @@ import {
 	createModels,
 	createProvider,
 	type ImageModel,
+	InMemoryCredentialStore,
 	InMemoryModelsStore,
 	type Model,
 	type ModelsPublication,
@@ -75,6 +76,25 @@ async function refreshProvider(
 	});
 }
 
+/** Offline refreshes of `provider` with `stored`, counting what it publishes. */
+async function restoreOffline(
+	provider: Provider,
+	stored: RefreshModelsContext["stored"],
+): Promise<ModelsPublication[]> {
+	const publications: ModelsPublication[] = [];
+	await provider.refreshModels?.({
+		stored,
+		publish: async (publication) => {
+			publications.push(publication);
+			publication.update?.();
+			return true;
+		},
+		allowNetwork: false,
+		signal: neverAbortedSignal,
+	});
+	return publications;
+}
+
 afterEach(() => vi.restoreAllMocks());
 
 describe("remote catalog provider", () => {
@@ -133,7 +153,7 @@ describe("remote catalog provider", () => {
 							type: "image",
 							id: "flux",
 							name: "FLUX",
-							api: "openrouter-images",
+							api: "openrouter-chat-images",
 							provider: "test-provider",
 							baseUrl: "https://example.test/v1",
 							input: ["text"],
@@ -305,6 +325,62 @@ describe("remote catalog provider", () => {
 		expect((await store.read(provider.id))?.models.map((entry) => entry.id)).toEqual(["newer"]);
 	});
 
+	it("publishes nothing offline when there is nothing to restore or clear", async () => {
+		const localGeneratedAt = Date.parse("2026-07-23T10:00:00.000Z");
+		const provider = testProvider(localGeneratedAt);
+		const older = { models: [model("older")], lastModified: localGeneratedAt - 60_000, checkedAt: 1 };
+		const newer = { models: [model("newer")], lastModified: localGeneratedAt + 60_000, checkedAt: 1 };
+
+		expect(await restoreOffline(provider, undefined)).toHaveLength(0);
+		expect(await restoreOffline(provider, older)).toHaveLength(0);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static"]);
+
+		expect(await restoreOffline(provider, newer)).toHaveLength(1);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static", "newer"]);
+		// The restored overlay is cleared when the stored catalog is gone.
+		expect(await restoreOffline(provider, undefined)).toHaveLength(1);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static"]);
+	});
+
+	it("fetches the pi.dev catalog without refreshing a stale OAuth login", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			async () =>
+				new Response(JSON.stringify({ dynamic: model("dynamic") }), {
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		const oauthRefresh = vi.fn(async (): Promise<never> => {
+			throw new Error("invalid_grant");
+		});
+		const provider = withRemoteCatalog({
+			...builtinProvider(),
+			auth: {
+				oauth: {
+					name: "Test OAuth",
+					login: async () => {
+						throw new Error("not used");
+					},
+					refresh: oauthRefresh,
+					toAuth: async (credential) => ({ apiKey: credential.access }),
+				},
+			},
+		});
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify(provider.id, async () => ({
+			type: "oauth",
+			access: "expired",
+			refresh: "revoked",
+			expires: 0,
+		}));
+		const models = createModels({ credentials, modelsStore: new InMemoryModelsStore() });
+		models.setProvider(provider);
+
+		expect((await models.refresh({ force: true })).errors.size).toBe(0);
+		expect(oauthRefresh).not.toHaveBeenCalled();
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static", "dynamic"]);
+	});
+
 	it("treats unimplemented pi.dev catalog routes as an unavailable overlay", async () => {
 		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("not implemented", { status: 501 }));
 		const provider = testProvider();
@@ -317,11 +393,11 @@ describe("remote catalog provider", () => {
 });
 
 describe("personalized catalog provider", () => {
-	const imageModel: ImageModel<"openrouter-images"> = {
+	const imageModel: ImageModel<"openrouter-chat-images"> = {
 		type: "image",
 		id: "image",
 		name: "image",
-		api: "openrouter-images",
+		api: "openrouter-chat-images",
 		provider: "test-provider",
 		baseUrl: "https://example.test/v1",
 		input: ["text"],
@@ -345,6 +421,19 @@ describe("personalized catalog provider", () => {
 		expect(await store.read(provider.id)).toEqual(saved);
 	});
 
+	it("publishes nothing offline when there is no saved list to restore or clear", async () => {
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("not used offline");
+		};
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+
+		expect(await restoreOffline(provider, undefined)).toHaveLength(0);
+		expect(await restoreOffline(provider, { models: [model("allowed")], checkedAt: 1 })).toHaveLength(1);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["allowed"]);
+		expect(await restoreOffline(provider, undefined)).toHaveLength(1);
+		expect(provider.getModels().map((entry) => entry.id)).toEqual(["static"]);
+	});
+
 	it("restores a saved list as is, and falls back to the built-in models only when it is empty", async () => {
 		const personalize: PersonalizeCatalog = async () => {
 			throw new Error("not used offline");
@@ -363,5 +452,49 @@ describe("personalized catalog provider", () => {
 		await refreshProvider(provider, store, { allowNetwork: false });
 		expect(provider.getModels()).toEqual([]);
 		expect(provider.getAllModels?.().map((entry) => entry.id)).toEqual(["image"]);
+	});
+
+	it("restores image models saved by pi 1.7.0 with the chat completions image API", async () => {
+		// pi 1.7.0 saved chat completions image models as openrouter-images, which now means POST /images.
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("not used offline");
+		};
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+		const oldImageModel = { ...imageModel, api: "openrouter-images" };
+
+		await store.write(provider.id, { models: [model("allowed"), oldImageModel], checkedAt: 1 });
+		await refreshProvider(provider, store, { allowNetwork: false });
+		expect(provider.getAllModels?.()).toEqual([model("allowed"), imageModel]);
+	});
+
+	it("restores a list saved after the rename unchanged, keeping openrouter-images for POST /images", async () => {
+		const personalize: PersonalizeCatalog = async () => {
+			throw new Error("not used offline");
+		};
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+		const imagesEndpointModel = { ...imageModel, id: "images-endpoint", api: "openrouter-images" };
+
+		await store.write(provider.id, { models: [imageModel, imagesEndpointModel], checkedAt: 1 });
+		await refreshProvider(provider, store, { allowNetwork: false });
+		expect(provider.getAllModels?.()).toEqual([imageModel, imagesEndpointModel]);
+	});
+
+	it("migrates a pre-rename remote catalog so it does not overwrite chat image models with openrouter-images", async () => {
+		const oldImageModel = { ...imageModel, api: "openrouter-images" };
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(JSON.stringify([model("remote"), oldImageModel]), {
+				status: 200,
+				headers: { "last-modified": "Tue, 01 Dec 2026 12:00:00 GMT" },
+			}),
+		);
+		const personalize: PersonalizeCatalog = async (catalog) => catalog;
+		const store = new InMemoryModelsStore();
+		const provider = withPersonalizedCatalog(builtinProvider(), personalize);
+
+		await refreshProvider(provider, store, { allowNetwork: true });
+		expect(provider.getAllModels?.()).toEqual([model("static"), model("remote"), imageModel]);
+		expect((await store.read(provider.id))?.models).toEqual([model("static"), model("remote"), imageModel]);
 	});
 });

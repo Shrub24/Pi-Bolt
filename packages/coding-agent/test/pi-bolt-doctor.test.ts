@@ -9,6 +9,7 @@ import {
 	extensionRows,
 	findBunFfiImport,
 	formatDoctorReport,
+	jitFinding,
 	packageListRows,
 	packageListsOf,
 	piBoltAgentServers,
@@ -103,6 +104,17 @@ describe("pi-bolt on PATH", () => {
 		expect(analyzePiBoltOnPath([], "/x", "installer").first).toBeUndefined();
 	});
 
+	// hunt-install-5: the start command install.sh links on Linux x86-64 was taken for another Pi-Bolt, and doctor said
+	// to remove it.
+	it("takes the Linux start command install.sh writes for the build it starts", () => {
+		const start = [{ path: "/home/me/.local/bin/pi-bolt", real: "/home/me/.pi-bolt/pi-bolt-linux-x64.start" }];
+		expect(analyzePiBoltOnPath(start, "/home/me/.pi-bolt/pi-bolt-linux-x64", "installer").firstIsThis).toBe(true);
+		expect(analyzePiBoltOnPath(start, "/home/me/.pi-bolt/pi-bolt-linux-x64-jit", "installer").firstIsThis).toBe(
+			false,
+		);
+		expect(analyzePiBoltOnPath(start, "/opt/pi-bolt/pi-bolt-linux-x64", "installer").firstIsThis).toBe(false);
+	});
+
 	it("takes the npm package's launcher for this one when npm installed it", () => {
 		const launcher = [{ path: "/usr/bin/pi-bolt", real: "/usr/lib/node_modules/pi-bolt/bin/pi-bolt.exe" }];
 		const folder = "/home/me/.pi-bolt/npm/0.8.8/pi-bolt-linux-x64";
@@ -146,8 +158,21 @@ describe("extension rows", () => {
 			2,
 			[
 				{ name: "npm:pi-todo", state: "loaded", detail: "loaded in 40 ms (CPU 35 ms)" },
+				{
+					name: "~/.pi/agent/extensions/hello.ts",
+					state: "compiled",
+					detail: "by pi-bolt compile (doctor does not load it)",
+				},
 				{ name: "npm:pi-ffi", state: "failed", detail: "Cannot find module", ffi: "index.ts imports it" },
 				{ name: "npm:pi-dlopen", state: "failed", detail: "bun:ffi requires the JIT. pi-dlopen needs ..." },
+				// #62: dlopen threw "bun:ffi requires the JIT", the extension caught it and loaded with its other backend.
+				{
+					name: "npm:pi-fallback",
+					state: "loaded",
+					detail: "loaded in 30 ms (CPU 25 ms)",
+					ffi: "called while loading",
+					ffiJitRequired: true,
+				},
 			],
 			false,
 		);
@@ -155,9 +180,43 @@ describe("extension rows", () => {
 			["compiled in", "builtin:codemode, builtin:mcp, 2 compiled in with --plugins"],
 			["turned off", "builtin:llama.cpp"],
 			["run time", "npm:pi-todo: interpreted, loaded in 40 ms (CPU 35 ms)"],
+			["compiled in", "~/.pi/agent/extensions/hello.ts: by pi-bolt compile (doctor does not load it)"],
 			["failed", "npm:pi-ffi: Cannot find module; uses bun:ffi (index.ts imports it)"],
 			["failed", "npm:pi-dlopen: bun:ffi requires the JIT. pi-dlopen needs ..."],
+			[
+				"run time",
+				"npm:pi-fallback: interpreted, loaded in 30 ms (CPU 25 ms); uses bun:ffi (called while loading; went on without it)",
+			],
 		]);
+	});
+});
+
+// #62
+describe("jitFinding", () => {
+	const loaded = { name: "npm:pi-x", state: "loaded" as const, detail: "loaded in 30 ms (CPU 25 ms)" };
+	const failed = { name: "npm:pi-x", state: "failed" as const, detail: "native backend unavailable" };
+
+	it("says nothing with the JIT, without bun:ffi, or when the extension went on without it", () => {
+		expect(jitFinding({ ...loaded, ffi: "index.ts imports it" }, true)).toBeUndefined();
+		expect(jitFinding(loaded, false)).toBeUndefined();
+		expect(jitFinding({ ...loaded, ffi: "called while loading", ffiJitRequired: true }, false)).toBeUndefined();
+	});
+
+	it("suggests the JIT build for one that only imports bun:ffi and loaded", () => {
+		const finding = jitFinding({ ...loaded, ffi: "index.ts imports it" }, false);
+		expect(finding?.kind).toBe("suggestion");
+		expect(finding?.text).toContain("did not call it while loading");
+	});
+
+	it("reports one that failed after a bun:ffi call threw the JIT error, though it rethrew another", () => {
+		const finding = jitFinding({ ...failed, ffi: "called while loading", ffiJitRequired: true }, false);
+		expect(finding?.kind).toBe("problem");
+		expect(finding?.text).toContain("needs Pi-Bolt's JIT build");
+		expect(finding?.text).toContain("threw");
+	});
+
+	it("reports one that imports bun:ffi and failed", () => {
+		expect(jitFinding({ ...failed, ffi: "index.ts imports it" }, false)?.kind).toBe("problem");
 	});
 });
 
@@ -270,7 +329,13 @@ describe("runDoctor", () => {
 		const agentDir = join(home, ".pi", "agent");
 		const project = join(home, "project");
 		const bin = join(home, "bin");
-		for (const dir of [project, bin, join(agentDir, "extensions", "ffi-ext"), join(home, ".config", "zed")]) {
+		for (const dir of [
+			project,
+			bin,
+			join(agentDir, "extensions", "ffi-ext"),
+			join(agentDir, "extensions", "ffi-lazy"),
+			join(home, ".config", "zed"),
+		]) {
 			mkdirSync(dir, { recursive: true });
 		}
 		writeFileSync(join(agentDir, "extensions", "fine.ts"), "export default function () {}\n");
@@ -281,6 +346,11 @@ describe("runDoctor", () => {
 		writeFileSync(
 			join(agentDir, "extensions", "ffi-ext", "index.ts"),
 			'import { dlopen } from "bun:ffi";\nexport default function () { return dlopen; }\n',
+		);
+		// Imports bun:ffi only where it is used, not while it loads.
+		writeFileSync(
+			join(agentDir, "extensions", "ffi-lazy", "index.ts"),
+			'export default function () { return () => require("bun:ffi"); }\n',
 		);
 		writeFileSync(
 			join(agentDir, "settings.json"),
@@ -319,6 +389,13 @@ describe("runDoctor", () => {
 		expect(output).toMatch(/failed +~\/\.pi\/agent\/extensions\/broken\.ts: boom/);
 		expect(output).toMatch(/ffi-ext\/index\.ts: .*uses bun:ffi \(ffi-ext\/index\.ts imports it\)/);
 		expect(output).toContain("needs Pi-Bolt's JIT build (bun:ffi); switch with: ");
+		// #62: one that fails is a problem; one that only imports bun:ffi and loads is a suggestion.
+		const problems = output.slice(output.indexOf("\nProblems\n"), output.indexOf("\nSuggestions\n"));
+		const suggestions = output.slice(output.indexOf("\nSuggestions\n"));
+		expect(problems).toContain("broken.ts");
+		expect(problems).toContain("ffi-ext/index.ts needs Pi-Bolt's JIT build");
+		expect(problems).not.toContain("ffi-lazy");
+		expect(suggestions).toMatch(/ffi-lazy\/index\.ts needs Pi-Bolt's JIT build .*did not call it while loading/);
 		expect(output).toContain("only Pi loads");
 		expect(output).toContain("git:https://***@github.com/me/private-ext");
 		expect(output).toContain('Zed\'s agent server "Pi-Bolt" runs /no/such/pi-bolt, which does not exist');

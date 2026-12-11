@@ -20,22 +20,28 @@ export function modelsConfigSchema(): object {
 							name: {
 								type: "string",
 								minLength: 1,
+								description: "Display name.",
 							},
 							baseUrl: {
 								type: "string",
 								minLength: 1,
+								description: "API base URL. Also applies to the provider's built-in models.",
 							},
 							apiKey: {
 								type: "string",
 								minLength: 1,
+								description: 'Literal key, "$NAME" environment interpolation, or "!command" output.',
 							},
 							api: {
 								type: "string",
 								minLength: 1,
+								description:
+									'API for the provider\'s models, such as "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai".',
 							},
 							oauth: {
 								type: "string",
 								const: "radius",
+								description: "OAuth login flow. Requires baseUrl.",
 							},
 							headers: {
 								type: "object",
@@ -44,6 +50,7 @@ export function modelsConfigSchema(): object {
 										type: "string",
 									},
 								},
+								description: "Request headers. Values resolve like apiKey.",
 							},
 							compat: {
 								type: "object",
@@ -98,6 +105,16 @@ export function modelsConfigSchema(): object {
 										description:
 											"Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL.",
 									},
+									requiresNonNullAssistantContent: {
+										type: "boolean",
+										description:
+											'Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send "" instead of null content. Default: false.',
+									},
+									requiresToolsWithToolHistory: {
+										type: "boolean",
+										description:
+											'Whether requests without tools must send "tools": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted.',
+									},
 									requiresThinkingAsText: {
 										type: "boolean",
 										description:
@@ -121,6 +138,10 @@ export function modelsConfigSchema(): object {
 											{
 												type: "string",
 												const: "deepseek",
+											},
+											{
+												type: "string",
+												const: "ant-ling",
 											},
 											{
 												type: "string",
@@ -150,13 +171,9 @@ export function modelsConfigSchema(): object {
 												type: "string",
 												const: "string-thinking",
 											},
-											{
-												type: "string",
-												const: "ant-ling",
-											},
 										],
 										description:
-											'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null.',
+											'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" (deprecated alias: "ant-ling") uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, and "string-thinking" uses top-level thinking.',
 									},
 									chatTemplateKwargs: {
 										type: "object",
@@ -177,7 +194,6 @@ export function modelsConfigSchema(): object {
 													},
 													{
 														type: "object",
-														required: ["$var"],
 														properties: {
 															$var: {
 																anyOf: [
@@ -199,6 +215,7 @@ export function modelsConfigSchema(): object {
 																type: "boolean",
 															},
 														},
+														required: ["$var"],
 													},
 												],
 											},
@@ -225,7 +242,6 @@ export function modelsConfigSchema(): object {
 													},
 													{
 														type: "object",
-														required: ["$var"],
 														properties: {
 															$var: {
 																anyOf: [
@@ -247,6 +263,7 @@ export function modelsConfigSchema(): object {
 																type: "boolean",
 															},
 														},
+														required: ["$var"],
 													},
 												],
 											},
@@ -584,6 +601,24 @@ export function modelsConfigSchema(): object {
 										description:
 											"Session-affinity header format. Defaults are API-specific or auto-detected.",
 									},
+									promptCacheKeyMode: {
+										anyOf: [
+											{
+												type: "string",
+												const: "auto",
+											},
+											{
+												type: "string",
+												const: "enabled",
+											},
+											{
+												type: "string",
+												const: "disabled",
+											},
+										],
+										description:
+											"Controls the prompt_cache_key request field for openai-completions and openai-responses: auto keeps each API's default, enabled sends it whenever caching is active, disabled never sends it. Default: auto.",
+									},
 									supportsLongCacheRetention: {
 										type: "boolean",
 										description:
@@ -614,7 +649,7 @@ export function modelsConfigSchema(): object {
 									supportsMidConvoEffort: {
 										type: "boolean",
 										description:
-											"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+											"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
 										default: false,
 									},
 									supportsMaxOutputTokens: {
@@ -665,11 +700,15 @@ export function modelsConfigSchema(): object {
 											"Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages.",
 										default: false,
 									},
+									supportsMessageThreads: {
+										type: "boolean",
+										description:
+											"Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl on api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
+									},
 									allowedFallbackModels: {
 										type: "array",
 										items: {
 											type: "object",
-											required: ["provider", "model", "cost"],
 											properties: {
 												provider: {
 													type: "string",
@@ -681,7 +720,6 @@ export function modelsConfigSchema(): object {
 												},
 												cost: {
 													type: "object",
-													required: ["input", "output", "cacheRead", "cacheWrite"],
 													properties: {
 														input: {
 															type: "number",
@@ -699,17 +737,15 @@ export function modelsConfigSchema(): object {
 															type: "number",
 															description: "Cache-write cost in USD per million tokens.",
 														},
+														imageOutput: {
+															type: "number",
+															description:
+																"Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`.",
+														},
 														tiers: {
 															type: "array",
 															items: {
 																type: "object",
-																required: [
-																	"inputTokensAbove",
-																	"input",
-																	"output",
-																	"cacheRead",
-																	"cacheWrite",
-																],
 																properties: {
 																	inputTokensAbove: {
 																		type: "number",
@@ -733,13 +769,22 @@ export function modelsConfigSchema(): object {
 																		description: "Cache-write cost in USD per million tokens.",
 																	},
 																},
+																required: [
+																	"inputTokensAbove",
+																	"input",
+																	"output",
+																	"cacheRead",
+																	"cacheWrite",
+																],
 															},
 															description:
 																"Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
 														},
 													},
+													required: ["input", "output", "cacheRead", "cacheWrite"],
 												},
 											},
+											required: ["provider", "model", "cost"],
 											description:
 												"An Anthropic server-side refusal fallback model with local pricing metadata.",
 										},
@@ -747,12 +792,43 @@ export function modelsConfigSchema(): object {
 										description:
 											"Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets.",
 									},
+									supportsReasoningReplay: {
+										type: "boolean",
+										description:
+											"Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+										default: true,
+									},
+									imageInput: {
+										anyOf: [
+											{
+												type: "string",
+												const: "assets",
+											},
+											{
+												type: "string",
+												const: "images",
+											},
+											{
+												type: "string",
+												const: "state-image-urls",
+											},
+										],
+										description:
+											'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat models only.',
+									},
+									sendImageOptInHeader: {
+										type: "boolean",
+										description:
+											"Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. Defaults to true for the typesafe-system-one API unless the model is detected as OpenRouter.",
+									},
 								},
 								description: "Provider and model compatibility overrides.",
 								additionalProperties: true,
 							},
 							authHeader: {
 								type: "boolean",
+								default: false,
+								description: "Whether to send the resolved API key as Authorization: Bearer.",
 							},
 							models: {
 								type: "array",
@@ -763,21 +839,27 @@ export function modelsConfigSchema(): object {
 										id: {
 											type: "string",
 											minLength: 1,
+											description: "Model ID sent to the API.",
 										},
 										name: {
 											type: "string",
 											minLength: 1,
+											description: "Display name, also matched by --model patterns.",
 										},
 										api: {
 											type: "string",
 											minLength: 1,
+											description: "Overrides the provider api.",
 										},
 										baseUrl: {
 											type: "string",
 											minLength: 1,
+											description: "Overrides the provider baseUrl.",
 										},
 										reasoning: {
 											type: "boolean",
+											default: false,
+											description: "Whether the model supports thinking.",
 										},
 										thinkingLevelMap: {
 											type: "object",
@@ -853,12 +935,15 @@ export function modelsConfigSchema(): object {
 													],
 												},
 											},
+											description:
+												"Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string.",
 										},
 										input: {
 											type: "array",
 											items: {
 												enum: ["text", "image"],
 											},
+											default: ["text"],
 										},
 										inputLimits: {
 											type: "object",
@@ -912,7 +997,6 @@ export function modelsConfigSchema(): object {
 										},
 										cost: {
 											type: "object",
-											required: ["input", "output", "cacheRead", "cacheWrite"],
 											properties: {
 												input: {
 													type: "number",
@@ -930,11 +1014,15 @@ export function modelsConfigSchema(): object {
 													type: "number",
 													description: "Cache-write cost in USD per million tokens.",
 												},
+												imageOutput: {
+													type: "number",
+													description:
+														"Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`.",
+												},
 												tiers: {
 													type: "array",
 													items: {
 														type: "object",
-														required: ["inputTokensAbove", "input", "output", "cacheRead", "cacheWrite"],
 														properties: {
 															inputTokensAbove: {
 																type: "number",
@@ -958,11 +1046,13 @@ export function modelsConfigSchema(): object {
 																description: "Cache-write cost in USD per million tokens.",
 															},
 														},
+														required: ["inputTokensAbove", "input", "output", "cacheRead", "cacheWrite"],
 													},
 													description:
 														"Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
 												},
 											},
+											required: ["input", "output", "cacheRead", "cacheWrite"],
 										},
 										promptCache: {
 											type: "object",
@@ -977,21 +1067,27 @@ export function modelsConfigSchema(): object {
 												},
 											},
 											description:
-												"Best-effort prompt cache lifetime in seconds for each retention tier. A missing tier means the lifetime is unknown, so Pi does not warm it.",
+												"Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime.",
 										},
 										contextWindow: {
 											type: "number",
 											exclusiveMinimum: 0,
+											default: 128000,
+											description: "Context window in tokens.",
 										},
 										maxTokens: {
 											type: "number",
 											exclusiveMinimum: 0,
+											default: 16384,
+											description: "Maximum output tokens.",
 										},
 										samplingParams: {
 											type: "object",
 											patternProperties: {
 												"^.*$": {},
 											},
+											description:
+												"Fields merged into every request body. Applies only to OpenAI-compatible APIs.",
 										},
 										samplingParamsByThinkingLevel: {
 											type: "object",
@@ -1039,6 +1135,7 @@ export function modelsConfigSchema(): object {
 													},
 												},
 											},
+											description: "samplingParams per thinking level, merged over samplingParams.",
 										},
 										headers: {
 											type: "object",
@@ -1047,6 +1144,7 @@ export function modelsConfigSchema(): object {
 													type: "string",
 												},
 											},
+											description: "Request headers. Values resolve like apiKey.",
 										},
 										compat: {
 											type: "object",
@@ -1102,6 +1200,16 @@ export function modelsConfigSchema(): object {
 													description:
 														"Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL.",
 												},
+												requiresNonNullAssistantContent: {
+													type: "boolean",
+													description:
+														'Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send "" instead of null content. Default: false.',
+												},
+												requiresToolsWithToolHistory: {
+													type: "boolean",
+													description:
+														'Whether requests without tools must send "tools": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted.',
+												},
 												requiresThinkingAsText: {
 													type: "boolean",
 													description:
@@ -1125,6 +1233,10 @@ export function modelsConfigSchema(): object {
 														{
 															type: "string",
 															const: "deepseek",
+														},
+														{
+															type: "string",
+															const: "ant-ling",
 														},
 														{
 															type: "string",
@@ -1154,13 +1266,9 @@ export function modelsConfigSchema(): object {
 															type: "string",
 															const: "string-thinking",
 														},
-														{
-															type: "string",
-															const: "ant-ling",
-														},
 													],
 													description:
-														'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null.',
+														'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" (deprecated alias: "ant-ling") uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, and "string-thinking" uses top-level thinking.',
 												},
 												chatTemplateKwargs: {
 													type: "object",
@@ -1181,7 +1289,6 @@ export function modelsConfigSchema(): object {
 																},
 																{
 																	type: "object",
-																	required: ["$var"],
 																	properties: {
 																		$var: {
 																			anyOf: [
@@ -1203,6 +1310,7 @@ export function modelsConfigSchema(): object {
 																			type: "boolean",
 																		},
 																	},
+																	required: ["$var"],
 																},
 															],
 														},
@@ -1229,7 +1337,6 @@ export function modelsConfigSchema(): object {
 																},
 																{
 																	type: "object",
-																	required: ["$var"],
 																	properties: {
 																		$var: {
 																			anyOf: [
@@ -1251,6 +1358,7 @@ export function modelsConfigSchema(): object {
 																			type: "boolean",
 																		},
 																	},
+																	required: ["$var"],
 																},
 															],
 														},
@@ -1597,6 +1705,24 @@ export function modelsConfigSchema(): object {
 													description:
 														"Session-affinity header format. Defaults are API-specific or auto-detected.",
 												},
+												promptCacheKeyMode: {
+													anyOf: [
+														{
+															type: "string",
+															const: "auto",
+														},
+														{
+															type: "string",
+															const: "enabled",
+														},
+														{
+															type: "string",
+															const: "disabled",
+														},
+													],
+													description:
+														"Controls the prompt_cache_key request field for openai-completions and openai-responses: auto keeps each API's default, enabled sends it whenever caching is active, disabled never sends it. Default: auto.",
+												},
 												supportsLongCacheRetention: {
 													type: "boolean",
 													description:
@@ -1628,7 +1754,7 @@ export function modelsConfigSchema(): object {
 												supportsMidConvoEffort: {
 													type: "boolean",
 													description:
-														"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+														"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
 													default: false,
 												},
 												supportsMaxOutputTokens: {
@@ -1679,11 +1805,15 @@ export function modelsConfigSchema(): object {
 														"Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages.",
 													default: false,
 												},
+												supportsMessageThreads: {
+													type: "boolean",
+													description:
+														"Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl on api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
+												},
 												allowedFallbackModels: {
 													type: "array",
 													items: {
 														type: "object",
-														required: ["provider", "model", "cost"],
 														properties: {
 															provider: {
 																type: "string",
@@ -1695,7 +1825,6 @@ export function modelsConfigSchema(): object {
 															},
 															cost: {
 																type: "object",
-																required: ["input", "output", "cacheRead", "cacheWrite"],
 																properties: {
 																	input: {
 																		type: "number",
@@ -1713,17 +1842,15 @@ export function modelsConfigSchema(): object {
 																		type: "number",
 																		description: "Cache-write cost in USD per million tokens.",
 																	},
+																	imageOutput: {
+																		type: "number",
+																		description:
+																			"Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`.",
+																	},
 																	tiers: {
 																		type: "array",
 																		items: {
 																			type: "object",
-																			required: [
-																				"inputTokensAbove",
-																				"input",
-																				"output",
-																				"cacheRead",
-																				"cacheWrite",
-																			],
 																			properties: {
 																				inputTokensAbove: {
 																					type: "number",
@@ -1749,19 +1876,57 @@ export function modelsConfigSchema(): object {
 																						"Cache-write cost in USD per million tokens.",
 																				},
 																			},
+																			required: [
+																				"inputTokensAbove",
+																				"input",
+																				"output",
+																				"cacheRead",
+																				"cacheWrite",
+																			],
 																		},
 																		description:
 																			"Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
 																	},
 																},
+																required: ["input", "output", "cacheRead", "cacheWrite"],
 															},
 														},
+														required: ["provider", "model", "cost"],
 														description:
 															"An Anthropic server-side refusal fallback model with local pricing metadata.",
 													},
 													maxItems: 3,
 													description:
 														"Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets.",
+												},
+												supportsReasoningReplay: {
+													type: "boolean",
+													description:
+														"Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+													default: true,
+												},
+												imageInput: {
+													anyOf: [
+														{
+															type: "string",
+															const: "assets",
+														},
+														{
+															type: "string",
+															const: "images",
+														},
+														{
+															type: "string",
+															const: "state-image-urls",
+														},
+													],
+													description:
+														'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat models only.',
+												},
+												sendImageOptInHeader: {
+													type: "boolean",
+													description:
+														"Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. Defaults to true for the typesafe-system-one API unless the model is detected as OpenRouter.",
 												},
 											},
 											description: "Provider and model compatibility overrides.",
@@ -1779,9 +1944,11 @@ export function modelsConfigSchema(): object {
 											name: {
 												type: "string",
 												minLength: 1,
+												description: "Display name, also matched by --model patterns.",
 											},
 											reasoning: {
 												type: "boolean",
+												description: "Whether the model supports thinking.",
 											},
 											thinkingLevelMap: {
 												type: "object",
@@ -1857,6 +2024,8 @@ export function modelsConfigSchema(): object {
 														],
 													},
 												},
+												description:
+													"Provider value sent for each thinking level. A string is sent to the provider; null hides the level. Levels left out use the provider's default value for off through high; xhigh and max are opt-in and only offered when mapped to a string.",
 											},
 											input: {
 												type: "array",
@@ -1933,17 +2102,15 @@ export function modelsConfigSchema(): object {
 														type: "number",
 														description: "Cache-write cost in USD per million tokens.",
 													},
+													imageOutput: {
+														type: "number",
+														description:
+															"Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`.",
+													},
 													tiers: {
 														type: "array",
 														items: {
 															type: "object",
-															required: [
-																"inputTokensAbove",
-																"input",
-																"output",
-																"cacheRead",
-																"cacheWrite",
-															],
 															properties: {
 																inputTokensAbove: {
 																	type: "number",
@@ -1967,6 +2134,13 @@ export function modelsConfigSchema(): object {
 																	description: "Cache-write cost in USD per million tokens.",
 																},
 															},
+															required: [
+																"inputTokensAbove",
+																"input",
+																"output",
+																"cacheRead",
+																"cacheWrite",
+															],
 														},
 														description:
 															"Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
@@ -1986,21 +2160,25 @@ export function modelsConfigSchema(): object {
 													},
 												},
 												description:
-													"Best-effort prompt cache lifetime in seconds for each retention tier. A missing tier means the lifetime is unknown, so Pi does not warm it.",
+													"Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime.",
 											},
 											contextWindow: {
 												type: "number",
 												exclusiveMinimum: 0,
+												description: "Context window in tokens.",
 											},
 											maxTokens: {
 												type: "number",
 												exclusiveMinimum: 0,
+												description: "Maximum output tokens.",
 											},
 											samplingParams: {
 												type: "object",
 												patternProperties: {
 													"^.*$": {},
 												},
+												description:
+													"Fields merged into every request body. Applies only to OpenAI-compatible APIs.",
 											},
 											samplingParamsByThinkingLevel: {
 												type: "object",
@@ -2048,6 +2226,7 @@ export function modelsConfigSchema(): object {
 														},
 													},
 												},
+												description: "samplingParams per thinking level, merged over samplingParams.",
 											},
 											headers: {
 												type: "object",
@@ -2056,6 +2235,7 @@ export function modelsConfigSchema(): object {
 														type: "string",
 													},
 												},
+												description: "Request headers. Values resolve like apiKey.",
 											},
 											compat: {
 												type: "object",
@@ -2111,6 +2291,16 @@ export function modelsConfigSchema(): object {
 														description:
 															"Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL.",
 													},
+													requiresNonNullAssistantContent: {
+														type: "boolean",
+														description:
+															'Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send "" instead of null content. Default: false.',
+													},
+													requiresToolsWithToolHistory: {
+														type: "boolean",
+														description:
+															'Whether requests without tools must send "tools": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted.',
+													},
 													requiresThinkingAsText: {
 														type: "boolean",
 														description:
@@ -2134,6 +2324,10 @@ export function modelsConfigSchema(): object {
 															{
 																type: "string",
 																const: "deepseek",
+															},
+															{
+																type: "string",
+																const: "ant-ling",
 															},
 															{
 																type: "string",
@@ -2163,13 +2357,9 @@ export function modelsConfigSchema(): object {
 																type: "string",
 																const: "string-thinking",
 															},
-															{
-																type: "string",
-																const: "ant-ling",
-															},
 														],
 														description:
-															'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null.',
+															'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" (deprecated alias: "ant-ling") uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, and "string-thinking" uses top-level thinking.',
 													},
 													chatTemplateKwargs: {
 														type: "object",
@@ -2190,7 +2380,6 @@ export function modelsConfigSchema(): object {
 																	},
 																	{
 																		type: "object",
-																		required: ["$var"],
 																		properties: {
 																			$var: {
 																				anyOf: [
@@ -2212,6 +2401,7 @@ export function modelsConfigSchema(): object {
 																				type: "boolean",
 																			},
 																		},
+																		required: ["$var"],
 																	},
 																],
 															},
@@ -2238,7 +2428,6 @@ export function modelsConfigSchema(): object {
 																	},
 																	{
 																		type: "object",
-																		required: ["$var"],
 																		properties: {
 																			$var: {
 																				anyOf: [
@@ -2260,6 +2449,7 @@ export function modelsConfigSchema(): object {
 																				type: "boolean",
 																			},
 																		},
+																		required: ["$var"],
 																	},
 																],
 															},
@@ -2607,6 +2797,24 @@ export function modelsConfigSchema(): object {
 														description:
 															"Session-affinity header format. Defaults are API-specific or auto-detected.",
 													},
+													promptCacheKeyMode: {
+														anyOf: [
+															{
+																type: "string",
+																const: "auto",
+															},
+															{
+																type: "string",
+																const: "enabled",
+															},
+															{
+																type: "string",
+																const: "disabled",
+															},
+														],
+														description:
+															"Controls the prompt_cache_key request field for openai-completions and openai-responses: auto keeps each API's default, enabled sends it whenever caching is active, disabled never sends it. Default: auto.",
+													},
 													supportsLongCacheRetention: {
 														type: "boolean",
 														description:
@@ -2638,7 +2846,7 @@ export function modelsConfigSchema(): object {
 													supportsMidConvoEffort: {
 														type: "boolean",
 														description:
-															"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+															"Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
 														default: false,
 													},
 													supportsMaxOutputTokens: {
@@ -2689,11 +2897,15 @@ export function modelsConfigSchema(): object {
 															"Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages.",
 														default: false,
 													},
+													supportsMessageThreads: {
+														type: "boolean",
+														description:
+															"Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl on api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
+													},
 													allowedFallbackModels: {
 														type: "array",
 														items: {
 															type: "object",
-															required: ["provider", "model", "cost"],
 															properties: {
 																provider: {
 																	type: "string",
@@ -2705,7 +2917,6 @@ export function modelsConfigSchema(): object {
 																},
 																cost: {
 																	type: "object",
-																	required: ["input", "output", "cacheRead", "cacheWrite"],
 																	properties: {
 																		input: {
 																			type: "number",
@@ -2723,17 +2934,15 @@ export function modelsConfigSchema(): object {
 																			type: "number",
 																			description: "Cache-write cost in USD per million tokens.",
 																		},
+																		imageOutput: {
+																			type: "number",
+																			description:
+																				"Image output cost in USD per million tokens, for models that generate images. Image output tokens use this rate and the rest of output (text and reasoning) uses `output`. Unset means image tokens cost `output`.",
+																		},
 																		tiers: {
 																			type: "array",
 																			items: {
 																				type: "object",
-																				required: [
-																					"inputTokensAbove",
-																					"input",
-																					"output",
-																					"cacheRead",
-																					"cacheWrite",
-																				],
 																				properties: {
 																					inputTokensAbove: {
 																						type: "number",
@@ -2759,19 +2968,57 @@ export function modelsConfigSchema(): object {
 																							"Cache-write cost in USD per million tokens.",
 																					},
 																				},
+																				required: [
+																					"inputTokensAbove",
+																					"input",
+																					"output",
+																					"cacheRead",
+																					"cacheWrite",
+																				],
 																			},
 																			description:
 																				"Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
 																		},
 																	},
+																	required: ["input", "output", "cacheRead", "cacheWrite"],
 																},
 															},
+															required: ["provider", "model", "cost"],
 															description:
 																"An Anthropic server-side refusal fallback model with local pricing metadata.",
 														},
 														maxItems: 3,
 														description:
 															"Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets.",
+													},
+													supportsReasoningReplay: {
+														type: "boolean",
+														description:
+															"Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+														default: true,
+													},
+													imageInput: {
+														anyOf: [
+															{
+																type: "string",
+																const: "assets",
+															},
+															{
+																type: "string",
+																const: "images",
+															},
+															{
+																type: "string",
+																const: "state-image-urls",
+															},
+														],
+														description:
+															'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat models only.',
+													},
+													sendImageOptInHeader: {
+														type: "boolean",
+														description:
+															"Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. Defaults to true for the typesafe-system-one API unless the model is detected as OpenRouter.",
 													},
 												},
 												description: "Provider and model compatibility overrides.",

@@ -21,7 +21,7 @@ function escapeRegex(value: string): string {
 function buildFdPathQuery(query: string): string {
 	const normalized = toDisplayPath(query);
 	if (!normalized.includes("/")) {
-		return normalized;
+		return escapeRegex(normalized);
 	}
 
 	const hasTrailingSeparator = normalized.endsWith("/");
@@ -35,9 +35,6 @@ function buildFdPathQuery(query: string): string {
 		.split("/")
 		.filter(Boolean)
 		.map((segment) => escapeRegex(segment));
-	if (segments.length === 0) {
-		return normalized;
-	}
 
 	let pattern = segments.join(separatorPattern);
 	if (hasTrailingSeparator) {
@@ -145,6 +142,11 @@ function buildCompletionValue(
 	return `${openQuote}${path}${closeQuote}`;
 }
 
+interface FdEntry {
+	path: string;
+	isDirectory: boolean;
+}
+
 // Use fd to walk directory tree (fast, respects .gitignore)
 async function walkDirectoryWithFd(
 	baseDir: string,
@@ -153,7 +155,11 @@ async function walkDirectoryWithFd(
 	maxResults: number,
 	signal: AbortSignal,
 	maxDepth?: number,
-): Promise<Array<{ path: string; isDirectory: boolean }>> {
+): Promise<FdEntry[]> {
+	return (await runFdWalk(baseDir, fdPath, query, maxResults, signal, maxDepth))?.entries ?? [];
+}
+
+function fdWalkArgs(baseDir: string, query: string, maxResults: number, maxDepth?: number): string[] {
 	const args = [
 		"--base-directory",
 		baseDir,
@@ -182,26 +188,49 @@ async function walkDirectoryWithFd(
 	}
 
 	if (query) {
-		args.push(buildFdPathQuery(query));
+		args.push("--", buildFdPathQuery(query));
 	}
+	return args;
+}
 
-	return await new Promise((resolve) => {
-		if (signal.aborted) {
-			resolve([]);
+/** The entry for one line of fd's output, or undefined for a path inside .git. */
+function parseFdLine(line: string): FdEntry | undefined {
+	// fd prefixes paths that start with "-" with "./" (e.g. "./-config.ts") so they are not read as options.
+	const displayLine = toDisplayPath(line).replace(/^\.\//, "");
+	const hasTrailingSeparator = displayLine.endsWith("/");
+	const normalizedPath = hasTrailingSeparator ? displayLine.slice(0, -1) : displayLine;
+	if (normalizedPath === ".git" || normalizedPath.startsWith(".git/") || normalizedPath.includes("/.git/")) {
+		return undefined;
+	}
+	return { path: displayLine, isDirectory: hasTrailingSeparator };
+}
+
+/**
+ * Run fd and hand each chunk of its output to `onOutput`; resolves true when fd exited with 0, false when it failed or
+ * was aborted.
+ */
+function runFd(
+	fdPath: string,
+	args: string[],
+	signal: AbortSignal | undefined,
+	onOutput: (chunk: string) => void,
+): Promise<boolean> {
+	return new Promise((resolve) => {
+		if (signal?.aborted) {
+			resolve(false);
 			return;
 		}
 
 		const child = spawn(fdPath, args, {
 			stdio: ["ignore", "pipe", "pipe"],
 		});
-		let stdout = "";
 		let resolved = false;
 
-		const finish = (results: Array<{ path: string; isDirectory: boolean }>) => {
+		const finish = (ok: boolean) => {
 			if (resolved) return;
 			resolved = true;
-			signal.removeEventListener("abort", onAbort);
-			resolve(results);
+			signal?.removeEventListener("abort", onAbort);
+			resolve(ok);
 		};
 
 		const onAbort = () => {
@@ -210,40 +239,281 @@ async function walkDirectoryWithFd(
 			}
 		};
 
-		signal.addEventListener("abort", onAbort, { once: true });
+		signal?.addEventListener("abort", onAbort, { once: true });
 		child.stdout.setEncoding("utf-8");
-		child.stdout.on("data", (chunk: string) => {
-			stdout += chunk;
-		});
+		child.stdout.on("data", onOutput);
 		child.on("error", () => {
-			finish([]);
+			finish(false);
 		});
 		child.on("close", (code) => {
-			if (signal.aborted || code !== 0 || !stdout) {
-				finish([]);
-				return;
-			}
-
-			const lines = stdout.trim().split("\n").filter(Boolean);
-			const results: Array<{ path: string; isDirectory: boolean }> = [];
-
-			for (const line of lines) {
-				const displayLine = toDisplayPath(line);
-				const hasTrailingSeparator = displayLine.endsWith("/");
-				const normalizedPath = hasTrailingSeparator ? displayLine.slice(0, -1) : displayLine;
-				if (normalizedPath === ".git" || normalizedPath.startsWith(".git/") || normalizedPath.includes("/.git/")) {
-					continue;
-				}
-
-				results.push({
-					path: displayLine,
-					isDirectory: hasTrailingSeparator,
-				});
-			}
-
-			finish(results);
+			finish(!signal?.aborted && code === 0);
 		});
 	});
+}
+
+/** One fd walk: its entries and the number of lines fd printed, or undefined when fd failed or was aborted. */
+async function runFdWalk(
+	baseDir: string,
+	fdPath: string,
+	query: string,
+	maxResults: number,
+	signal: AbortSignal | undefined,
+	maxDepth?: number,
+): Promise<{ entries: FdEntry[]; lineCount: number } | undefined> {
+	let stdout = "";
+	const ok = await runFd(fdPath, fdWalkArgs(baseDir, query, maxResults, maxDepth), signal, (chunk) => {
+		stdout += chunk;
+	});
+	if (!ok) return undefined;
+	if (!stdout) return { entries: [], lineCount: 0 };
+
+	const lines = stdout.trim().split("\n").filter(Boolean);
+	const results: FdEntry[] = [];
+	for (const line of lines) {
+		const entry = parseFdLine(line);
+		if (entry) results.push(entry);
+	}
+	return { entries: results, lineCount: lines.length };
+}
+
+/**
+ * The walk of a whole folder (no pattern, no depth limit) for FdFolderIndex, parsed as fd prints it so that a large
+ * listing does not hold up the UI in one piece; undefined when fd failed or the folder has more than `maxEntries`.
+ */
+async function runFdListing(
+	baseDir: string,
+	fdPath: string,
+	maxEntries: number,
+	signal: AbortSignal,
+): Promise<IndexedFdEntry[] | undefined> {
+	const entries: IndexedFdEntry[] = [];
+	let lineCount = 0;
+	let partial = "";
+	const ok = await runFd(fdPath, fdWalkArgs(baseDir, "", maxEntries + 1), signal, (chunk) => {
+		const lines = (partial + chunk).split("\n");
+		partial = lines.pop()!;
+		for (const line of lines) {
+			if (!line) continue;
+			lineCount++;
+			const entry = parseFdLine(line);
+			if (entry) entries.push(indexFdEntry(entry));
+		}
+	});
+	if (partial) {
+		lineCount++;
+		const entry = parseFdLine(partial);
+		if (entry) entries.push(indexFdEntry(entry));
+	}
+	return ok && lineCount <= maxEntries ? entries : undefined;
+}
+
+/** An fd entry with what the in-process filter needs to match it as fd would. */
+interface IndexedFdEntry extends FdEntry {
+	/** The file name, which is what fd matches its pattern against (without `--full-path`). */
+	name: string;
+	/** Whether the entry is directly in the walked folder, i.e. what `--max-depth 1` lists. */
+	topLevel: boolean;
+}
+
+function indexFdEntry(entry: FdEntry): IndexedFdEntry {
+	const path = entry.isDirectory ? entry.path.slice(0, -1) : entry.path;
+	const slash = path.lastIndexOf("/");
+	const name = path.slice(slash + 1);
+	return {
+		path: entry.path,
+		isDirectory: entry.isDirectory,
+		name,
+		topLevel: slash === -1,
+	};
+}
+
+/**
+ * Every entry an fd walk of one folder lists whose name matches `query`, in fd's output order. The list is complete
+ * (fd was not cut off by `--max-results`), so it holds every match of any plain query that extends `query`.
+ */
+interface FdMatchList {
+	query: string;
+	entries: IndexedFdEntry[];
+	/** The build of the folder's listing this list comes from (see FdFolderIndex). */
+	generation: number;
+	/** When the walk it comes from started (Date.now()). */
+	walkedAt: number;
+	/** Whether it comes from the folder's listing (else from fd's complete result for one key). */
+	fromListing: boolean;
+}
+
+/**
+ * Whether fd's pattern for `query` is plain text the in-process filter matches exactly as fd does: no regex syntax but
+ * `.` (any character), no leading `-` (fd would read it as an option), no path separator (`--full-path`), and no
+ * surrogate code units (the pattern goes to fd as UTF-8).
+ */
+export function isPlainFdQuery(query: string): boolean {
+	return !query.startsWith("-") && !/[\\/+*?()|[\]{}^$\x00-\x1f\x7f\uD800-\uDFFF]/.test(query);
+}
+
+/**
+ * A test of an entry's name against a plain query (isPlainFdQuery()), with fd's semantics: the pattern is a regex
+ * searched in the file name, `.` matches any character (fd sets dot_matches_new_line), and the search ignores case
+ * (Unicode simple case folding) unless the pattern has an uppercase character (fd's smart case).
+ */
+export function createFdNameMatcher(query: string): (entry: { name: string }) => boolean {
+	if (query === "") return () => true;
+	const regex = new RegExp(query, /\p{Uppercase}/u.test(query) ? "su" : "isu");
+	return (entry) => regex.test(entry.name);
+}
+
+/** The base-folder (`--max-depth 1`) and recursive results two fd walks capped at `maxResults` give for a complete list. */
+function selectFdResults(
+	matches: IndexedFdEntry[],
+	maxResults: number,
+): { baseDirEntries: FdEntry[]; recursiveEntries: FdEntry[] } {
+	const baseDirEntries: FdEntry[] = [];
+	const recursiveEntries: FdEntry[] = [];
+	for (const entry of matches) {
+		if (recursiveEntries.length < maxResults) recursiveEntries.push(entry);
+		if (entry.topLevel && baseDirEntries.length < maxResults) baseDirEntries.push(entry);
+		if (recursiveEntries.length >= maxResults && baseDirEntries.length >= maxResults) break;
+	}
+	return { baseDirEntries, recursiveEntries };
+}
+
+/** The two fd walks of one @ query: direct children and recursive, and how many lines the recursive one printed. */
+interface FdQueryResults {
+	baseDirEntries: FdEntry[];
+	recursiveEntries: FdEntry[];
+	recursiveLineCount?: number;
+}
+
+/** fd's result cap for each @ completion walk. */
+const FD_MAX_RESULTS = 100;
+/** A folder with more entries than this is not listed in memory; each key runs fd instead. */
+const FD_INDEX_MAX_ENTRIES = 100_000;
+/** Within one completion, a listing older than this is refreshed in the background while it is still used. */
+const FD_INDEX_STALE_MS = 3_000;
+/** After a folder turned out too large to list (or fd failed on it), how long to run fd per key before trying again. */
+const FD_INDEX_RETRY_MS = 600_000;
+/** How many folders' listings a provider keeps. */
+const FD_INDEX_MAX_FOLDERS = 8;
+
+/**
+ * The fd listing of one folder, for @ completion without an fd process per keystroke.
+ *
+ * Each completion (the @ token being typed) starts a fresh walk of the folder without a pattern; until it is done, keys
+ * run fd as before. Every later key of that completion filters the listing in-process the way fd filters its walk: the
+ * same walk options (.gitignore, hidden files, links, .git excluded), the same name matching (createFdNameMatcher()),
+ * and the same 100-result caps (selectFdResults()). A query that extends the previous one filters the previous
+ * matches. When fd's results for a key are complete (under the cap), they are the same set either way, and so are the
+ * suggestions; when there are more matches than the cap, fd keeps the first 100 it happens to find, which differs from
+ * run to run. A listing older than FD_INDEX_STALE_MS is walked again in the background, and used until then.
+ *
+ * A folder with more than FD_INDEX_MAX_ENTRIES entries is not listed: each key runs fd as before, and a complete
+ * result (under the cap) is filtered in-process for the keys that extend its query.
+ */
+class FdFolderIndex {
+	private readonly fdPath: string;
+	private readonly baseDir: string;
+	/** The newest build started; a list or build is used only by a completion that started at or before it. */
+	private generation = 0;
+	/** The oldest build the current completion may use. */
+	private sessionGeneration = 0;
+	private listing: FdMatchList | undefined;
+	private narrowed: FdMatchList | undefined;
+	private building:
+		| { generation: number; promise: Promise<FdMatchList | undefined>; abort: AbortController }
+		| undefined;
+	private unusableUntil = 0;
+
+	constructor(fdPath: string, baseDir: string) {
+		this.fdPath = fdPath;
+		this.baseDir = baseDir;
+	}
+
+	/** A new completion: walk the folder again (or, if it cannot be listed, forget the previous completion's results). */
+	startSession(): void {
+		if (Date.now() < this.unusableUntil) {
+			this.sessionGeneration = ++this.generation;
+			return;
+		}
+		this.sessionGeneration = this.build();
+	}
+
+	/** Stop the walk that is running, if any (a newer completion does not use it); its fd process is killed. */
+	cancelListing(): void {
+		this.building?.abort.abort();
+		this.building = undefined;
+	}
+
+	/** A complete list whose query `query` extends, from this completion's walk, if one is ready. */
+	readyListFor(query: string): FdMatchList | undefined {
+		const now = Date.now();
+		const narrowed = this.narrowed;
+		if (
+			narrowed &&
+			narrowed.generation >= this.sessionGeneration &&
+			query.startsWith(narrowed.query) &&
+			(narrowed.fromListing
+				? narrowed.generation === this.listing?.generation
+				: now - narrowed.walkedAt <= FD_INDEX_STALE_MS)
+		) {
+			if (narrowed.fromListing) this.refreshIfStale(narrowed, now);
+			return narrowed;
+		}
+		if (this.listing && this.listing.generation >= this.sessionGeneration) {
+			this.refreshIfStale(this.listing, now);
+			return this.listing;
+		}
+		return undefined;
+	}
+
+	/** This completion's walk while it runs (undefined when it is done, or when the folder cannot be listed). */
+	pendingListing(): Promise<FdMatchList | undefined> | undefined {
+		return this.building && this.building.generation >= this.sessionGeneration ? this.building.promise : undefined;
+	}
+
+	/** Keep the matches of `query` filtered from `list`, for the next key. */
+	setNarrowed(list: FdMatchList): void {
+		this.narrowed = list;
+	}
+
+	/** Keep fd's complete result for `query` (a folder that is not listed), for the keys that extend it. */
+	setCompleteResult(query: string, entries: FdEntry[], walkedAt: number): void {
+		this.narrowed = {
+			query,
+			entries: entries.map(indexFdEntry),
+			generation: this.sessionGeneration,
+			walkedAt,
+			fromListing: false,
+		};
+	}
+
+	private refreshIfStale(list: FdMatchList, now: number): void {
+		if (now - list.walkedAt > FD_INDEX_STALE_MS && !this.building && now >= this.unusableUntil) {
+			this.build();
+		}
+	}
+
+	private build(): number {
+		// (A walk still running for an earlier completion would only be thrown away.)
+		this.cancelListing();
+		const generation = ++this.generation;
+		const walkedAt = Date.now();
+		const abort = new AbortController();
+		const promise = runFdListing(this.baseDir, this.fdPath, FD_INDEX_MAX_ENTRIES, abort.signal)
+			.catch(() => undefined)
+			.then((entries): FdMatchList | undefined => {
+				if (this.building?.generation === generation) this.building = undefined;
+				if (abort.signal.aborted) return undefined;
+				if (!entries) {
+					this.unusableUntil = Date.now() + FD_INDEX_RETRY_MS;
+					return undefined;
+				}
+				const list: FdMatchList = { query: "", entries, generation, walkedAt, fromListing: true };
+				if (!this.listing || this.listing.generation < generation) this.listing = list;
+				return list;
+			});
+		this.building = { generation, promise, abort };
+		return generation;
+	}
 }
 
 export interface AutocompleteItem {
@@ -304,6 +574,11 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	private commands: (SlashCommand | AutocompleteItem)[];
 	private basePath: string;
 	private fdPath: string | null;
+	/** fd listings by walked folder (absolute path), for @ completion; least recently used first. */
+	private fdIndexes = new Map<string, FdFolderIndex>();
+	/** The folder and @ token of the last @ completion request (a different one starts a new completion). */
+	private fdSessionKey: string | undefined;
+	private fdSessionIndex: FdFolderIndex | undefined;
 
 	constructor(commands: (SlashCommand | AutocompleteItem)[] = [], basePath: string, fdPath: string | null = null) {
 		this.commands = commands;
@@ -326,6 +601,8 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const suggestions = await this.getFuzzyFileSuggestions(rawPrefix, {
 				isQuotedPrefix,
 				signal: options.signal,
+				// The token is identified by its line and the text before it: typing in it keeps the same completion.
+				tokenKey: `${cursorLine}\0${textBeforeCursor.slice(0, textBeforeCursor.length - atPrefix.length)}`,
 			});
 			if (suggestions.length === 0) return null;
 
@@ -771,7 +1048,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	// Fuzzy file search using fd (fast, respects .gitignore)
 	private async getFuzzyFileSuggestions(
 		query: string,
-		options: { isQuotedPrefix: boolean; signal: AbortSignal },
+		options: { isQuotedPrefix: boolean; signal: AbortSignal; tokenKey: string },
 	): Promise<AutocompleteItem[]> {
 		if (!this.fdPath || options.signal.aborted) {
 			return [];
@@ -781,72 +1058,171 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const scopedQuery = this.resolveScopedFuzzyQuery(query);
 			const fdBaseDir = scopedQuery?.baseDir ?? this.basePath;
 			const fdQuery = scopedQuery?.query ?? query;
-			// (The two fd runs at once: each is a process start, ~20 ms on Windows, and they do not depend on each other.)
-			const [baseDirEntries, recursiveEntries] = await Promise.all([
-				this.getBaseDirSuggestions(fdBaseDir, fdQuery, options.signal),
-				walkDirectoryWithFd(fdBaseDir, this.fdPath, fdQuery, 100, options.signal),
-			]);
-			const seenPaths = new Set(baseDirEntries.map((entry) => entry.path));
-			const entries = [
-				...baseDirEntries,
-				...recursiveEntries.filter((entry) => {
-					if (seenPaths.has(entry.path)) return false;
-					seenPaths.add(entry.path);
-					return true;
-				}),
-			];
+			const results = isPlainFdQuery(fdQuery)
+				? await this.getIndexedFdResults(fdBaseDir, fdQuery, options.tokenKey, options.signal)
+				: await this.runFdForQuery(fdBaseDir, fdQuery, options.signal);
 			if (options.signal.aborted) {
 				return [];
 			}
-
-			const scoredEntries = entries
-				.map((entry) => ({
-					...entry,
-					score: fdQuery ? this.scoreEntry(entry.path, fdQuery, entry.isDirectory) : 1,
-				}))
-				.filter((entry) => entry.score > 0);
-
-			scoredEntries.sort((a, b) => {
-				const scoreDiff = b.score - a.score;
-				if (scoreDiff !== 0) return scoreDiff;
-
-				const aDepth = toDisplayPath(a.path).split("/").filter(Boolean).length;
-				const bDepth = toDisplayPath(b.path).split("/").filter(Boolean).length;
-				const depthDiff = aDepth - bDepth;
-				if (depthDiff !== 0) return depthDiff;
-
-				const lengthDiff = a.path.length - b.path.length;
-				if (lengthDiff !== 0) return lengthDiff;
-
-				return a.path.localeCompare(b.path);
-			});
-			const topEntries = scoredEntries.slice(0, 20);
-
-			const suggestions: AutocompleteItem[] = [];
-			for (const { path: entryPath, isDirectory } of topEntries) {
-				const pathWithoutSlash = isDirectory ? entryPath.slice(0, -1) : entryPath;
-				const displayPath = scopedQuery
-					? this.scopedPathForDisplay(scopedQuery.displayBase, pathWithoutSlash)
-					: pathWithoutSlash;
-				const entryName = basename(pathWithoutSlash);
-				const completionPath = isDirectory ? `${displayPath}/` : displayPath;
-				const value = buildCompletionValue(completionPath, {
-					isDirectory,
-					isAtPrefix: true,
-					isQuotedPrefix: options.isQuotedPrefix,
-				});
-
-				suggestions.push({
-					value,
-					label: entryName + (isDirectory ? "/" : ""),
-					description: displayPath,
-				});
-			}
-
-			return suggestions;
+			return this.rankFdResults(results.baseDirEntries, results.recursiveEntries, fdQuery, scopedQuery, options);
 		} catch {
 			return [];
 		}
+	}
+
+	/** The two fd walks of one @ query (direct children, and recursive), at once. */
+	private async runFdForQuery(fdBaseDir: string, fdQuery: string, signal: AbortSignal): Promise<FdQueryResults> {
+		// (The two fd runs at once: each is a process start, ~20 ms on Windows, and they do not depend on each other.)
+		const [baseDirEntries, recursive] = await Promise.all([
+			this.getBaseDirSuggestions(fdBaseDir, fdQuery, signal),
+			this.fdPath ? runFdWalk(fdBaseDir, this.fdPath, fdQuery, FD_MAX_RESULTS, signal) : undefined,
+		]);
+		return { baseDirEntries, recursiveEntries: recursive?.entries ?? [], recursiveLineCount: recursive?.lineCount };
+	}
+
+	/**
+	 * fd's results for a plain query, from the folder's in-memory listing (FdFolderIndex) when it has one, else from fd,
+	 * keeping a complete result for the keys that extend the query.
+	 */
+	private async getIndexedFdResults(
+		fdBaseDir: string,
+		fdQuery: string,
+		tokenKey: string,
+		signal: AbortSignal,
+	): Promise<{ baseDirEntries: FdEntry[]; recursiveEntries: FdEntry[] }> {
+		let index = this.fdIndexes.get(fdBaseDir);
+		if (index) {
+			this.fdIndexes.delete(fdBaseDir);
+		} else {
+			index = new FdFolderIndex(this.fdPath!, fdBaseDir);
+			if (this.fdIndexes.size >= FD_INDEX_MAX_FOLDERS) {
+				const oldest = this.fdIndexes.keys().next().value!;
+				this.fdIndexes.get(oldest)?.cancelListing();
+				this.fdIndexes.delete(oldest);
+			}
+		}
+		this.fdIndexes.set(fdBaseDir, index);
+
+		const sessionKey = `${fdBaseDir}\0${tokenKey}`;
+		if (sessionKey !== this.fdSessionKey) {
+			// The previous completion is over: a walk of another folder still running for it is not needed.
+			if (this.fdSessionIndex !== index) this.fdSessionIndex?.cancelListing();
+			this.fdSessionKey = sessionKey;
+			this.fdSessionIndex = index;
+			index.startSession();
+		}
+
+		const ready = index.readyListFor(fdQuery);
+		if (ready) {
+			return this.filterFdList(index, ready, fdQuery);
+		}
+
+		// No listing yet: run fd for this key as before, and use the listing instead if it is ready first (the first
+		// key of a completion is then no slower than one fd run, on a folder of any size).
+		const fdAbort = new AbortController();
+		const abortFd = () => fdAbort.abort();
+		signal.addEventListener("abort", abortFd, { once: true });
+		try {
+			const walkedAt = Date.now();
+			type Outcome = { list: FdMatchList } | { results: FdQueryResults };
+			const viaFd: Promise<Outcome> = this.runFdForQuery(fdBaseDir, fdQuery, fdAbort.signal).then((results) => ({
+				results,
+			}));
+			const pending = index.pendingListing();
+			const viaListing = pending?.then((list): Outcome | Promise<Outcome> => (list ? { list } : viaFd));
+			const first = await (viaListing ? Promise.race([viaListing, viaFd]) : viaFd);
+			if (signal.aborted) {
+				return { baseDirEntries: [], recursiveEntries: [] };
+			}
+			if ("list" in first) {
+				fdAbort.abort();
+				return this.filterFdList(index, first.list, fdQuery);
+			}
+			const { results } = first;
+			if (results.recursiveLineCount !== undefined && results.recursiveLineCount < FD_MAX_RESULTS) {
+				index.setCompleteResult(fdQuery, results.recursiveEntries, walkedAt);
+			}
+			return results;
+		} finally {
+			signal.removeEventListener("abort", abortFd);
+		}
+	}
+
+	/** fd's results for `fdQuery` from a complete list whose query it extends; keeps the matches for the next key. */
+	private filterFdList(
+		index: FdFolderIndex,
+		list: FdMatchList,
+		fdQuery: string,
+	): { baseDirEntries: FdEntry[]; recursiveEntries: FdEntry[] } {
+		const matches = list.query === fdQuery ? list.entries : list.entries.filter(createFdNameMatcher(fdQuery));
+		index.setNarrowed({ ...list, query: fdQuery, entries: matches });
+		return selectFdResults(matches, FD_MAX_RESULTS);
+	}
+
+	/** Score, order and format fd's entries for one @ query (the top 20). */
+	private rankFdResults(
+		baseDirEntries: FdEntry[],
+		recursiveEntries: FdEntry[],
+		fdQuery: string,
+		scopedQuery: { baseDir: string; query: string; displayBase: string } | null,
+		options: { isQuotedPrefix: boolean },
+	): AutocompleteItem[] {
+		const seenPaths = new Set(baseDirEntries.map((entry) => entry.path));
+		const entries = [
+			...baseDirEntries,
+			...recursiveEntries.filter((entry) => {
+				if (seenPaths.has(entry.path)) return false;
+				seenPaths.add(entry.path);
+				return true;
+			}),
+		];
+
+		const scoredEntries = entries
+			.map((entry) => ({
+				path: entry.path,
+				isDirectory: entry.isDirectory,
+				score: fdQuery ? this.scoreEntry(entry.path, fdQuery, entry.isDirectory) : 1,
+			}))
+			.filter((entry) => entry.score > 0);
+
+		scoredEntries.sort((a, b) => {
+			const scoreDiff = b.score - a.score;
+			if (scoreDiff !== 0) return scoreDiff;
+
+			const aDepth = toDisplayPath(a.path).split("/").filter(Boolean).length;
+			const bDepth = toDisplayPath(b.path).split("/").filter(Boolean).length;
+			const depthDiff = aDepth - bDepth;
+			if (depthDiff !== 0) return depthDiff;
+
+			const lengthDiff = a.path.length - b.path.length;
+			if (lengthDiff !== 0) return lengthDiff;
+
+			return a.path.localeCompare(b.path);
+		});
+		const topEntries = scoredEntries.slice(0, 20);
+
+		const suggestions: AutocompleteItem[] = [];
+		for (const { path: entryPath, isDirectory } of topEntries) {
+			const pathWithoutSlash = isDirectory ? entryPath.slice(0, -1) : entryPath;
+			const displayPath = scopedQuery
+				? this.scopedPathForDisplay(scopedQuery.displayBase, pathWithoutSlash)
+				: pathWithoutSlash;
+			const entryName = basename(pathWithoutSlash);
+			const completionPath = isDirectory ? `${displayPath}/` : displayPath;
+			const value = buildCompletionValue(completionPath, {
+				isDirectory,
+				isAtPrefix: true,
+				isQuotedPrefix: options.isQuotedPrefix,
+			});
+
+			suggestions.push({
+				value,
+				label: entryName + (isDirectory ? "/" : ""),
+				description: displayPath,
+			});
+		}
+
+		return suggestions;
 	}
 
 	// Check if we should trigger file completion (called on Tab key)

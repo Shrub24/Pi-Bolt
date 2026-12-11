@@ -37,6 +37,22 @@ function model(provider: string, id: string): Model<"openai-completions"> {
 }
 
 describe("FileModelsStore", () => {
+	it("reads a missing catalog without creating it and sees later changes", async () => {
+		const path = sharedModelsPath;
+		const store = new FileModelsStore(path);
+		const lock = vi.spyOn(lockfile, "lock");
+		await expect(store.read("one")).resolves.toBeUndefined();
+		expect(existsSync(path)).toBe(false);
+		expect(lock).not.toHaveBeenCalled();
+
+		writeFileSync(path, JSON.stringify({ one: { models: [model("one", "added")] } }));
+		await expect(store.read("one")).resolves.toMatchObject({ models: [{ id: "added" }] });
+		expect(lock).toHaveBeenCalledOnce();
+		rmSync(path);
+		await expect(store.read("one")).resolves.toBeUndefined();
+		expect(existsSync(path)).toBe(false);
+	});
+
 	it("persists provider catalogs without replacing unrelated providers", async () => {
 		const store = new FileModelsStore(sharedModelsPath);
 
@@ -51,6 +67,50 @@ describe("FileModelsStore", () => {
 		await reloaded.delete("one");
 		expect(await reloaded.read("one")).toBeUndefined();
 		expect((await reloaded.read("two"))?.models.map((entry) => entry.id)).toEqual(["m2"]);
+	});
+
+	it("observes a file created between concurrent catalog reads and honors cancellation per reader", async () => {
+		const path = join(sharedTempDir, "created-during-refresh.json");
+		const store = new FileModelsStore(path);
+		const controller = new AbortController();
+		const cancelled = store.read("one", { signal: controller.signal });
+		writeFileSync(path, JSON.stringify({ one: { models: [model("one", "added")] } }));
+		const live = store.read("one");
+		controller.abort();
+		await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+		await expect(live).resolves.toMatchObject({ models: [{ id: "added" }] });
+	});
+
+	it("returns the entry as the file was parsed, which later writes replace rather than change", async () => {
+		const path = join(sharedTempDir, "snapshot-models-store.json");
+		const store = new FileModelsStore(path);
+		await store.write("one", { models: [model("one", "m1")], checkedAt: 100 });
+
+		const first = await store.read("one");
+		expect(await store.read("one")).toBe(first);
+
+		await store.write("one", { models: [model("one", "m2")], checkedAt: 200 });
+		const second = await store.read("one");
+		expect(second?.models.map((entry) => entry.id)).toEqual(["m2"]);
+		expect(first?.models.map((entry) => entry.id)).toEqual(["m1"]);
+		expect(first?.checkedAt).toBe(100);
+	});
+
+	it("leaves the file untouched when a write or delete changes nothing", async () => {
+		const path = join(sharedTempDir, "unchanged-models-store.json");
+		const store = new FileModelsStore(path);
+		await store.write("one", { models: [model("one", "m1")], checkedAt: 100 });
+		const written = statSync(path, { bigint: true });
+		const content = readFileSync(path, "utf-8");
+
+		await store.write("one", { models: [model("one", "m1")], checkedAt: 100 });
+		await store.delete("missing");
+		expect(readFileSync(path, "utf-8")).toBe(content);
+		expect(statSync(path, { bigint: true }).mtimeNs).toBe(written.mtimeNs);
+
+		await store.write("one", { models: [model("one", "m1")], checkedAt: 200 });
+		expect((await new FileModelsStore(path).read("one"))?.checkedAt).toBe(200);
+		expect(readFileSync(path, "utf-8")).not.toBe(content);
 	});
 
 	it.skipIf(process.platform === "win32")("preserves the mode of an existing models file", async () => {

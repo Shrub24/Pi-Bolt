@@ -141,6 +141,10 @@ export type AuthEvent =
 			type: "device_code";
 			userCode: string;
 			verificationUri: string;
+			/** Offer best-effort browser opening on user confirmation. Defaults to true; clients may ignore it. */
+			openBrowserOnConfirm?: boolean;
+			/** Offer copying of userCode on user confirmation, replacing the clipboard. Defaults to true. */
+			copyCodeOnConfirm?: boolean;
 			intervalSeconds?: number;
 			expiresInSeconds?: number;
 	  }
@@ -228,6 +232,9 @@ export interface OAuthAuth {
 	/** Selector label for the OAuth login option, e.g. "Sign in with SuperGrok or X Premium". */
 	loginLabel?: string;
 
+	/** Text shown after a successful sign-in, e.g. "Google AI Ultra plan connected". Default: "Logged in to <provider>". */
+	signedInLabel?: string;
+
 	login(interaction: ProviderAuthInteraction, options?: LoginOptions): Promise<OAuthCredential>;
 
 	/**
@@ -235,6 +242,14 @@ export interface OAuthAuth {
 	 * (invalid_grant etc.). `Models` runs this under the store lock.
 	 */
 	refresh(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential>;
+
+	/**
+	 * Fetch the current model access for a credential (GitHub Copilot's available models) with its
+	 * valid token, without exchanging the token. `Models.refresh()` stores the result, so models an
+	 * account gains show without a token refresh; for an expired token it calls `refresh` instead,
+	 * which must update the access too. Network call; throws on failure.
+	 */
+	refreshModelAccess?(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential>;
 
 	/**
 	 * Side-effect-free derivation of request auth from a valid credential.

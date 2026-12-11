@@ -3,9 +3,7 @@
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
 
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
@@ -15,6 +13,8 @@ import {
 	isRetryableAssistantError,
 	type Message,
 	type Model,
+	type ToolCall,
+	type ToolResultMessage,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
 import type {
@@ -26,6 +26,7 @@ import type {
 	MarkdownTheme,
 	OverlayHandle,
 	OverlayOptions,
+	ProgramResumeCommand,
 	SlashCommand,
 	TuiMainScreenRenderState,
 } from "@earendil-works/pi-tui";
@@ -34,6 +35,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	type DefaultTextStyle,
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
@@ -54,7 +56,6 @@ import {
 	ttiTrace,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import chalk from "chalk";
 import { spawn } from "child_process";
 import {
 	APP_NAME,
@@ -69,18 +70,18 @@ import {
 	PRODUCT_NAME,
 	VERSION,
 } from "../../config.ts";
-import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	parseSkillBlock,
+	resolveTreeNavigationTarget,
+} from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
-import {
-	CACHE_TTL_MS,
-	type CacheMiss,
-	collectCacheMisses,
-	computeCacheWaste,
-	detectCacheMiss,
-} from "../../core/cache-stats.ts";
+import { CACHE_TTL_MS, type CacheMiss, collectCacheMisses, computeCacheWaste } from "../../core/cache-stats.ts";
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
-import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
+import { ConnectionWarmer, isModelActivity, runtimePreconnect } from "../../core/connection-warmer.ts";
+import { type CrashRecord, findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
 import type {
 	AutocompleteProviderFactory,
@@ -90,18 +91,21 @@ import type {
 	ExtensionRunner,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionUIHost,
 	ExtensionWidgetOptions,
+	MarkdownMessageType,
 	MarkdownTransformer,
 	ProjectTrustContext,
+	ToolRenderers,
 	UserBashEventResult,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
 import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
 import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
-import { IdleCollector, processHeapBytes, runtimeFullCollection } from "../../core/idle-gc.ts";
+import { IDLE_GC_DELAY_MS, IdleCollector, processHeapBytes, runtimeFullCollection } from "../../core/idle-gc.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
-import type { McpHttpServerConfig } from "../../core/mcp-servers.ts";
 import { createCompactionSummaryMessage, createCustomMessage } from "../../core/messages.ts";
+import type { ViewChannel } from "../../core/mobile-ui/host.ts";
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
@@ -109,9 +113,20 @@ import {
 } from "../../core/model-resolver.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
-import { RADIUS_MCP_URL, RADIUS_PROVIDER_ID } from "../../core/radius.ts";
+import { compareProviders } from "../../core/preferred-providers.ts";
+import type { PromptTemplateFile } from "../../core/prompt-templates.ts";
+import { findMatchingProviders } from "../../core/provider-matching.ts";
+import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
+import { planRadiusMcpServer } from "../../core/radius-mcp.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
-import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
+import { buildResumeArgv } from "../../core/resume-command.ts";
+import { isBuiltinOnlyInteractiveCli } from "../../core/sdk.ts";
+import {
+	formatMissingSessionCwdPrompt,
+	getMissingSessionCwdOptions,
+	type MissingSessionCwdChoice,
+	MissingSessionCwdError,
+} from "../../core/session-cwd.ts";
 import {
 	type SessionEntry,
 	SessionManager,
@@ -119,15 +134,22 @@ import {
 	type UsageEntry,
 } from "../../core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
-import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
-import type { SourceInfo } from "../../core/source-info.ts";
-import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
+import {
+	BUILTIN_SLASH_COMMANDS,
+	listedBuiltinSlashCommands,
+	REMOTE_CONTROL_OFF_MESSAGE,
+	REMOTE_CONTROL_STOPPED_MESSAGE,
+} from "../../core/slash-commands.ts";
+import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
-import { addMcpServerConfig, loadMcpConfig } from "../../extensions/mcp/config.ts";
-import { PIBOLT, PIBOLT_RELEASES_URL } from "../../pi-bolt.ts";
+import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
+import { PIBOLT, PIBOLT_RELEASES_URL, piBoltUpdateCommand } from "../../pi-bolt.ts";
+import { planAutoUpdate, startAutoUpdate } from "../../pi-bolt-auto-update.ts";
+import type { RemoteControlController } from "../../remote-control/controller.ts";
+import { loadRemoteControl } from "../../remote-control/remote-control.lazy.ts";
 import {
 	getChangelogPath,
 	getNewEntries,
@@ -136,15 +158,18 @@ import {
 	parseChangelog,
 } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
-import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
+import { readClipboardImage, writePastedImage } from "../../utils/clipboard-image.ts";
+import { flushStdout } from "../../utils/flush-stdout.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { ensurePngTranscoderOnFirstUse } from "../../utils/image-convert.ts";
-import { getCwdRelativePath } from "../../utils/paths.ts";
-import { getPiUserAgent } from "../../utils/pi-user-agent.ts";
+import { chalk } from "../../utils/lazy-packages.ts";
+import { getCwdRelativePath, pathsEqual, shortenHomePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { loadAllHighlightLanguagesOnDemand } from "../../utils/syntax-highlight.ts";
+import { stripBom } from "../../utils/text.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
+import { onUnhandledRejection } from "../uncaught-errors.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
 import { ArminComponent } from "./components/armin.ts";
@@ -164,10 +189,12 @@ import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { FooterComponent, formatTokens } from "./components/footer.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";
+import { createMarkdownTransform } from "./components/markdown-transform.ts";
 import { createMermaidMarkdownTransformer } from "./components/mermaid.ts";
 import { ModelSelectorComponent } from "./components/model-selector.ts";
 import {
 	type AuthSelectorProvider,
+	type AuthSelectorStatus,
 	formatAuthSelectorProviderStatus,
 	formatAuthSelectorProviderType,
 	OAuthSelectorComponent,
@@ -186,6 +213,7 @@ import {
 	type StatusIndicator,
 	WorkingStatusIndicator,
 } from "./components/status-indicator.ts";
+import { ThemeSelectorComponent } from "./components/theme-selector.ts";
 import { ThemedText } from "./components/themed-text.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
@@ -196,8 +224,9 @@ import { UserMessageComponent } from "./components/user-message.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { editInExternalEditor } from "./external-editor.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
-import { getModelSearchText } from "./model-search.ts";
-import { type BlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
+import { getModelSearchPenalty, getModelSearchText } from "./model-search.ts";
+import { ProgramResumeReporter } from "./program-resume-reporter.ts";
+import { type BlockedStatus, dialogBlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { shareSession } from "./session-share.ts";
 import {
 	getAvailableThemes,
@@ -209,6 +238,7 @@ import {
 	onThemeChange,
 	SYSTEM_THEME_NAME,
 	setRegisteredThemes,
+	setShadedCodeBlocks,
 	stopThemeWatcher,
 	Theme,
 	type ThemeColor,
@@ -240,6 +270,15 @@ function isEmbeddedStatus(editor: EditorComponent): editor is WorkingStatusEdito
 		"setWorkingStatusIndicator" in editor &&
 		typeof editor.setWorkingStatusIndicator === "function"
 	);
+}
+
+/**
+ * A frame for the end of a model's turn: drawn on the next tick (TUI.requestImmediateRender()), not held by the frame cap,
+ * as the user waits to see it. Renderers without that path get a plain request.
+ */
+function requestTurnEndRender(ui: TUI): void {
+	if (ui.requestImmediateRender) ui.requestImmediateRender();
+	else ui.requestRender();
 }
 
 function isExpandable(obj: unknown): obj is Expandable {
@@ -278,6 +317,8 @@ class BuiltInHeader extends ExpandableText {
 	}
 }
 
+type ExtensionDialogComponent = Component & { dispose?(): void };
+
 type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
@@ -291,6 +332,61 @@ type CompactionCostNotice = {
 
 type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" | "usage" }> | CompactionCostNotice;
 
+/** Associate each result with the preceding, still-open call, including histories that reused an id. */
+function restoredToolResults(items: readonly RenderSessionItem[]): Map<ToolCall, ToolResultMessage> {
+	const results = new Map<ToolCall, ToolResultMessage>();
+	const open = new Map<string, ToolCall>();
+	for (const item of items) {
+		if (!("role" in item)) continue;
+		if (item.role === "assistant" && item.stopReason !== "aborted" && item.stopReason !== "error") {
+			for (const block of item.content) {
+				if (block.type === "toolCall") open.set(block.id, block);
+			}
+		} else if (item.role === "toolResult") {
+			const call = open.get(item.toolCallId);
+			if (call) {
+				results.set(call, item);
+				open.delete(item.toolCallId);
+			}
+		}
+	}
+	return results;
+}
+
+function restoredToolError(
+	message: AssistantMessage,
+	retryAttempt: number,
+): Pick<ToolResultMessage, "content" | "isError"> | undefined {
+	let text: string;
+	if (message.stopReason === "error") text = message.errorMessage || "Error";
+	else if (message.stopReason === "aborted") {
+		text =
+			retryAttempt > 0
+				? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
+				: "Operation aborted";
+	} else return undefined;
+	return { content: [{ type: "text", text }], isError: true };
+}
+
+function prepareTranscriptReflow(renderer: TuiMainScreen | TuiAltScreen): void {
+	if (renderer instanceof TuiAltScreen) renderer.prepareDocumentReflow();
+}
+
+/** Keep the existing absolute scroll offset when a compaction, branch switch, or setting replaces the transcript. */
+function clearTranscriptForRebuild(renderer: TuiMainScreen | TuiAltScreen, transcript: TranscriptContainer): void {
+	prepareTranscriptReflow(renderer);
+	transcript.clear();
+	if (renderer instanceof TuiAltScreen && !renderer.isFollowingOutput) transcript.completeNow();
+}
+
+function residentChildren(container: Container): Iterable<Component> {
+	return container instanceof TranscriptContainer ? container.residentChildren : container.children;
+}
+
+function createTranscriptSpacer(): Spacer {
+	return new Spacer(1);
+}
+
 function isCustomSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "custom" }> {
 	return "type" in item && item.type === "custom";
 }
@@ -303,8 +399,11 @@ function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEn
 	return "type" in item && item.type === "usage";
 }
 
+// Error codes on stdin, stdout or stderr that mean the terminal is gone:
 // EIO: tty reads/ioctls from an orphaned background process group, or writes after hangup.
 // ENOTTY: the tty was revoked (macOS) and stdin is no longer a terminal.
+// EPIPE: writes after the reader closed. On Windows this is how a dead console host (conhost,
+// OpenConsole) shows up: no signal is sent, every later write fails and input stops.
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]);
 
 function isDeadTerminalError(error: unknown): boolean {
@@ -314,6 +413,10 @@ function isDeadTerminalError(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
 	return code !== undefined && DEAD_TERMINAL_ERROR_CODES.has(code);
 }
+
+// How long session cleanup may run after the terminal is lost. Nobody is left to press Ctrl+C or
+// close the window, so a hung session_shutdown handler must not keep a headless pi alive (#4144).
+const TERMINAL_LOST_EXIT_TIMEOUT_MS = 5000;
 
 export function formatCrashExtensionHint(extensionMatches: readonly string[] | undefined): string | undefined {
 	const matches = Array.isArray(extensionMatches)
@@ -350,29 +453,63 @@ function quoteIfNeeded(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function formatResumeCommand(sessionManager: SessionManager): string | undefined {
-	if (!process.stdout.isTTY) return undefined;
+/** Arguments that name the session for a new process, or undefined while the session has no file to open. */
+function getResumeArgs(sessionManager: SessionManager): string[] | undefined {
 	if (!sessionManager.isPersisted()) return undefined;
 
 	const sessionFile = sessionManager.getSessionFile();
 	if (!sessionFile || !fs.existsSync(sessionFile)) return undefined;
 
-	const args = [COMMAND_NAME];
-	if (!sessionManager.usesDefaultSessionDir()) {
-		args.push("--session-dir", quoteIfNeeded(sessionManager.getSessionDir()));
+	const args: string[] = [];
+	const customSessionDir = sessionManager.getCustomSessionDir();
+	if (customSessionDir) {
+		args.push("--session-dir", customSessionDir);
 	}
-	args.push("--session", sessionManager.getSessionId());
-	return args.join(" ");
+	// An ID only finds files in the session directory; a file opened from elsewhere is resumed by its path.
+	const inSessionDir = pathsEqual(path.dirname(sessionFile), sessionManager.getSessionDir());
+	args.push("--session", inSessionDir ? sessionManager.getSessionId() : sessionFile);
+	return args;
+}
+
+/** The resume command as shell text for the user to copy. */
+export function formatResumeCommand(sessionManager: SessionManager): string | undefined {
+	if (!process.stdout.isTTY) return undefined;
+	const args = getResumeArgs(sessionManager);
+	return args && buildResumeArgv(args, sessionManager.getCwd(), [])?.map(quoteIfNeeded).join(" ");
+}
+
+/**
+ * The command a terminal runs to bring this session back (OSC 7577): the command printed on exit plus the
+ * restriction and resource flags pi was started with, run in the session's directory. Undefined, so the terminal
+ * clears it, when there is no session file, or when flags were typed in another directory than the session's:
+ * a relative path in them would point elsewhere, and a session without its restrictions must not come back.
+ */
+export function getProgramResumeCommand(
+	sessionManager: SessionManager,
+	resumeFlags: readonly string[],
+): ProgramResumeCommand | undefined {
+	const args = getResumeArgs(sessionManager);
+	if (!args) return undefined;
+	const cwd = sessionManager.getCwd();
+	const argv = buildResumeArgv(args, cwd, resumeFlags);
+	return argv && { argv, cwd };
 }
 
 function hasDefaultModelProvider(providerId: string): providerId is keyof typeof defaultModelPerProvider {
 	return providerId in defaultModelPerProvider;
 }
 
-function llamaCppPostLoginGuidance(actionLabel: string, loadedModelCount: number): string {
-	return loadedModelCount === 0
-		? `${actionLabel}. No llama.cpp models are loaded. Use /llama to load a model, then /model to select it.`
-		: `${actionLabel}. Use /model to select a loaded llama.cpp model, or /llama to manage models.`;
+function llamaCppPostLoginGuidance(
+	actionLabel: string,
+	availableModelCount: number,
+): { status?: string; error?: string } {
+	return availableModelCount === 0
+		? {
+				error: `${actionLabel}. No llama.cpp models are available. Use /llama to download or load a model, then /model to select it.`,
+			}
+		: {
+				status: `${actionLabel}. Use /model to select a llama.cpp model.`,
+			};
 }
 
 type LoginProviderCompletionOption = {
@@ -391,8 +528,9 @@ function createFuzzyAutocompleteItems<T>(
 	prefix: string,
 	getSearchText: (item: T) => string,
 	toAutocompleteItem: (item: T) => AutocompleteItem,
+	getPenalty?: (item: T) => number,
 ): AutocompleteItem[] | null {
-	const filtered = fuzzyFilter(items, prefix, getSearchText);
+	const filtered = fuzzyFilter(items, prefix, getSearchText, getPenalty);
 	if (filtered.length === 0) return null;
 	return filtered.map(toAutocompleteItem);
 }
@@ -417,7 +555,7 @@ function getLoginProviderCompletionOptions(
 			subscription: provider.subscription,
 		});
 	}
-	return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+	return Array.from(byId.values()).sort(compareProviders);
 }
 
 function getLoginProviderSearchText(provider: LoginProviderCompletionOption): string {
@@ -460,6 +598,87 @@ export interface InteractiveModeOptions {
 	initialThemeSetting?: string;
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
+	/**
+	 * Token the terminal set in `OSC7577_TOKEN`, taken out of the environment before any child process starts.
+	 * When set, pi tells the terminal how to resume the session after the terminal restarts.
+	 */
+	programResumeToken?: string;
+	/** Restriction and resource flags as typed (`Args.resumeFlags`), repeated in the OSC 7577 resume command. */
+	programResumeFlags?: readonly string[];
+}
+
+interface ExtensionChangelogUpdate {
+	name: string;
+	version: string;
+	markdown: string;
+}
+
+const COMPACTED_RELOCATE_MIN = 32;
+/** How many transcript entries compacting at once makes a full collection before their copies are made worth it. */
+const COMPACTED_COLLECT_FIRST = 256;
+
+interface ReasoningDropDiagnostic {
+	provider: string;
+	/** Transformation `type` of a withheld block. */
+	droppedType: string;
+	/**
+	 * Transformation fields that name a withheld block across requests, in order of preference: the first that is set
+	 * names it. Anthropic's `path` is a place in the request, which stays the same while only later messages are added.
+	 */
+	keyFields: readonly string[];
+	/** Singular and plural name of a withheld block. */
+	noun: [string, string];
+}
+
+/** Assistant diagnostics that list reasoning a provider withheld from the model, by diagnostic type. */
+const REASONING_DROP_DIAGNOSTICS = new Map<string, ReasoningDropDiagnostic>([
+	[
+		"anthropic_input_transformations",
+		{
+			provider: "Anthropic",
+			droppedType: "thinking_dropped",
+			keyFields: ["signatureHash", "path"],
+			noun: ["thinking block", "thinking blocks"],
+		},
+	],
+	[
+		"openai_input_transformations",
+		{ provider: "OpenAI", droppedType: "reasoning", keyFields: ["id"], noun: ["reasoning item", "reasoning items"] },
+	],
+]);
+
+interface DroppedReasoning {
+	diagnostic: ReasoningDropDiagnostic;
+	/** The withheld blocks, each named by its first key field that is set; undefined for a block without one. */
+	blocks: { key: string | undefined; reason: string | undefined }[];
+}
+
+/** The reasoning blocks a provider reported as withheld from the request that produced `message`. */
+function getDroppedReasoning(message: AssistantMessage): DroppedReasoning | undefined {
+	for (const diagnostic of message.diagnostics ?? []) {
+		const kind = REASONING_DROP_DIAGNOSTICS.get(diagnostic.type);
+		if (!kind) continue;
+		// Session data: diagnostics details are untyped JSON.
+		const transformations = diagnostic.details?.transformations;
+		if (!Array.isArray(transformations)) continue;
+		const blocks: DroppedReasoning["blocks"] = [];
+		for (const transformation of transformations) {
+			if (typeof transformation !== "object" || transformation === null || Array.isArray(transformation)) continue;
+			if (transformation.type !== kind.droppedType) continue;
+			let key: string | undefined;
+			for (const field of kind.keyFields) {
+				const value = transformation[field];
+				if (typeof value === "string") {
+					key = `${field}:${value}`;
+					break;
+				}
+			}
+			const reason = transformation.reason;
+			blocks.push({ key, reason: typeof reason === "string" ? reason : undefined });
+		}
+		if (blocks.length > 0) return { diagnostic: kind, blocks };
+	}
+	return undefined;
 }
 
 export class InteractiveMode {
@@ -490,9 +709,21 @@ export class InteractiveMode {
 	private keybindings: KeybindingsManager;
 	private version: string;
 	private isInitialized = false;
+	// Until startup is done, prompt templates the resource loader has not read stay unread: autocomplete leaves them out
+	// and the startup listing shows their files (loadDeferredPromptTemplates reads them after the first frame).
+	private deferPromptTemplates = true;
+	// What was built while the templates were unread: the autocomplete provider without them, and the startup listing
+	// from their files. loadDeferredPromptTemplates builds both again, also when something else read the templates first
+	// (a `/x` submitted before startup.done, an extension's pi.getCommands(), a remote-control command list).
+	private autocompleteOmitsTemplates = false;
+	private promptListingFromFiles: { prompts: PromptTemplateFile[]; diagnostics: ResourceDiagnostic[] } | undefined;
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
+	/** Set by the first /remote-control. */
+	private remoteControl: RemoteControlController | undefined = undefined;
+	/** Inline views of the mobile UI kit in the chat, by view key. */
+	private readonly inlineViews = new Map<string, Text>();
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
 	private workingMessage: string | undefined = undefined;
@@ -505,7 +736,10 @@ export class InteractiveMode {
 	private lastSigintTime = 0;
 	private lastEscapeTime = 0;
 	private changelogMarkdown: string | undefined = undefined;
+	private extensionChangelogUpdates: ExtensionChangelogUpdate[] = [];
 	private startupNoticesShown = false;
+	/** Last cache-warming notice, extended in place while it is the last chat line. */
+	private cacheWarmingNotice: { component: ThemedText; total: { cost: number }; note: string | undefined } | undefined;
 	private anthropicSubscriptionWarningShown = false;
 
 	// Status line tracking (for mutating immediately-sequential status updates)
@@ -528,6 +762,7 @@ export class InteractiveMode {
 	// Thinking block visibility state
 	private hideThinkingBlock = false;
 	private outputPad = 1;
+	private markdownTheme?: MarkdownTheme;
 	private readonly mermaidMarkdownTransformer: MarkdownTransformer = createMermaidMarkdownTransformer({
 		getMode: () => this.settingsManager.getMermaidRenderingMode(),
 		theme,
@@ -541,6 +776,10 @@ export class InteractiveMode {
 	private unsubscribeCapabilityChanges?: () => void;
 	/** Bun only: a full collection when idle after a run (see idle-gc.ts). */
 	private idleCollector: IdleCollector | undefined;
+	/** scheduleTranscriptCompaction()'s timer. */
+	private transcriptCompactionTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Bun only: opens the model connection while the user types after an idle period (see connection-warmer.ts). */
+	private connectionWarmer: ConnectionWarmer | undefined;
 	private signalCleanupHandlers: Array<() => void> = [];
 
 	// Track if editor is in bash mode (text starts with !)
@@ -570,14 +809,24 @@ export class InteractiveMode {
 		() => this.sessionManager.getSessionName(),
 	);
 
+	/** Reports how to resume the session to terminals that support OSC 7577. Undefined without a token. */
+	private readonly programResume: ProgramResumeReporter | undefined;
+
 	/** The `/bug` hint is shown at most once per session so error output stays readable. */
 	private bugReportHintShown = false;
 	private installChangeWarningShown = false;
 
 	// Extension UI state
-	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionInput: ExtensionInputComponent | undefined = undefined;
-	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
+	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
+	// The last entry is visible; see pushExtensionDialog().
+	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
+	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
+	private nextBlockingOverlayId = 0;
+	/**
+	 * Open extension overlays (custom with overlay: true) and the function that removes each, in opening
+	 * order. Reset removes only these, not pi's own overlays.
+	 */
+	private readonly extensionOverlays = new Map<OverlayHandle, () => void>();
 	private extensionTerminalInputSubscriptions = new Set<{
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
@@ -625,15 +874,24 @@ export class InteractiveMode {
 	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions = {}) {
 		this.runtimeHost = runtimeHost;
 		setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
+		setShadedCodeBlocks(this.settingsManager.getShadedCodeBlocks());
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		this.options = { ...options, tuiMode };
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
+		if (options.programResumeToken) {
+			this.programResume = new ProgramResumeReporter(
+				options.programResumeToken,
+				() => this.ui.terminal,
+				() => getProgramResumeCommand(this.sessionManager, options.programResumeFlags ?? []),
+			);
+		}
 		this.runtimeHost.setBeforeSessionInvalidate(() => {
 			this.resetExtensionUI();
 		});
 		this.runtimeHost.setRebindSession(async () => {
 			await this.rebindCurrentSession({ renderBeforeBind: true });
 			this.themeController.applyFromSettings();
+			this.showRuntimeDiagnostics(this.runtimeHost.takeUnreportedDiagnostics());
 		});
 		this.version = VERSION;
 		this.renderer = createInteractiveTui({
@@ -670,7 +928,8 @@ export class InteractiveMode {
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
-		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
+		// The git watchers attach after startup (init()): the footer's first frames read the branch from HEAD.
+		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd(), { deferGitWatcher: true });
 		const collect = runtimeFullCollection();
 		this.idleCollector = collect
 			? new IdleCollector({
@@ -684,6 +943,8 @@ export class InteractiveMode {
 						}),
 				})
 			: undefined;
+		const preconnect = runtimePreconnect();
+		this.connectionWarmer = preconnect ? new ConnectionWarmer({ preconnect }) : undefined;
 		this.footer = new FooterComponent(this.session, this.footerDataProvider);
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		this.footerContainer = new Container();
@@ -754,7 +1015,9 @@ export class InteractiveMode {
 
 	private createBaseAutocompleteProvider(): AutocompleteProvider {
 		// Define commands for autocomplete
-		const slashCommands: SlashCommand[] = BUILTIN_SLASH_COMMANDS.map((command) => ({
+		const slashCommands: SlashCommand[] = listedBuiltinSlashCommands(
+			this.settingsManager.getRemoteControlEnabled(),
+		).map((command) => ({
 			name: command.name,
 			description: command.description,
 			...(command.argumentHint && { argumentHint: command.argumentHint }),
@@ -768,21 +1031,17 @@ export class InteractiveMode {
 						? this.session.scopedModels.map((s) => s.model)
 						: this.session.modelRuntime.getAvailableSnapshot();
 
-				if (models.length === 0) return null;
-
-				// Create items with provider/id format
-				const items = models.map((m) => ({
-					id: m.id,
-					provider: m.provider,
-					name: m.name,
-					label: `${m.provider}/${m.id}`,
-				}));
-
-				return createFuzzyAutocompleteItems(items, prefix, getModelSearchText, (item) => ({
-					value: item.label,
-					label: item.id,
-					description: item.provider,
-				}));
+				return createFuzzyAutocompleteItems(
+					[...models],
+					prefix,
+					getModelSearchText,
+					(model) => ({
+						value: `${model.provider}/${model.id}`,
+						label: model.id,
+						description: model.label ? `${model.provider} · ${model.label}` : model.provider,
+					}),
+					getModelSearchPenalty,
+				);
 			};
 		}
 
@@ -814,14 +1073,17 @@ export class InteractiveMode {
 		}
 
 		// Convert prompt templates to SlashCommand format for autocomplete
-		const templateCommands: SlashCommand[] = this.session.promptTemplates.map((cmd) => ({
+		const templatesUnread =
+			this.deferPromptTemplates && this.session.resourceLoader.getPromptFiles?.().loaded === false;
+		this.autocompleteOmitsTemplates = templatesUnread;
+		const templateCommands: SlashCommand[] = (templatesUnread ? [] : this.session.promptTemplates).map((cmd) => ({
 			name: cmd.name,
 			description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
 			...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
 		}));
 
 		// Convert extension commands to SlashCommand format
-		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
+		const builtinCommandNames = new Set(BUILTIN_SLASH_COMMANDS.map((c) => c.name));
 		const extensionCommands: SlashCommand[] = this.session.extensionRunner
 			.getRegisteredCommands()
 			.filter((cmd) => !builtinCommandNames.has(cmd.name))
@@ -876,29 +1138,48 @@ export class InteractiveMode {
 		}
 		this.startupNoticesShown = true;
 
-		if (!this.changelogMarkdown) {
+		if (!this.changelogMarkdown && this.extensionChangelogUpdates.length === 0) {
 			return;
 		}
 
-		if (this.chatContainer.children.length > 0) {
+		if (this.chatContainer.childCount > 0) {
 			this.chatContainer.addChild(new Spacer(1));
 		}
 		this.chatContainer.addChild(new DynamicBorder());
-		if (this.settingsManager.getCollapseChangelog()) {
-			const versionMatch = this.changelogMarkdown.match(/##\s+\[?(\d+\.\d+\.\d+)\]?/);
-			const latestVersion = versionMatch ? versionMatch[1] : this.version;
-			// (A Pi-Bolt build shows Pi's changelog: the version is Pi's, not Pi-Bolt's.)
-			const condensedText = `Updated to ${PIBOLT ? "Pi " : "v"}${latestVersion}. Use ${theme.bold("/changelog")} to view full changelog.`;
-			this.chatContainer.addChild(new Text(condensedText, 1, 0));
-		} else {
-			this.chatContainer.addChild(
-				new ThemedText(() => theme.bold(theme.fg("accent", PIBOLT ? "What's New in Pi" : "What's New")), 1, 0),
-			);
-			this.chatContainer.addChild(new Spacer(1));
-			this.chatContainer.addChild(
-				new Markdown(this.changelogMarkdown.trim(), 1, 0, this.getMarkdownThemeWithSettings()),
-			);
-			this.chatContainer.addChild(new Spacer(1));
+		if (this.changelogMarkdown) {
+			if (this.settingsManager.getCollapseChangelog()) {
+				const versionMatch = this.changelogMarkdown.match(/##\s+\[?(\d+\.\d+\.\d+)\]?/);
+				const latestVersion = versionMatch ? versionMatch[1] : this.version;
+				// (A Pi-Bolt build shows Pi's changelog: the version is Pi's, not Pi-Bolt's.)
+				const condensedText = `Updated to ${PIBOLT ? "Pi " : "v"}${latestVersion}. Use ${theme.bold("/changelog")} to view full changelog.`;
+				this.chatContainer.addChild(new Text(condensedText, 1, 0));
+			} else {
+				this.chatContainer.addChild(
+					new ThemedText(() => theme.bold(theme.fg("accent", PIBOLT ? "What's New in Pi" : "What's New")), 1, 0),
+				);
+				this.chatContainer.addChild(new Spacer(1));
+				this.chatContainer.addChild(this.createChangelogMarkdown(this.changelogMarkdown.trim(), 1, 0));
+				this.chatContainer.addChild(new Spacer(1));
+			}
+		}
+		if (this.extensionChangelogUpdates.length > 0) {
+			if (this.changelogMarkdown) {
+				this.chatContainer.addChild(new Spacer(1));
+			}
+			if (this.settingsManager.getCollapseChangelog()) {
+				const condensedText = this.extensionChangelogUpdates
+					.map((update) => `Updated ${update.name} to v${update.version}.`)
+					.join("\n");
+				this.chatContainer.addChild(new Text(condensedText, 1, 0));
+			} else {
+				this.chatContainer.addChild(
+					new ThemedText(() => theme.bold(theme.fg("accent", "Extension Updates")), 1, 0),
+				);
+				this.chatContainer.addChild(new Spacer(1));
+				const markdown = this.extensionChangelogUpdates.map((update) => update.markdown).join("\n\n");
+				this.chatContainer.addChild(this.createChangelogMarkdown(markdown, 1, 0));
+				this.chatContainer.addChild(new Spacer(1));
+			}
 		}
 		this.chatContainer.addChild(new DynamicBorder());
 	}
@@ -906,8 +1187,32 @@ export class InteractiveMode {
 	private mountInteractiveTui(tui: TuiMainScreen | TuiAltScreen, components: readonly Component[]): void {
 		for (const component of components) tui.addChild(component);
 		if (TuiLayouts.isViewportTUI(tui)) {
-			if (!this.fullscreenLayoutRoot) throw new Error("Fullscreen layout is not initialized");
+			if (!this.fullscreenLayoutRoot) {
+				const viewport = createChatViewport({
+					document: this.documentContainer,
+					pendingMessages: this.pendingMessagesContainer,
+					status: this.statusContainer,
+					widgetsAbove: this.widgetContainerAbove,
+					editor: this.editorContainer,
+					widgetsBelow: this.widgetContainerBelow,
+					footer: this.footerContainer,
+					scrollbar: this.settingsManager.getFullscreenScrollbar(),
+					scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
+					scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
+				});
+				this.transcriptScrollView = viewport.transcript;
+				this.transcriptScrollView.estimatedPrefixHeight = () => this.chatContainer.estimatedPrefixHeight;
+				this.fullscreenLayoutRoot = viewport.root;
+			}
 			tui.setLayoutRoot(this.fullscreenLayoutRoot);
+		}
+		if (tui instanceof TuiAltScreen) {
+			this.chatContainer.renderEndFirst(() => this.transcriptLinesShown());
+			tui.beforeViewportScroll = (rows, height) => this.chatContainer.ensureRowsFromEnd(rows, height);
+			tui.onViewportFollowEnd = () => this.chatContainer.followEnd();
+			tui.beforeDocumentRead = () => this.chatContainer.completeNow();
+		} else {
+			this.chatContainer.renderWholeDocument();
 		}
 	}
 
@@ -951,6 +1256,7 @@ export class InteractiveMode {
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
 		nextUi.onDebug = onDebug;
+		nextUi.setSuspendSignalHandler(() => this.handleCtrlZ());
 		if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
 			nextUi.restoreRenderState(this.mainScreenRenderState);
 		}
@@ -978,40 +1284,19 @@ export class InteractiveMode {
 
 		this.registerSignalHandlers();
 
-		// Load changelog (only show new entries, skip for resumed sessions)
+		// Load changelogs (only show new entries, skip for resumed sessions)
 		this.changelogMarkdown = this.getChangelogForDisplay();
+		this.extensionChangelogUpdates = this.getExtensionChangelogUpdates();
 
-		if (this.session.scopedModels.length > 0 && this.shouldShowStartupDetails()) {
-			const modelList = this.session.scopedModels
-				.map((sm) => {
-					const thinkingStr = sm.thinkingLevel ? `:${sm.thinkingLevel}` : "";
-					return `${sm.model.id}${thinkingStr}`;
-				})
-				.join(", ");
-			const cycleKeys = this.keybindings.getKeys("app.model.cycleForward");
-			const cycleHint =
-				cycleKeys.length > 0
-					? theme.fg("muted", ` (${formatKeyText(cycleKeys.join("/"), { capitalize: true })} to cycle)`)
-					: "";
-			console.log(theme.fg("dim", `Model scope: ${modelList}${cycleHint}`));
+		// Fullscreen renders on the alternate screen, so text printed to stdout here would stay in the shell
+		// after exit. Fullscreen shows the notice in the header instead (#11508).
+		if (this.renderer.mode !== "fullscreen") {
+			const modelScopeNotice = this.getModelScopeNotice();
+			if (modelScopeNotice) console.log(modelScopeNotice);
 		}
 
 		// Keep one component tree and remount it when changing renderers.
 		this.renderWidgets(); // Initialize with default spacer
-		const viewport = createChatViewport({
-			document: this.documentContainer,
-			pendingMessages: this.pendingMessagesContainer,
-			status: this.statusContainer,
-			widgetsAbove: this.widgetContainerAbove,
-			editor: this.editorContainer,
-			widgetsBelow: this.widgetContainerBelow,
-			footer: this.footerContainer,
-			scrollbar: this.settingsManager.getFullscreenScrollbar(),
-			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
-			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
-		});
-		this.transcriptScrollView = viewport.transcript;
-		this.fullscreenLayoutRoot = viewport.root;
 		this.mountInteractiveTui(this.renderer, [
 			this.documentContainer,
 			this.pendingMessagesContainer,
@@ -1032,10 +1317,13 @@ export class InteractiveMode {
 			this.ui.invalidate();
 			this.ui.requestRender();
 		});
+		// An external SIGTSTP (kill -TSTP) restores the terminal like Ctrl+Z (#12272).
+		this.ui.setSuspendSignalHandler(() => this.handleCtrlZ());
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
 		this.ui.start();
 		this.isInitialized = true;
 		this.programStatus.report();
+		this.programResume?.report();
 		this.ensurePngTranscoder();
 
 		await this.applyThemeAndShowStartupHeader();
@@ -1080,6 +1368,20 @@ export class InteractiveMode {
 		// Flush the completed startup state before loading the remaining syntax grammars.
 		this.ui.renderNow();
 		ttiTrace("startup.done");
+		this.footerDataProvider.startGitWatcher();
+		this.loadDeferredPromptTemplates();
+		this.startTranscriptMaintenance();
+	}
+
+	/** Keep a viewport of scroll margin. A permanently visible scrollbar also needs enough rows for its minimum thumb. */
+	private transcriptLinesShown(): number {
+		const rows = this.ui.terminal.rows;
+		const scrollbarAlways = this.transcriptScrollView?.scrollbar === "always";
+		return (scrollbarAlways ? Math.max(2 * rows, Math.floor(0.4 * rows * rows)) : 2 * rows) + 1;
+	}
+
+	private startTranscriptMaintenance(): void {
+		this.scheduleTranscriptCompaction();
 		loadAllHighlightLanguagesOnDemand((languages) => {
 			if (!this.isInitialized) return;
 			// Transcript entries that cannot show code in those languages stay as they are drawn.
@@ -1093,6 +1395,7 @@ export class InteractiveMode {
 				() => this.ui.invalidate(),
 			);
 			this.ui.requestRender();
+			this.scheduleTranscriptCompaction();
 		});
 	}
 
@@ -1100,9 +1403,8 @@ export class InteractiveMode {
 	 * Apply the theme setting, query the terminal's colors, and add the startup header. The header goes up at once
 	 * when the theme draws it the same with or without the terminal's colors (any theme but the system theme and
 	 * theme pairs), so the first frame carries it; otherwise it waits for the colors, as a header drawn before
-	 * them would change color when they arrive. Either way this resolves once the terminal answered (its DA1
-	 * reply) or 100 ms passed, so what startup does next (extensions, startup notices) sees the same terminal
-	 * colors as before. Colors that arrive later still re-render everything.
+	 * them would change color when they arrive. The bundled extensions do not read the terminal palette
+	 * at startup. External extensions and embedded sessions can read it even with a fixed theme.
 	 */
 	private async applyThemeAndShowStartupHeader(): Promise<void> {
 		this.themeController.applyFromSettings();
@@ -1114,6 +1416,11 @@ export class InteractiveMode {
 		this.addStartupHeader();
 		ttiTrace("header.added", waitForColors ? "after-colors" : "before-colors");
 		this.ui.requestRender();
+		if (waitForColors) return;
+		if (isBuiltinOnlyInteractiveCli(this.session)) {
+			void terminalColors.catch((error: unknown) => this.showError(String(error)));
+			return;
+		}
 		await terminalColors;
 	}
 
@@ -1196,6 +1503,7 @@ export class InteractiveMode {
 			this.builtInHeader = new Text("", 0, 0);
 			this.headerContainer.addChild(this.builtInHeader);
 		}
+		if (this.renderer.mode === "fullscreen") this.showFullscreenModelScopeNotice();
 	}
 
 	/**
@@ -1227,9 +1535,13 @@ export class InteractiveMode {
 				.finally(() => clearTimeout(timeout));
 		}
 
+		// Pi-Bolt's automatic update, when the global setting turns it on (pi-bolt-auto-update.ts); it reports instead of the
+		// notice of a newer version.
+		const autoUpdating = this.startPiBoltAutoUpdate();
+
 		// Start version check asynchronously
 		checkForNewPiVersion(this.version).then((newRelease) => {
-			if (newRelease) {
+			if (newRelease && !autoUpdating) {
 				this.showNewVersionNotification(newRelease);
 			}
 		});
@@ -1266,23 +1578,15 @@ export class InteractiveMode {
 			initialMessages,
 		} = this.options;
 
-		for (const diagnostic of startupDiagnostics ?? []) {
-			if (diagnostic.type === "error") {
-				this.showError(diagnostic.message);
-			} else if (diagnostic.type === "warning") {
-				this.showWarning(diagnostic.message);
-			} else {
-				this.showStatus(diagnostic.message);
-			}
+		this.showRuntimeDiagnostics(startupDiagnostics ?? []);
+
+		const keybindingsError = this.keybindings.getLoadError();
+		if (keybindingsError) {
+			this.showWarning(keybindingsError);
 		}
 
 		if (migratedProviders && migratedProviders.length > 0) {
 			this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
-		}
-
-		const modelsJsonError = this.session.modelRuntime.getError();
-		if (modelsJsonError) {
-			this.showError(`models.json error: ${modelsJsonError}`);
 		}
 
 		if (modelFallbackMessage) {
@@ -1293,7 +1597,9 @@ export class InteractiveMode {
 		if (crash) {
 			const when = new Date(crash.timestamp).toLocaleString();
 			this.showWarning(
-				`${PRODUCT_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
+				crash.kind === "terminal_lost"
+					? `${PRODUCT_NAME} exited on ${when} because its terminal went away (${crash.message}). Use /resume to continue that session.`
+					: `${PRODUCT_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
 			);
 		}
 
@@ -1410,9 +1716,8 @@ export class InteractiveMode {
 		const lastVersion = this.settingsManager.getLastChangelogVersion();
 
 		if (!lastVersion) {
-			// Fresh install - record the version, send telemetry, don't show changelog
+			// Fresh install - record the version, don't show changelog
 			this.settingsManager.setLastChangelogVersion(VERSION);
-			this.reportInstallTelemetry(VERSION);
 			return undefined;
 		}
 
@@ -1426,39 +1731,94 @@ export class InteractiveMode {
 		const entries = parseChangelog(changelogPath);
 
 		const newEntries = getNewEntries(entries, lastVersion);
+		if (!newEntries) {
+			// Unreadable saved version: show nothing and record the current one so later updates compare again
+			this.settingsManager.setLastChangelogVersion(VERSION);
+			return undefined;
+		}
 		if (newEntries.length > 0) {
 			this.settingsManager.setLastChangelogVersion(VERSION);
-			this.reportInstallTelemetry(VERSION);
 			return newEntries.map((e) => normalizeChangelogLinks(e.content, e)).join("\n\n");
 		}
 
 		return undefined;
 	}
 
-	private reportInstallTelemetry(version: string): void {
-		if (process.env.PI_OFFLINE) {
-			return;
+	private getExtensionChangelogUpdates(): ExtensionChangelogUpdate[] {
+		// Skip changelog for resumed/continued sessions (already have messages)
+		if (this.session.state.messages.length > 0) {
+			return [];
 		}
 
-		if (!isInstallTelemetryEnabled(this.settingsManager)) {
-			return;
+		const seenKeys = new Set<string>();
+		const updates: ExtensionChangelogUpdate[] = [];
+		for (const { sourceInfo } of this.session.resourceLoader.getExtensions().extensions) {
+			if (sourceInfo.origin !== "package" || !sourceInfo.baseDir || !sourceInfo.changelogPath) {
+				continue;
+			}
+
+			const key = getSourcePackageKey(sourceInfo);
+			if (seenKeys.has(key)) {
+				continue;
+			}
+			seenKeys.add(key);
+
+			const pkg = this.readPackageJson(sourceInfo.baseDir);
+			if (!pkg?.version) {
+				continue;
+			}
+
+			const lastVersion = this.settingsManager.getExtensionChangelogVersion(key);
+			if (!lastVersion) {
+				// Fresh install - record the version, don't show changelog
+				this.settingsManager.setExtensionChangelogVersion(key, pkg.version);
+				continue;
+			}
+
+			const newEntries = getNewEntries(parseChangelog(sourceInfo.changelogPath), lastVersion);
+			if (!newEntries) {
+				// Unreadable saved version: show nothing and record the current one so later updates compare again
+				this.settingsManager.setExtensionChangelogVersion(key, pkg.version);
+				continue;
+			}
+			if (newEntries.length > 0) {
+				this.settingsManager.setExtensionChangelogVersion(key, pkg.version);
+				const name = pkg.name || sourceInfo.source;
+				// Prefix each "## [x.y.z]" heading with the package name so entries render like Pi's own.
+				const markdown = newEntries
+					.map((entry) => entry.content.replace(/^##\s+/, `## ${name} `))
+					.join("\n\n")
+					.trim();
+				updates.push({ name, version: pkg.version, markdown });
+			}
 		}
 
-		void fetch(`https://pi.dev/api/report-install?version=${encodeURIComponent(version)}`, {
-			headers: {
-				"User-Agent": getPiUserAgent(version),
-			},
-			signal: AbortSignal.timeout(5000),
-		})
-			.then(() => undefined)
-			.catch(() => undefined);
+		return updates;
+	}
+
+	private readPackageJson(packageRoot: string): { name?: string; version?: string } | undefined {
+		try {
+			const pkg = JSON.parse(stripBom(fs.readFileSync(path.join(packageRoot, "package.json"), "utf-8"))) as {
+				name?: unknown;
+				version?: unknown;
+			};
+			return {
+				name: typeof pkg.name === "string" ? pkg.name : undefined,
+				version: typeof pkg.version === "string" ? pkg.version : undefined,
+			};
+		} catch {
+			return undefined;
+		}
 	}
 
 	private getMarkdownThemeWithSettings(): MarkdownTheme {
-		return {
-			...getMarkdownTheme(),
-			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
-		};
+		const indent = this.settingsManager.getCodeBlockIndent();
+		if (!this.markdownTheme || this.markdownTheme.codeBlockIndent !== indent) {
+			// Rows retain their indentation. Color callbacks and the shading getter follow the live theme.
+			this.markdownTheme = getMarkdownTheme();
+			this.markdownTheme.codeBlockIndent = indent;
+		}
+		return this.markdownTheme;
 	}
 
 	// =========================================================================
@@ -1466,15 +1826,7 @@ export class InteractiveMode {
 	// =========================================================================
 
 	private formatDisplayPath(p: string): string {
-		const home = os.homedir();
-		let result = p;
-
-		// Replace home directory with ~
-		if (result.startsWith(home)) {
-			result = `~${result.slice(home.length)}`;
-		}
-
-		return result;
+		return shortenHomePath(p);
 	}
 
 	private formatExtensionDisplayPath(path: string): string {
@@ -1504,6 +1856,28 @@ export class InteractiveMode {
 	}
 
 	/** Startup details (model scope, loaded resources). Hidden by quietStartup: true or "header". */
+	private getModelScopeNotice(): string | undefined {
+		if (this.session.scopedModels.length === 0 || !this.shouldShowStartupDetails()) return undefined;
+		const modelList = this.session.scopedModels
+			.map((sm) => {
+				const thinkingStr = sm.thinkingLevel ? `:${sm.thinkingLevel}` : "";
+				return `${sm.model.id}${thinkingStr}`;
+			})
+			.join(", ");
+		const cycleKeys = this.keybindings.getKeys("app.model.cycleForward");
+		const cycleHint =
+			cycleKeys.length > 0
+				? theme.fg("muted", ` (${formatKeyText(cycleKeys.join("/"), { capitalize: true })} to cycle)`)
+				: "";
+		return theme.fg("dim", `Model scope: ${modelList}${cycleHint}`);
+	}
+
+	private showFullscreenModelScopeNotice(): void {
+		if (!this.getModelScopeNotice()) return;
+		this.headerContainer.addChild(new ThemedText(() => this.getModelScopeNotice() ?? "", 1, 0));
+		this.headerContainer.addChild(new Spacer(1));
+	}
+
 	private shouldShowStartupDetails(): boolean {
 		return this.options.verbose === true || this.settingsManager.getQuietStartup() === false;
 	}
@@ -1855,6 +2229,7 @@ export class InteractiveMode {
 	}): void {
 		// Resource rendering is idempotent; chat clears no longer clear this separate container.
 		this.loadedResourcesContainer.clear();
+		this.promptListingFromFiles = undefined;
 
 		const showListing = options?.force || this.shouldShowStartupDetails();
 		const showDiagnostics = showListing || options?.showDiagnosticsWhenQuiet === true;
@@ -1889,7 +2264,9 @@ export class InteractiveMode {
 		};
 
 		const skillsResult = this.session.resourceLoader.getSkills();
-		const promptsResult = this.session.resourceLoader.getPrompts();
+		const promptFiles = this.deferPromptTemplates ? this.session.resourceLoader.getPromptFiles?.() : undefined;
+		this.promptListingFromFiles = promptFiles?.loaded === false ? promptFiles : undefined;
+		const promptsResult = promptFiles ?? this.session.resourceLoader.getPrompts();
 		const themesResult = this.session.resourceLoader.getThemes();
 		const extensions =
 			options?.extensions ??
@@ -1955,7 +2332,7 @@ export class InteractiveMode {
 				addLoadedSection("Skills", skillCompactList, skillList);
 			}
 
-			const templates = this.session.promptTemplates;
+			const templates = promptsResult.prompts;
 			if (templates.length > 0) {
 				const groups = this.buildScopeGroups(
 					templates.map((template) => ({ path: template.filePath, sourceInfo: template.sourceInfo })),
@@ -1995,7 +2372,7 @@ export class InteractiveMode {
 			if (skillDiagnostics.length > 0) {
 				const warningLines = () => this.formatDiagnostics(skillDiagnostics, sourceInfos);
 				this.loadedResourcesContainer.addChild(
-					new ThemedText(() => `${theme.fg("warning", "[Skill conflicts]")}\n${warningLines()}`, 0, 0),
+					new ThemedText(() => `${theme.fg("warning", "[Skill warnings]")}\n${warningLines()}`, 0, 0),
 				);
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 			}
@@ -2044,6 +2421,24 @@ export class InteractiveMode {
 		}
 	}
 
+	/** Reads the prompt templates startup left unread, and draws again what was drawn from their files alone. */
+	private loadDeferredPromptTemplates(): void {
+		this.deferPromptTemplates = false;
+		// (Whether or not the templates are read by now: something may have read them since these were built.)
+		const listed = this.promptListingFromFiles;
+		this.promptListingFromFiles = undefined;
+		if (!this.autocompleteOmitsTemplates && !listed) return;
+		const loaded = this.session.resourceLoader.getPrompts();
+		if (this.autocompleteOmitsTemplates) this.setupAutocompleteProvider();
+		// The listing differs only when a template file could not be read or parsed.
+		const describe = (result: { prompts: PromptTemplateFile[]; diagnostics: ResourceDiagnostic[] }) =>
+			JSON.stringify([result.prompts.map((prompt) => [prompt.name, prompt.filePath]), result.diagnostics]);
+		if (listed && describe(listed) !== describe(loaded)) {
+			this.showLoadedResources({ force: false, showDiagnosticsWhenQuiet: true });
+			this.ui.requestRender();
+		}
+	}
+
 	/**
 	 * Initialize the extension system with TUI-based UI context.
 	 */
@@ -2052,6 +2447,7 @@ export class InteractiveMode {
 		await this.session.bindExtensions({
 			uiContext,
 			mode: "tui",
+			viewChannel: this.viewChannel(),
 			abortHandler: () => {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			},
@@ -2088,7 +2484,7 @@ export class InteractiveMode {
 						return { cancelled: true };
 					}
 
-					this.chatContainer.clear();
+					clearTranscriptForRebuild(this.renderer, this.chatContainer);
 					this.renderInitialMessages();
 					if (result.editorText && !this.editor.getText().trim()) {
 						this.editor.setText(result.editorText);
@@ -2137,6 +2533,7 @@ export class InteractiveMode {
 	}
 
 	private applyRuntimeSettings(): void {
+		prepareTranscriptReflow(this.renderer);
 		setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
 		this.ensurePngTranscoder();
 		configureHttpDispatcher(this.settingsManager.getHttpIdleTimeoutMs());
@@ -2150,6 +2547,7 @@ export class InteractiveMode {
 		this.footerDataProvider.setCwd(this.sessionManager.getCwd());
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 		this.outputPad = this.settingsManager.getOutputPad();
+		setShadedCodeBlocks(this.settingsManager.getShadedCodeBlocks());
 		this.ui.setShowHardwareCursor(this.settingsManager.getShowHardwareCursor());
 		const clearOnShrink = this.settingsManager.getClearOnShrink();
 		this.ui.setClearOnShrink(clearOnShrink);
@@ -2164,6 +2562,33 @@ export class InteractiveMode {
 			this.editor.setPaddingX?.(editorPaddingX);
 			this.editor.setAutocompleteMaxVisible?.(autocompleteMaxVisible);
 		}
+		this.stopRemoteControlWhenOff();
+	}
+
+	/**
+	 * A `/remote-control` that runs, or is still starting, stops once the session sees remote control off: at once for the
+	 * `/settings` toggle, and at `/reload` (which reads the settings again) for `pi-bolt remote-control disable` run in a
+	 * shell. A start under way then opens no listener and no tunnel (the controller checks the setting after each wait).
+	 */
+	private stopRemoteControlWhenOff(): void {
+		if (!this.remoteControl?.active || this.settingsManager.getRemoteControlEnabled()) return;
+		void this.remoteControl.stop();
+		// (A warning, not a status line: the next status, such as /reload's, would replace it.)
+		this.showWarning(REMOTE_CONTROL_STOPPED_MESSAGE);
+	}
+
+	private showRuntimeDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void {
+		for (const diagnostic of diagnostics) {
+			// Phones of the terminal's /remote-control see them too, as they see extensions' notices.
+			this.remoteControl?.notify(diagnostic.message, diagnostic.type);
+			if (diagnostic.type === "error") {
+				this.showError(diagnostic.message);
+			} else if (diagnostic.type === "warning") {
+				this.showWarning(diagnostic.message);
+			} else {
+				this.showStatus(diagnostic.message);
+			}
+		}
 	}
 
 	private async rebindCurrentSession(options: { renderBeforeBind?: boolean } = {}): Promise<void> {
@@ -2172,6 +2597,7 @@ export class InteractiveMode {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.programStatus.reset();
+		this.programResume?.report();
 		this.applyRuntimeSettings();
 
 		if (options.renderBeforeBind) {
@@ -2188,6 +2614,7 @@ export class InteractiveMode {
 		if (!options.renderBeforeBind) {
 			this.subscribeToAgent();
 		}
+		this.remoteControl?.sessionChanged();
 
 		await this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
@@ -2207,6 +2634,7 @@ export class InteractiveMode {
 		}
 		stopThemeWatcher();
 		this.stop("transcript");
+		await flushStdout();
 		process.exit(1);
 	}
 
@@ -2223,8 +2651,8 @@ export class InteractiveMode {
 		}
 	}
 
-	/** Persist a crash so the next start can point the user at `/bug`. Returns false when nothing was written. */
-	private recordCrash(kind: "uncaught_exception" | "fatal_error", error: unknown): boolean {
+	/** Persist a crash (or lost terminal) so the next start can tell the user. Returns false when nothing was written. */
+	private recordCrash(kind: CrashRecord["kind"], error: unknown): boolean {
 		try {
 			return (
 				recordCrash({
@@ -2251,7 +2679,8 @@ export class InteractiveMode {
 		this.bugReportHintShown = true;
 		this.chatContainer.addChild(
 			new ThemedText(
-				() => theme.fg("muted", `If this looks like a ${APP_NAME} bug, /bug sends a report to the developers.`),
+				() =>
+					theme.fg("muted", `If this looks like a ${APP_NAME} bug, use /bug to send a report to the developers.`),
 				this.outputPad,
 				0,
 			),
@@ -2288,15 +2717,90 @@ export class InteractiveMode {
 		return true;
 	}
 
+	/**
+	 * Forget the tool rows waiting for a result. They get no final result after this, so their elapsed-time timers are
+	 * stopped (claim T5): a dropped row's timer would otherwise ask for a frame every second for the rest of the session.
+	 */
+	private clearPendingTools(): void {
+		for (const component of this.pendingTools.values()) component.dispose();
+		this.pendingTools.clear();
+	}
+
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
-		this.chatContainer.clear();
+		clearTranscriptForRebuild(this.renderer, this.chatContainer);
 		this.pendingMessagesContainer.clear();
+		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
-		this.pendingTools.clear();
+		this.clearPendingTools();
 		this.renderInitialMessages();
+	}
+
+	/**
+	 * Whether a row of `toolName` may let go of its components once settled (ToolExecutionComponent.compact()): its renderers
+	 * are Pi's own (one of Pi's tools, or a tool that brings none; and no extension's renderer resolver gives others) and
+	 * draw a settled result from it alone (not edit and write, which keep what they drew while the call streamed in).
+	 */
+	private toolRowsCompactable(toolName: string): boolean {
+		if (toolName === "edit" || toolName === "write") return false;
+		const definition = this.session.getToolDefinition(toolName);
+		if (
+			this.session.getToolSourceInfo(toolName)?.source !== "builtin" &&
+			(definition?.renderCall !== undefined ||
+				definition?.renderResult !== undefined ||
+				definition?.renderShell !== undefined)
+		) {
+			return false;
+		}
+		const own = withBuiltInRenderers(toolName, definition);
+		return this.session.extensionRunner.resolveToolRenderers(toolName, () => own) === own;
+	}
+
+	/**
+	 * Once Pi has been idle for a moment, the settled entries of the transcript let go of the components their lines were
+	 * rendered from (AssistantMessageComponent.compact(), ToolExecutionComponent.compact()): in a long session those are
+	 * most of the memory the transcript takes. In large batches each is put back as a fresh copy (compactedCopy()), so what
+	 * is left of it was not allocated among what rendering the transcript left behind. What has not been rendered since it last
+	 * changed stays as it is. Each call starts the wait again.
+	 */
+	private scheduleTranscriptCompaction(): void {
+		if (this.transcriptCompactionTimer) clearTimeout(this.transcriptCompactionTimer);
+		if (this.chatContainer.mountedRows.length === 0) {
+			this.transcriptCompactionTimer = undefined;
+			return;
+		}
+		this.transcriptCompactionTimer = setTimeout(() => {
+			this.transcriptCompactionTimer = undefined;
+			if (this.session.isStreaming || this.session.isCompacting) return;
+			const pending = new Set<Component>(this.pendingTools.values());
+			const children = this.chatContainer.mountedRows;
+			const compacted: number[] = [];
+			for (let i = 0; i < children.length; i++) {
+				const child = children[i]!;
+				if (pending.has(child) || child === this.streamingComponent) continue;
+				if (child instanceof AssistantMessageComponent || child instanceof ToolExecutionComponent) {
+					if (child.compact()) compacted.push(i);
+				}
+			}
+			// A single answer can settle just a few rows in a long transcript. They already draw the cached lines
+			// in place. Only relocating a substantial batch justifies rebuilding the parent layout.
+			if (compacted.length < COMPACTED_RELOCATE_MIN) return;
+			// Many at once (a resumed session): collect first, so that the copies take the room what rendering the
+			// transcript left behind gives back, instead of adding to the heap's highest point.
+			if (compacted.length >= COMPACTED_COLLECT_FIRST) runtimeFullCollection()?.();
+			// (A copy in each one's place: what is left of an entry was allocated while the transcript was rendered.)
+			for (const i of compacted) {
+				this.chatContainer.replaceMountedChild(
+					i,
+					(children[i] as AssistantMessageComponent | ToolExecutionComponent).compactedCopy(),
+				);
+			}
+			// The frame after lays the copies out in place of the entries, which nothing holds then; it draws the same lines.
+			this.ui.requestRender();
+		}, IDLE_GC_DELAY_MS);
+		this.transcriptCompactionTimer.unref?.();
 	}
 
 	/**
@@ -2316,6 +2820,18 @@ export class InteractiveMode {
 		return [this.mermaidMarkdownTransformer, ...this.session.extensionRunner.getMarkdownTransformers()];
 	}
 
+	/** Markdown of a changelog or release note that runs the Markdown transformers of the `changelog` type. */
+	private createChangelogMarkdown(
+		markdown: string,
+		paddingX: number,
+		paddingY: number,
+		defaultTextStyle?: DefaultTextStyle,
+	): Markdown {
+		return new Markdown(markdown, paddingX, paddingY, this.getMarkdownThemeWithSettings(), defaultTextStyle, {
+			transform: createMarkdownTransform("changelog", () => false, this.getMarkdownTransformers()),
+		});
+	}
+
 	/**
 	 * Set up keyboard shortcuts registered by extensions.
 	 */
@@ -2325,7 +2841,7 @@ export class InteractiveMode {
 
 		// Create a context for shortcut handlers
 		const createContext = (): ExtensionContext => ({
-			ui: this.createExtensionUIContext(),
+			ui: this.shortcutUIContext(extensionRunner),
 			mode: "tui",
 			hasUI: true,
 			cwd: this.sessionManager.getCwd(),
@@ -2461,8 +2977,10 @@ export class InteractiveMode {
 	}
 
 	private setHiddenThinkingLabel(label?: string): void {
+		if ((label ?? this.defaultHiddenThinkingLabel) !== this.hiddenThinkingLabel)
+			prepareTranscriptReflow(this.renderer);
 		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
-		for (const child of this.chatContainer.children) {
+		for (const child of this.chatContainer.residentChildren) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
 			}
@@ -2531,16 +3049,16 @@ export class InteractiveMode {
 	}
 
 	private resetExtensionUI(): void {
-		if (this.extensionSelector) {
-			this.hideExtensionSelector();
+		if (this.extensionDialogs.length > 0) {
+			for (const dialog of this.extensionDialogs) {
+				dialog.component.dispose?.();
+			}
+			this.extensionDialogs = [];
+			this.showTopExtensionDialog();
 		}
-		if (this.extensionInput) {
-			this.hideExtensionInput();
-		}
-		if (this.extensionEditor) {
-			this.hideExtensionEditor();
-		}
-		this.ui.hideOverlay();
+		// Reload and session switches replace every extension without calling done(): remove their overlays,
+		// newest first, the same way done() does, but leave the promises pending as for inline dialogs.
+		for (const removeOverlay of [...this.extensionOverlays.values()].reverse()) removeOverlay();
 		this.clearExtensionTerminalInputListeners();
 		this.setExtensionFooter(undefined);
 		this.setExtensionHeader(undefined);
@@ -2711,11 +3229,86 @@ export class InteractiveMode {
 		};
 	}
 
-	private createExtensionUIContext(): ExtensionUIContext {
+	/**
+	 * Where the mobile UI kit's views go besides the terminal's text form (docs/mobile-ui.md): the phones of
+	 * `/remote-control` that render views. The terminal keeps showing the text form: panels as widgets, inline views in
+	 * the chat, sheets as dialogs that race the phones'.
+	 */
+	private viewChannel(): ViewChannel {
 		return {
-			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
-			confirm: (title, message, opts) => this.showExtensionConfirm(title, message, opts),
-			input: (title, placeholder, opts) => this.showExtensionInput(title, placeholder, opts),
+			hasNative: () => this.remoteControl?.hasViewClients() === true,
+			keepText: true,
+			send: (request) => this.remoteControl?.sendView(request),
+			sheetChanged: (viewKey, view, rev) => this.remoteControl?.updateViewSheet(viewKey, view, rev),
+			sheet: (request, signal) =>
+				this.remoteControl
+					? this.remoteControl.viewSheet(request, signal)
+					: new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true })),
+			inlineText: (key, lines) => this.setInlineViewText(key, lines),
+			textStyle: () => ({
+				title: (text) => liveTheme.bold(text),
+				muted: (text) => liveTheme.fg("muted", text),
+				success: (text) => liveTheme.fg("success", text),
+				warning: (text) => liveTheme.fg("warning", text),
+				danger: (text) => liveTheme.fg("error", text),
+				accent: (text) => liveTheme.fg("accent", text),
+			}),
+		};
+	}
+
+	/** An inline view's text in the chat, updated in place; undefined removes it. A redrawn chat drops it. */
+	private setInlineViewText(key: string, lines: string[] | undefined): void {
+		const existing = this.inlineViews.get(key);
+		if (lines === undefined) {
+			if (existing) {
+				this.chatContainer.removeChild(existing);
+				this.inlineViews.delete(key);
+			}
+		} else if (existing && this.chatContainer.hasChild(existing)) {
+			existing.setText(lines.join("\n"));
+		} else {
+			const text = new Text(lines.join("\n"), 1, 0);
+			this.inlineViews.set(key, text);
+			this.chatContainer.addChild(text);
+		}
+		this.ui.requestRender();
+	}
+
+	/** A shortcut handler's UI: the terminal's, with the session's views (the mobile UI kit) from the runner. */
+	private shortcutUIContext(extensionRunner: ExtensionRunner): ExtensionUIContext {
+		const { setView, updateView, showView, getView } = extensionRunner.getUIContext();
+		return Object.assign(this.createExtensionUIContext(), { setView, updateView, showView, getView });
+	}
+
+	private createExtensionUIContext(): ExtensionUIHost {
+		return {
+			select: (title, options, opts) =>
+				this.remoteControl
+					? this.remoteControl.raceDialog(
+							{ method: "select", title, options, timeout: opts?.timeout },
+							opts,
+							(response) => ("value" in response ? response.value : undefined),
+							(localOpts) => this.showExtensionSelector(title, options, localOpts),
+						)
+					: this.showExtensionSelector(title, options, opts),
+			confirm: (title, message, opts) =>
+				this.remoteControl
+					? this.remoteControl.raceDialog(
+							{ method: "confirm", title, message, timeout: opts?.timeout },
+							opts,
+							(response) => "confirmed" in response && response.confirmed,
+							(localOpts) => this.showExtensionConfirm(title, message, localOpts),
+						)
+					: this.showExtensionConfirm(title, message, opts),
+			input: (title, placeholder, opts) =>
+				this.remoteControl
+					? this.remoteControl.raceDialog(
+							{ method: "input", title, placeholder, timeout: opts?.timeout },
+							opts,
+							(response) => ("value" in response ? response.value : undefined),
+							(localOpts) => this.showExtensionInput(title, placeholder, localOpts),
+						)
+					: this.showExtensionInput(title, placeholder, opts),
 			notify: (message, type) => this.showExtensionNotify(message, type),
 			onTerminalInput: (handler) => this.addExtensionTerminalInputListener(handler),
 			setStatus: (key, text) => this.setExtensionStatus(key, text),
@@ -2733,10 +3326,24 @@ export class InteractiveMode {
 			setHeader: (factory) => this.setExtensionHeader(factory),
 			setTitle: (title) => this.ui.terminal.setTitle(title),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
-			pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
-			setEditorText: (text) => this.editor.setText(text),
+			pasteToEditor: (text) => {
+				this.editor.handleInput(`\x1b[200~${text}\x1b[201~`);
+				this.ui.requestRender();
+			},
+			setEditorText: (text) => {
+				this.editor.setText(text);
+				this.ui.requestRender();
+			},
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
-			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
+			editor: (title, prefill) =>
+				this.remoteControl
+					? this.remoteControl.raceDialog(
+							{ method: "editor", title, prefill },
+							undefined,
+							(response) => ("value" in response ? response.value : undefined),
+							(localOpts) => this.showExtensionEditor(title, prefill, localOpts.signal),
+						)
+					: this.showExtensionEditor(title, prefill),
 			addAutocompleteProvider: (factory) => {
 				this.autocompleteProviderWrappers.push(factory);
 				this.setupAutocompleteProvider();
@@ -2766,13 +3373,42 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Show an extension dialog in the editor slot.
+	 * Dialogs form a stack: a new dialog hides the visible one, and closing the visible dialog shows
+	 * the previous one again. Every dialog stays answerable, so no dialog promise is left pending,
+	 * and dialogs opened from inside another dialog (for example a confirm from a custom component) work.
+	 */
+	private pushExtensionDialog(component: ExtensionDialogComponent, blocked?: BlockedStatus): void {
+		this.disposeActiveSelector();
+		this.extensionDialogs.push({ component, blocked });
+		this.showTopExtensionDialog();
+	}
+
+	/** Remove an extension dialog. If it was visible, show the previous dialog or the editor. */
+	private removeExtensionDialog(component: ExtensionDialogComponent): void {
+		const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
+		if (index === -1) return;
+		this.extensionDialogs.splice(index, 1);
+		if (index === this.extensionDialogs.length) this.showTopExtensionDialog();
+	}
+
+	private showTopExtensionDialog(): void {
+		const top = this.extensionDialogs.at(-1);
+		const component = top?.component ?? this.editor;
+		this.editorContainer.clear();
+		this.editorContainer.addChild(component);
+		this.ui.setFocus(component);
+		this.programStatus.setBlocked("extension-dialog", top?.blocked);
+		this.ui.requestRender();
+	}
+
+	/**
 	 * Show a selector for extensions.
 	 */
 	private showExtensionSelector(
 		title: string,
 		options: string[],
 		opts?: ExtensionUIDialogOptions,
-		blocked: BlockedStatus = { kind: "question", message: title },
 	): Promise<string | undefined> {
 		return new Promise((resolve) => {
 			if (opts?.signal?.aborted) {
@@ -2780,49 +3416,24 @@ export class InteractiveMode {
 				return;
 			}
 
-			const onAbort = () => {
-				this.hideExtensionSelector();
-				resolve(undefined);
+			const finish = (option: string | undefined) => {
+				opts?.signal?.removeEventListener("abort", onAbort);
+				selector.dispose();
+				this.removeExtensionDialog(selector);
+				resolve(option);
 			};
+			const onAbort = () => finish(undefined);
 			opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
-			this.extensionSelector = new ExtensionSelectorComponent(
+			const selector = new ExtensionSelectorComponent(
 				title,
 				options,
-				(option) => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionSelector();
-					resolve(option);
-				},
-				() => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionSelector();
-					resolve(undefined);
-				},
+				(option) => finish(option),
+				() => finish(undefined),
 				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
 			);
-
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.extensionSelector);
-			this.ui.setFocus(this.extensionSelector);
-			// Extension dialogs share the editor slot: opening one replaces the status of a displaced one.
-			this.programStatus.setBlocked("extension-dialog", blocked);
-			this.ui.requestRender();
+			this.pushExtensionDialog(selector, dialogBlockedStatus(opts?.blockedKind ?? "question", title));
 		});
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(): void {
-		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionSelector = undefined;
-		this.programStatus.setBlocked("extension-dialog", undefined);
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
 	}
 
 	/**
@@ -2833,19 +3444,22 @@ export class InteractiveMode {
 		message: string,
 		opts?: ExtensionUIDialogOptions,
 	): Promise<boolean> {
-		const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], opts, {
-			kind: "permission",
-			message: title,
+		const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], {
+			...opts,
+			blockedKind: opts?.blockedKind ?? "permission",
 		});
 		return result === "Yes";
 	}
 
-	private async promptForMissingSessionCwd(error: MissingSessionCwdError): Promise<string | undefined> {
-		const confirmed = await this.showExtensionConfirm(
-			"Session cwd not found",
+	private async promptForMissingSessionCwd(
+		error: MissingSessionCwdError,
+	): Promise<MissingSessionCwdChoice | undefined> {
+		const options = getMissingSessionCwdOptions(error.issue);
+		const label = await this.showExtensionSelector(
 			formatMissingSessionCwdPrompt(error.issue),
+			options.map((option) => option.label),
 		);
-		return confirmed ? error.issue.fallbackCwd : undefined;
+		return options.find((option) => option.label === label)?.value;
 	}
 
 	/**
@@ -2862,91 +3476,54 @@ export class InteractiveMode {
 				return;
 			}
 
-			const onAbort = () => {
-				this.hideExtensionInput();
-				resolve(undefined);
+			const finish = (value: string | undefined) => {
+				opts?.signal?.removeEventListener("abort", onAbort);
+				input.dispose();
+				this.removeExtensionDialog(input);
+				resolve(value);
 			};
+			const onAbort = () => finish(undefined);
 			opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
-			this.extensionInput = new ExtensionInputComponent(
+			const input = new ExtensionInputComponent(
 				title,
 				placeholder,
-				(value) => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionInput();
-					resolve(value);
-				},
-				() => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionInput();
-					resolve(undefined);
-				},
+				(value) => finish(value),
+				() => finish(undefined),
 				{ tui: this.ui, timeout: opts?.timeout },
 			);
-
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.extensionInput);
-			this.ui.setFocus(this.extensionInput);
-			this.programStatus.setBlocked("extension-dialog", { kind: "question", message: title });
-			this.ui.requestRender();
+			this.pushExtensionDialog(input, dialogBlockedStatus(opts?.blockedKind ?? "question", title));
 		});
-	}
-
-	/**
-	 * Hide the extension input.
-	 */
-	private hideExtensionInput(): void {
-		this.extensionInput?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionInput = undefined;
-		this.programStatus.setBlocked("extension-dialog", undefined);
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
 	}
 
 	/**
 	 * Show a multi-line editor for extensions (with Ctrl+G support).
 	 */
-	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
+	private showExtensionEditor(title: string, prefill?: string, signal?: AbortSignal): Promise<string | undefined> {
 		return new Promise((resolve) => {
-			this.extensionEditor = new ExtensionEditorComponent(
+			if (signal?.aborted) {
+				resolve(undefined);
+				return;
+			}
+			const finish = (value: string | undefined) => {
+				signal?.removeEventListener("abort", onAbort);
+				this.removeExtensionDialog(editor);
+				resolve(value);
+			};
+			const onAbort = () => finish(undefined);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			const editor = new ExtensionEditorComponent(
 				this.ui,
 				this.keybindings,
 				title,
 				prefill,
-				(value) => {
-					this.hideExtensionEditor();
-					resolve(value);
-				},
-				() => {
-					this.hideExtensionEditor();
-					resolve(undefined);
-				},
+				(value) => finish(value),
+				() => finish(undefined),
 				undefined,
 				this.settingsManager.getExternalEditorCommand(),
 			);
-
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.extensionEditor);
-			this.ui.setFocus(this.extensionEditor);
-			this.programStatus.setBlocked("extension-dialog", { kind: "question", message: title });
-			this.ui.requestRender();
+			this.pushExtensionDialog(editor, dialogBlockedStatus("question", title));
 		});
-	}
-
-	/**
-	 * Hide the extension editor.
-	 */
-	private hideExtensionEditor(): void {
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionEditor = undefined;
-		this.programStatus.setBlocked("extension-dialog", undefined);
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
 	}
 
 	/**
@@ -2957,10 +3534,14 @@ export class InteractiveMode {
 		this.editorComponentFactory = factory;
 
 		// Save text from current editor before switching
-		const currentText = this.editor.getText();
+		const currentText = this.editor.getExpandedText?.() ?? this.editor.getText();
 
-		this.disposeActiveSelector();
-		this.editorContainer.clear();
+		// An open extension dialog keeps the editor slot; the new editor is shown when the last dialog closes.
+		const dialogOpen = this.extensionDialogs.length > 0;
+		if (!dialogOpen) {
+			this.disposeActiveSelector();
+			this.editorContainer.clear();
+		}
 
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
@@ -3018,7 +3599,7 @@ export class InteractiveMode {
 			this.editor = this.defaultEditor;
 		}
 
-		this.editorContainer.addChild(this.editor as Component);
+		if (!dialogOpen) this.editorContainer.addChild(this.editor as Component);
 		if (this.activeStatusIndicator) {
 			this.statusContainer.clear();
 			this.activeWorkingIndicatorEmbedded = this.setEditorWorkingStatusIndicator(this.activeStatusIndicator);
@@ -3026,7 +3607,7 @@ export class InteractiveMode {
 				this.statusContainer.addChild(this.activeStatusIndicator);
 			}
 		}
-		this.ui.setFocus(this.editor as Component);
+		if (!dialogOpen) this.ui.setFocus(this.editor as Component);
 		this.ui.requestRender();
 	}
 
@@ -3034,6 +3615,7 @@ export class InteractiveMode {
 	 * Show a notification for extensions.
 	 */
 	private showExtensionNotify(message: string, type?: "info" | "warning" | "error"): void {
+		this.remoteControl?.notify(message, type);
 		if (type === "error") {
 			this.showError(message);
 		} else if (type === "warning") {
@@ -3055,36 +3637,53 @@ export class InteractiveMode {
 			overlay?: boolean;
 			overlayOptions?: OverlayOptions | (() => OverlayOptions);
 			onHandle?: (handle: OverlayHandle) => void;
+			blocked?: BlockedStatus;
 		},
 	): Promise<T> {
-		const savedText = this.editor.getText();
+		const savedText = this.editor.getExpandedText?.() ?? this.editor.getText();
 		const isOverlay = options?.overlay ?? false;
 
-		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-			this.editor.setText(savedText);
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		};
-
 		return new Promise((resolve, reject) => {
-			let component: Component & { dispose?(): void };
+			let component: ExtensionDialogComponent | undefined;
 			let overlayHandle: OverlayHandle | undefined;
+			// An overlay stays blocked until its interaction ends, also while setHidden() hides it.
+			const overlayStatusSource =
+				isOverlay && options?.blocked ? `extension-overlay:${this.nextBlockingOverlayId++}` : undefined;
 			let closed = false;
 
-			const close = (result: T) => {
-				if (closed) return;
-				closed = true;
-				// Remove this overlay, not the topmost one: another overlay may have opened above it.
-				if (isOverlay) overlayHandle?.hide();
-				else restoreEditor();
-				// Note: both branches above already call requestRender
-				resolve(result);
+			const restoreEditor = () => {
+				if (component) this.removeExtensionDialog(component);
+				this.editor.setText(savedText);
+				this.ui.requestRender();
+			};
+
+			const disposeComponent = () => {
 				try {
 					component?.dispose?.();
 				} catch {
 					/* ignore dispose errors */
+				}
+			};
+
+			// Shared by done() and resetExtensionUI(). Removing the map entry first makes a second call a no-op.
+			const removeOverlay = () => {
+				if (!overlayHandle || !this.extensionOverlays.delete(overlayHandle)) return;
+				// Remove this overlay, not the topmost one: another overlay may have opened above it.
+				overlayHandle.hide();
+				if (overlayStatusSource) this.programStatus.setBlocked(overlayStatusSource, undefined);
+				disposeComponent();
+			};
+
+			const close = (result: T) => {
+				if (closed) return;
+				closed = true;
+				if (isOverlay) {
+					removeOverlay();
+					resolve(result);
+				} else {
+					restoreEditor();
+					resolve(result);
+					disposeComponent();
 				}
 			};
 
@@ -3103,18 +3702,16 @@ export class InteractiveMode {
 								return opts;
 							}
 							// Fallback: use component's width property if available
-							const w = (component as { width?: number }).width;
+							const w = (c as { width?: number }).width;
 							return w ? { width: w } : undefined;
 						};
-						overlayHandle = this.ui.showOverlay(component, resolveOptions());
+						overlayHandle = this.ui.showOverlay(c, resolveOptions());
+						this.extensionOverlays.set(overlayHandle, removeOverlay);
+						if (overlayStatusSource) this.programStatus.setBlocked(overlayStatusSource, options?.blocked);
 						// Expose handle to caller for visibility control
 						options?.onHandle?.(overlayHandle);
 					} else {
-						this.disposeActiveSelector();
-						this.editorContainer.clear();
-						this.editorContainer.addChild(component);
-						this.ui.setFocus(component);
-						this.ui.requestRender();
+						this.pushExtensionDialog(c, options?.blocked);
 					}
 				})
 				.catch((err) => {
@@ -3209,6 +3806,11 @@ export class InteractiveMode {
 			if (wasBashMode !== this.isBashMode) {
 				this.updateEditorBorderColor();
 			}
+			if (this.connectionWarmer && !this.session.isStreaming && !this.session.isCompacting) {
+				const model = this.session.model;
+				const baseUrl = model && this.session.modelRuntime.lastRequestBaseUrl(model);
+				this.connectionWarmer.onTyping(text, model, baseUrl);
+			}
 		};
 
 		// Handle clipboard paste (triggered on Ctrl+V). Copied files use their original paths,
@@ -3253,13 +3855,7 @@ export class InteractiveMode {
 
 			const image = await readClipboardImage();
 			if (image) {
-				const tmpDir = os.tmpdir();
-				const ext = extensionForImageMimeType(image.mimeType) ?? "png";
-				const fileName = `pi-clipboard-${crypto.randomUUID()}.${ext}`;
-				const filePath = path.join(tmpDir, fileName);
-				fs.writeFileSync(filePath, Buffer.from(image.bytes));
-
-				this.editor.insertTextAtCursor?.(filePath);
+				this.editor.insertTextAtCursor?.(writePastedImage(image));
 				this.ui.requestRender();
 				return;
 			}
@@ -3307,6 +3903,12 @@ export class InteractiveMode {
 				this.handleThinkingCommand(searchTerm);
 				return;
 			}
+			if (text === "/theme" || text.startsWith("/theme ")) {
+				const themeName = text.startsWith("/theme ") ? text.slice(7).trim() : undefined;
+				this.editor.setText("");
+				this.handleThemeCommand(themeName);
+				return;
+			}
 			if (text === "/export" || text.startsWith("/export ")) {
 				await this.handleExportCommand(text);
 				this.editor.setText("");
@@ -3320,6 +3922,11 @@ export class InteractiveMode {
 			if (text === "/share") {
 				await this.handleShareCommand();
 				this.editor.setText("");
+				return;
+			}
+			if (text === "/remote-control" || text.startsWith("/remote-control ")) {
+				this.editor.setText("");
+				await this.handleRemoteControlCommand(text.slice("/remote-control".length));
 				return;
 			}
 			if (text === "/bug" || text.startsWith("/bug ")) {
@@ -3432,7 +4039,9 @@ export class InteractiveMode {
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
 					if (this.session.isBashRunning) {
-						this.showWarning("A bash command is already running. Press Esc to cancel it first.");
+						this.showWarning(
+							`A bash command is already running. Press ${keyText("app.interrupt")} to cancel it first.`,
+						);
 						this.editor.setText(text);
 						return;
 					}
@@ -3481,23 +4090,33 @@ export class InteractiveMode {
 	}
 
 	private subscribeToAgent(): void {
-		this.unsubscribe = this.session.subscribe(async (event) => {
-			await this.handleEvent(event);
+		// The session does not wait for its listeners. An event that arrives before init() is handled once init() finished;
+		// the others are handled at once, in the order they are emitted, with no promise per event (message_update is one
+		// per streamed chunk).
+		this.unsubscribe = this.session.subscribe((event) => {
+			try {
+				if (this.isInitialized) void this.handleEvent(event);
+				else void this.init().then(() => this.handleEvent(event));
+			} catch (error) {
+				// (As from the async listener this was: a failure is an unhandled rejection, not thrown into the session.)
+				void Promise.reject(error);
+			}
 		});
 	}
 
-	private async handleEvent(event: AgentSessionEvent): Promise<void> {
-		if (!this.isInitialized) {
-			await this.init();
-		}
-
+	/** Shows a session event. Synchronous; returns a promise only for the work agent_settled waits for. */
+	private handleEvent(event: AgentSessionEvent): Promise<void> | undefined {
 		this.footer.invalidate();
 		this.programStatus.handleEvent(event);
+		if (isModelActivity(event)) this.connectionWarmer?.markActivity();
+		// The session file, and with it the resume command, appears when the first prompt is written, which
+		// happens after its message_end reaches listeners. The reply's message_start or the run's end sees it.
+		if (event.type === "message_start" || event.type === "agent_settled") this.programResume?.reportIfNone();
 
 		switch (event.type) {
 			case "agent_start":
 				this.idleCollector?.cancel();
-				this.pendingTools.clear();
+				this.clearPendingTools();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
 				if (this.retryEscapeHandler) {
@@ -3530,8 +4149,9 @@ export class InteractiveMode {
 				if (event.entry.type === "custom") {
 					this.addCustomEntryToChat(event.entry);
 					this.ui.requestRender();
-				} else if (event.entry.type === "usage" && event.entry.kind === "cache_warm") {
-					this.addCacheWarmingUsage(event.entry);
+				} else if (event.entry.type === "usage") {
+					// Every usage entry changes the footer's totals; only cache warming has a transcript notice.
+					if (event.entry.kind === "cache_warm") this.addCacheWarmingUsage(event.entry);
 					this.ui.requestRender();
 				} else if (event.entry.type === "custom_message" && event.entry.display) {
 					this.addMessageToChat(
@@ -3547,7 +4167,7 @@ export class InteractiveMode {
 				} else if (event.entry.type === "compaction") {
 					const entries = this.sessionManager.buildContextEntries();
 					if (entries[0]?.id !== event.entry.id) break;
-					this.chatContainer.clear();
+					clearTranscriptForRebuild(this.renderer, this.chatContainer);
 					const branch = this.sessionManager.getBranch();
 					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
 					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
@@ -3626,6 +4246,7 @@ export class InteractiveMode {
 										showImages: this.settingsManager.getShowImages(),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
 										outputPad: this.outputPad,
+										compactable: this.toolRowsCompactable(content.name),
 									},
 									this.getRegisteredToolDefinition(content.name),
 									this.ui,
@@ -3637,11 +4258,13 @@ export class InteractiveMode {
 								changed = true;
 							} else {
 								const component = this.pendingTools.get(content.id);
-								if (component?.updateArgs(content.arguments)) changed = true;
+								// (It requests a render itself when the arguments changed.)
+								component?.updateArgs(content.arguments);
 							}
 						}
 					}
-					if (changed) this.ui.requestRender();
+					// Use the current renderer directly on this per-chunk path to avoid a proxy wrapper per request.
+					if (changed) this.renderer.requestRender();
 				}
 				break;
 
@@ -3670,7 +4293,7 @@ export class InteractiveMode {
 								isError: true,
 							});
 						}
-						this.pendingTools.clear();
+						this.clearPendingTools();
 						this.maybeSuggestBugReport(this.streamingMessage);
 					} else {
 						// Args are now complete - trigger diff computation for edit tools
@@ -3684,7 +4307,12 @@ export class InteractiveMode {
 					this.streamingMessage = undefined;
 					this.footer.invalidate();
 				}
-				this.ui.requestRender();
+				// An answer without tool calls ends the turn: its last text is drawn at once, not after the frame cap.
+				if (event.message.role === "assistant" && !event.message.content.some((c) => c.type === "toolCall")) {
+					requestTurnEndRender(this.ui);
+				} else {
+					this.ui.requestRender();
+				}
 				break;
 
 			case "bash_execution_update":
@@ -3704,6 +4332,7 @@ export class InteractiveMode {
 							showImages: this.settingsManager.getShowImages(),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 							outputPad: this.outputPad,
+							compactable: this.toolRowsCompactable(event.toolName),
 						},
 						this.getRegisteredToolDefinition(event.toolName),
 						this.ui,
@@ -3731,7 +4360,14 @@ export class InteractiveMode {
 				if (event.isError) this.maybeShowInstallChangeWarning();
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
-					component.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
+					// Only what the component draws: the result's structuredContent can hold up to 1 MiB of bash output
+					// (2 MiB as a JavaScript string), which the component would keep for the rest of the session.
+					component.updateResult({
+						content: event.result.content,
+						details: event.result.details,
+						isError: event.isError,
+						durationMs: event.durationMs,
+					});
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
 				}
@@ -3748,15 +4384,18 @@ export class InteractiveMode {
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
 				}
-				this.pendingTools.clear();
+				this.clearPendingTools();
 
-				this.ui.requestRender();
+				requestTurnEndRender(this.ui);
 				this.idleCollector?.schedule();
+				this.scheduleTranscriptCompaction();
 				break;
 
 			case "agent_settled":
-				await this.checkShutdownRequested();
-				break;
+				// The session records deferred user bash results when the run settles; show them there too.
+				this.flushPendingBashComponents();
+				this.ui.requestRender();
+				return this.checkShutdownRequested();
 
 			case "compaction_start": {
 				if (this.settingsManager.getShowTerminalProgress()) {
@@ -3798,7 +4437,7 @@ export class InteractiveMode {
 					if (entries[0]?.type !== "compaction") {
 						throw new Error("Completed compaction is missing from the session context");
 					}
-					this.chatContainer.clear();
+					clearTranscriptForRebuild(this.renderer, this.chatContainer);
 					// The latest compaction is prepended for model context; append it below at its chronological position.
 					this.renderSessionEntries(entries.slice(1));
 					this.addMessageToChat(
@@ -3890,6 +4529,7 @@ export class InteractiveMode {
 				break;
 			}
 		}
+		return undefined;
 	}
 
 	/** Extract text content from a user message */
@@ -3923,9 +4563,8 @@ export class InteractiveMode {
 	 * we update the previous status line instead of appending new ones to avoid log spam.
 	 */
 	private showStatus(message: string): void {
-		const children = this.chatContainer.children;
-		const last = children.length > 0 ? children[children.length - 1] : undefined;
-		const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
+		const last = this.chatContainer.childFromEnd(0);
+		const secondLast = this.chatContainer.childFromEnd(1);
 
 		if (last && secondLast && last === this.lastStatusText && secondLast === this.lastStatusSpacer) {
 			this.lastStatusMessage = message;
@@ -3955,72 +4594,84 @@ export class InteractiveMode {
 			return;
 		}
 
-		if (this.streamingComponent) {
-			const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
-			if (streamingIndex >= 0) {
-				this.chatContainer.children.splice(streamingIndex, 0, component);
-				return;
-			}
-		}
+		if (this.streamingComponent && this.chatContainer.insertBeforeChild(this.streamingComponent, component)) return;
 
 		this.chatContainer.addChild(component);
 	}
 
-	private addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }): void {
+	private addMessageToChat(
+		message: AgentMessage,
+		options?: {
+			populateHistory?: boolean;
+			messageId?: string;
+			timestamp?: string;
+			defer?: boolean;
+			markdownTransformers?: readonly MarkdownTransformer[];
+		},
+	): void {
+		const addRow = (create: () => Component, defer = options?.defer) => {
+			if (defer) this.chatContainer.addDeferredChild(create);
+			else this.chatContainer.addChild(create());
+		};
 		switch (message.role) {
 			case "bashExecution": {
-				const component = new BashExecutionComponent(
-					message.command,
-					this.ui,
-					message.excludeFromContext,
-					this.outputPad,
-				);
-				if (message.output) {
-					component.appendOutput(message.output);
-				}
-				component.setComplete(
-					message.exitCode,
-					message.cancelled,
-					message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
-					message.fullOutputPath,
-				);
-				this.chatContainer.addChild(component);
+				addRow(() => {
+					const component = new BashExecutionComponent(
+						message.command,
+						this.ui,
+						message.excludeFromContext,
+						this.outputPad,
+					);
+					if (message.output) component.appendOutput(message.output);
+					component.setComplete(
+						message.exitCode,
+						message.cancelled,
+						message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
+						message.fullOutputPath,
+						message.fullOutputError,
+					);
+					component.setExpanded(this.toolOutputExpanded);
+					return component;
+				});
 				break;
 			}
 			case "custom": {
 				if (message.display) {
 					const renderer = this.session.extensionRunner.getMessageRenderer(message.customType);
-					const component = new CustomMessageComponent(
-						message,
-						renderer,
-						this.getMarkdownThemeWithSettings(),
-						this.outputPad,
-					);
-					component.setExpanded(this.toolOutputExpanded);
-					this.chatContainer.addChild(component);
+					addRow(() => {
+						const component = new CustomMessageComponent(
+							message,
+							renderer,
+							this.getMarkdownThemeWithSettings(),
+							this.outputPad,
+							options?.markdownTransformers ?? this.getMarkdownTransformers(),
+							options?.messageId,
+							options?.timestamp,
+						);
+						component.setExpanded(this.toolOutputExpanded);
+						return component;
+					}, options?.defer && !renderer);
 				}
 				break;
 			}
-			case "compactionSummary": {
-				this.chatContainer.addChild(new Spacer(1));
-				const component = new CompactionSummaryMessageComponent(
-					message,
-					this.getMarkdownThemeWithSettings(),
-					this.outputPad,
-				);
-				component.setExpanded(this.toolOutputExpanded);
-				this.chatContainer.addChild(component);
-				break;
-			}
+			case "compactionSummary":
 			case "branchSummary": {
-				this.chatContainer.addChild(new Spacer(1));
-				const component = new BranchSummaryMessageComponent(
-					message,
-					this.getMarkdownThemeWithSettings(),
-					this.outputPad,
-				);
-				component.setExpanded(this.toolOutputExpanded);
-				this.chatContainer.addChild(component);
+				addRow(createTranscriptSpacer);
+				addRow(() => {
+					const style = [
+						this.getMarkdownThemeWithSettings(),
+						this.outputPad,
+						options?.markdownTransformers ?? this.getMarkdownTransformers(),
+						options?.messageId,
+						options?.timestamp,
+					] as const;
+					const component =
+						message.role === "compactionSummary"
+							? new CompactionSummaryMessageComponent(message, ...style)
+							: new BranchSummaryMessageComponent(message, ...style);
+					component.setExpanded(this.toolOutputExpanded);
+					return component;
+				});
 				break;
 			}
 			case "system":
@@ -4028,38 +4679,39 @@ export class InteractiveMode {
 			case "user": {
 				const textContent = this.getUserMessageText(message);
 				if (textContent) {
-					if (this.chatContainer.children.length > 0) {
-						this.chatContainer.addChild(new Spacer(1));
-					}
+					if (this.chatContainer.childCount > 0) addRow(createTranscriptSpacer);
+					const addUserText = (text: string) =>
+						addRow(
+							() =>
+								new UserMessageComponent(
+									text,
+									this.getMarkdownThemeWithSettings(),
+									this.outputPad,
+									options?.markdownTransformers ?? this.getMarkdownTransformers(),
+									options?.messageId,
+									options?.timestamp,
+								),
+						);
 					const skillBlock = parseSkillBlock(textContent);
 					if (skillBlock) {
-						// Render skill block (collapsible)
-						const component = new SkillInvocationMessageComponent(
-							skillBlock,
-							this.getMarkdownThemeWithSettings(),
-							this.outputPad,
-						);
-						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
-						// Render user message separately if present
-						if (skillBlock.userMessage) {
-							this.chatContainer.addChild(new Spacer(1));
-							const userComponent = new UserMessageComponent(
-								skillBlock.userMessage,
+						addRow(() => {
+							const component = new SkillInvocationMessageComponent(
+								skillBlock,
 								this.getMarkdownThemeWithSettings(),
 								this.outputPad,
-								this.getMarkdownTransformers(),
+								options?.markdownTransformers ?? this.getMarkdownTransformers(),
+								options?.messageId,
+								options?.timestamp,
 							);
-							this.chatContainer.addChild(userComponent);
+							component.setExpanded(this.toolOutputExpanded);
+							return component;
+						});
+						if (skillBlock.userMessage) {
+							addRow(createTranscriptSpacer);
+							addUserText(skillBlock.userMessage);
 						}
 					} else {
-						const userComponent = new UserMessageComponent(
-							textContent,
-							this.getMarkdownThemeWithSettings(),
-							this.outputPad,
-							this.getMarkdownTransformers(),
-						);
-						this.chatContainer.addChild(userComponent);
+						addUserText(textContent);
 					}
 					if (options?.populateHistory) {
 						this.editor.addToHistory?.(textContent);
@@ -4068,15 +4720,19 @@ export class InteractiveMode {
 				break;
 			}
 			case "assistant": {
-				const assistantComponent = new AssistantMessageComponent(
-					message,
-					this.hideThinkingBlock,
-					this.getMarkdownThemeWithSettings(),
-					this.hiddenThinkingLabel,
-					this.outputPad,
-					this.getMarkdownTransformers(),
+				addRow(
+					() =>
+						new AssistantMessageComponent(
+							message,
+							this.hideThinkingBlock,
+							this.getMarkdownThemeWithSettings(),
+							this.hiddenThinkingLabel,
+							this.outputPad,
+							options?.markdownTransformers ?? this.getMarkdownTransformers(),
+							options?.messageId,
+							options?.timestamp,
+						),
 				);
-				this.chatContainer.addChild(assistantComponent);
 				break;
 			}
 			case "toolResult": {
@@ -4091,14 +4747,50 @@ export class InteractiveMode {
 
 	private renderSessionItems(
 		items: readonly RenderSessionItem[],
+		messageMeta?: Map<AgentMessage, { id: string; timestamp: string }>,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
-		this.pendingTools.clear();
+		this.clearPendingTools();
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
+		const fullscreen = this.renderer?.mode === "fullscreen";
+		// Extensions can run stateful code while constructing a row. Preserve that construction order.
+		const extensions = fullscreen ? this.session.resourceLoader.getExtensions().extensions : [];
+		const registrations = extensions.map((extension) => extension.markdownTransformer);
+		let markdownTransformers: readonly MarkdownTransformer[] | undefined;
+		const transformed = new Set<MarkdownMessageType>();
+		// A custom renderer can replace its extension's registration synchronously. Keep each deferred row's
+		// snapshot, and re-read only when a later row sees a different registration.
+		const refreshMarkdownTransformers = () => {
+			if (markdownTransformers && extensions.every((ext, i) => ext.markdownTransformer === registrations[i])) return;
+			markdownTransformers = this.getMarkdownTransformers();
+			transformed.clear();
+			for (const [index, extension] of extensions.entries()) {
+				const registration = extension.markdownTransformer;
+				registrations[index] = registration;
+				for (const surface of registration?.messageTypes ?? []) transformed.add(surface);
+			}
+		};
+		const results = fullscreen ? restoredToolResults(items) : undefined;
+		const builtinRenderers = new Map<string, ToolRenderers | undefined>();
+		// (By tool name, for this transcript: a resumed session has a row per call.)
+		const compactableRows = new Map<string, boolean>();
+		const rowsCompactable = (toolName: string, hasResolvers: boolean) => {
+			let compactable = compactableRows.get(toolName);
+			// Extension callbacks may also have registered a new tool definition under the same name.
+			if (compactable === undefined || (extensions.length > 0 && !hasResolvers)) {
+				compactable = this.toolRowsCompactable(toolName);
+				compactableRows.set(toolName, compactable);
+			}
+			return compactable && !hasResolvers;
+		};
 		// Cache misses are not persisted, unlike successful cache-warming usage.
 		// Re-derive them and inject them after the assistant messages that paid for them.
-		const cacheMisses = this.settingsManager.getShowCacheMissNotices()
-			? collectCacheMisses(this.sessionManager.getEntries(), this.session.modelRuntime)
+		const cacheMisses = this.settingsManager.getNotices().cacheMisses
+			? collectCacheMisses(
+					this.sessionManager.getEntries(),
+					this.session.modelRuntime,
+					messageMeta ? (message) => messageMeta.has(message) : undefined,
+				)
 			: new Map<AssistantMessage, CacheMiss>();
 
 		if (options.updateFooter) {
@@ -4121,43 +4813,70 @@ export class InteractiveMode {
 			}
 
 			const message = item;
+			if (fullscreen && message.role !== "toolResult") refreshMarkdownTransformers();
 			// Assistant messages need special handling for tool calls
 			if (message.role === "assistant") {
-				this.addMessageToChat(message);
+				const meta = messageMeta?.get(message);
+				const defer = fullscreen && !transformed.has("assistant") && !transformed.has("assistant-thinking");
+				this.addMessageToChat(message, {
+					defer,
+					markdownTransformers: defer ? markdownTransformers : undefined,
+					messageId: meta?.id,
+					timestamp: meta?.timestamp,
+				});
 				// Render tool call components
 				for (const content of message.content) {
 					if (content.type === "toolCall") {
-						const component = new ToolExecutionComponent(
-							content.name,
-							content.id,
-							content.arguments,
-							{
-								showImages: this.settingsManager.getShowImages(),
-								imageWidthCells: this.settingsManager.getImageWidthCells(),
-								outputPad: this.outputPad,
-							},
-							this.getRegisteredToolDefinition(content.name),
-							this.ui,
-							this.sessionManager.getCwd(),
-						);
-						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
-
-						if (message.stopReason === "aborted" || message.stopReason === "error") {
-							let errorMessage: string;
-							if (message.stopReason === "aborted") {
-								const retryAttempt = this.session.retryAttempt;
-								errorMessage =
-									retryAttempt > 0
-										? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
-										: "Operation aborted";
-							} else {
-								errorMessage = message.errorMessage || "Error";
+						const hasResolvers = extensions.some((extension) => extension.toolRenderers?.length);
+						const compactable = rowsCompactable(content.name, hasResolvers);
+						const cwd = this.sessionManager.getCwd();
+						const create = (definition: ToolRenderers | undefined) => {
+							const component = new ToolExecutionComponent(
+								content.name,
+								content.id,
+								content.arguments,
+								{
+									showImages: this.settingsManager.getShowImages(),
+									imageWidthCells: this.settingsManager.getImageWidthCells(),
+									outputPad: this.outputPad,
+									compactable,
+								},
+								definition,
+								this.ui,
+								cwd,
+							);
+							component.setExpanded(this.toolOutputExpanded);
+							return component;
+						};
+						const error = restoredToolError(message, this.session.retryAttempt);
+						const result = error ?? results?.get(content);
+						// A restored edit/write has no streamed preview to preserve. Live edit/write rows remain
+						// noncompactable. All extension-rendered and unresolved calls retain their component.
+						if (
+							results &&
+							result &&
+							!hasResolvers &&
+							(compactable ||
+								((content.name === "edit" || content.name === "write") &&
+									this.session.getToolSourceInfo(content.name)?.source === "builtin"))
+						) {
+							// Keep the renderers selected during restore even if tools are registered later.
+							if (extensions.length > 0 || !builtinRenderers.has(content.name)) {
+								builtinRenderers.set(content.name, this.getRegisteredToolDefinition(content.name));
 							}
-							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
-						} else {
-							renderedPendingTools.set(content.id, component);
+							const definition = builtinRenderers.get(content.name);
+							this.chatContainer.addDeferredChild(() => {
+								const component = create(definition);
+								component.updateResult(result);
+								return component;
+							});
+							if (!error) renderedPendingTools.delete(content.id);
+							continue;
 						}
+						const component = create(this.getRegisteredToolDefinition(content.name));
+						this.chatContainer.addChild(component);
+						if (error) component.updateResult(error);
+						else renderedPendingTools.set(content.id, component);
 					}
 				}
 				if (message.stopReason !== "aborted" && message.stopReason !== "error") {
@@ -4173,7 +4892,19 @@ export class InteractiveMode {
 				}
 			} else {
 				// All other messages use standard rendering
-				this.addMessageToChat(message, options);
+				const meta = messageMeta?.get(message);
+				const usesExtensionMarkdown =
+					(message.role === "user" && (transformed.has("user") || transformed.has("custom"))) ||
+					(message.role === "custom" && transformed.has("custom")) ||
+					((message.role === "branchSummary" || message.role === "compactionSummary") &&
+						transformed.has("summary"));
+				this.addMessageToChat(message, {
+					...options,
+					defer: fullscreen && !usesExtensionMarkdown,
+					markdownTransformers: usesExtensionMarkdown ? undefined : markdownTransformers,
+					messageId: meta?.id,
+					timestamp: meta?.timestamp,
+				});
 			}
 		}
 
@@ -4195,24 +4926,37 @@ export class InteractiveMode {
 	): void {
 		// Selection coordinates point into the transcript being replaced (#9311).
 		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
+		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string }>();
 		const items = entries.flatMap((entry): RenderSessionItem[] => {
 			if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
 				return [entry];
 			}
 			const messages = sessionEntryToContextMessages(entry);
+			for (const msg of messages) {
+				messageMeta.set(msg, { id: entry.id, timestamp: entry.timestamp });
+			}
 			if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {
 				return [...messages, { type: "compaction_cost", kind: entry.type, usage: entry.usage }];
 			}
 			return messages;
 		});
-		this.renderSessionItems(items, options);
+		this.renderSessionItems(items, messageMeta, options);
 	}
 
 	private addCacheWarmingUsage(entry: UsageEntry): void {
-		if (!this.settingsManager.getShowCacheMissNotices()) return;
+		if (!this.settingsManager.getNotices().cacheWarming) return;
+		// Back-to-back warms collapse into one line with the cumulative cost.
+		const previous = this.cacheWarmingNotice;
+		if (previous && this.chatContainer.childFromEnd(0) === previous.component && previous.note === entry.note) {
+			previous.total.cost += entry.usage.cost.total;
+			previous.component.invalidate();
+			return;
+		}
+		const total = { cost: entry.usage.cost.total };
+		const component = new ThemedText(() => theme.fg("dim", formatCacheWarmingUsage(total.cost, entry.note)), 1, 0);
+		this.cacheWarmingNotice = { component, total, note: entry.note };
 		this.chatContainer.addChild(new Spacer(1));
-		const usage = formatCacheWarmingUsage(entry);
-		this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", usage), 1, 0));
+		this.chatContainer.addChild(component);
 	}
 
 	/**
@@ -4220,7 +4964,7 @@ export class InteractiveMode {
 	 * from persisted summary usage and is not stored as a separate session entry.
 	 */
 	private addCompactionCostNotice(notice: CompactionCostNotice): void {
-		if (!this.settingsManager.getShowCacheMissNotices()) return;
+		if (!this.settingsManager.getNotices().compactionCosts) return;
 
 		const { usage } = notice;
 		const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
@@ -4232,46 +4976,34 @@ export class InteractiveMode {
 		);
 	}
 
-	private static countDroppedThinkingBlocks(message: AssistantMessage): number {
-		let count = 0;
-		for (const diagnostic of message.diagnostics ?? []) {
-			if (diagnostic.type !== "anthropic_input_transformations") continue;
-			const transformations = diagnostic.details?.transformations;
-			if (!Array.isArray(transformations)) continue;
-			count += transformations.filter(
-				(transformation) =>
-					typeof transformation === "object" &&
-					transformation !== null &&
-					(transformation as Record<string, unknown>).type === "thinking_dropped",
-			).length;
-		}
-		return count;
-	}
-
 	private maybeShowThinkingDropNotice(message: AssistantMessage): void {
-		if (!this.settingsManager.getShowCacheMissNotices()) return;
+		if (!this.settingsManager.getNotices().reasoningDrops) return;
 
-		const droppedCount = InteractiveMode.countDroppedThinkingBlocks(message);
-		if (droppedCount === 0) return;
+		const dropped = getDroppedReasoning(message);
+		if (!dropped) return;
 
-		let previousDroppedCount = 0;
-		// message_end reaches the UI before the current message is persisted,
-		// so the branch's last assistant message is the previous response.
-		const branch = this.sessionManager.getBranch();
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i];
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				previousDroppedCount = InteractiveMode.countDroppedThinkingBlocks(entry.message);
-				break;
-			}
+		// A block is announced once: pi stops replaying a block withheld for good, but one it cannot name, or one
+		// withheld for a reason that can change, is reported again on every later request that replays it (#346).
+		// message_end reaches the UI before the current message is persisted, so the branch holds only earlier responses.
+		const announced = new Set<string>();
+		for (const entry of this.sessionManager.getBranch()) {
+			if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.message.diagnostics) continue;
+			const earlier = getDroppedReasoning(entry.message);
+			if (earlier?.diagnostic !== dropped.diagnostic) continue;
+			for (const block of earlier.blocks) if (block.key !== undefined) announced.add(block.key);
 		}
-		if (droppedCount <= previousDroppedCount) return;
+		const fresh = dropped.blocks.filter((block) => block.key === undefined || !announced.has(block.key));
+		if (fresh.length === 0) return;
 
-		const noun = droppedCount === 1 ? "thinking block" : "thinking blocks";
+		const { provider, noun: nouns } = dropped.diagnostic;
+		const noun = nouns[fresh.length === 1 ? 0 : 1];
+		const reasonSet = new Set<string>();
+		for (const block of fresh) if (block.reason !== undefined) reasonSet.add(block.reason);
+		const reasons = reasonSet.size > 0 ? `: ${[...reasonSet].join(", ")}` : "";
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(
 			new ThemedText(
-				() => theme.fg("warning", `Anthropic dropped ${droppedCount} ${noun} (details in session)`),
+				() => theme.fg("warning", `${provider} dropped ${fresh.length} ${noun}${reasons} (details in session)`),
 				1,
 				0,
 			),
@@ -4284,10 +5016,10 @@ export class InteractiveMode {
 	 * a model switch, or an idle gap past the cache TTL.
 	 */
 	private maybeShowCacheMissNotice(message: AssistantMessage): void {
-		if (!this.settingsManager.getShowCacheMissNotices()) return;
+		if (!this.settingsManager.getNotices().cacheMisses) return;
 
 		// Entries don't contain `message` yet: message_end fires before persistence.
-		const miss = detectCacheMiss(this.sessionManager.getEntries(), message, this.session.modelRuntime);
+		const miss = this.sessionManager.getCacheMiss(message, this.session.modelRuntime);
 		if (miss) this.addCacheMissNotice(miss);
 	}
 
@@ -4328,7 +5060,7 @@ export class InteractiveMode {
 			return;
 		}
 
-		if (this.chatContainer.children.length > 0) {
+		if (this.chatContainer.childCount > 0) {
 			this.chatContainer.addChild(new Spacer(1));
 		}
 		this.chatContainer.addChild(
@@ -4359,7 +5091,7 @@ export class InteractiveMode {
 	}
 
 	private rebuildChatFromMessages(): void {
-		this.chatContainer.clear();
+		clearTranscriptForRebuild(this.renderer, this.chatContainer);
 		this.renderSessionEntries(this.sessionManager.buildContextEntries());
 	}
 
@@ -4388,6 +5120,7 @@ export class InteractiveMode {
 	 * repaint the final frame while the process is exiting.
 	 */
 	private isShuttingDown = false;
+	private terminalLost = false;
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
@@ -4397,17 +5130,20 @@ export class InteractiveMode {
 		// dispatch and re-sends the signal if only its own listeners remain.
 
 		if (options?.fromSignal) {
-			// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
+			// Signal-triggered shutdown (SIGTERM/SIGHUP, SIGBREAK on Windows). Emit extension cleanup
 			// (session_shutdown) BEFORE touching the terminal. Extension teardown
 			// such as removing sockets does not write to the tty, so it must not be
 			// skipped if a later terminal-restore write fails on a dead or stalled
-			// terminal. If the terminal is gone, the restore writes below emit EIO,
-			// which the stdout/stderr error handler turns into emergencyTerminalExit;
-			// the render loop is already idle, so this cannot hot-spin (see #4144).
+			// terminal. If the terminal is gone, dispose() still runs to the end:
+			// the stream error handler only bounds the remaining shutdown with
+			// handleTerminalLost's timeout, and the restore writes fail harmlessly.
+			await this.remoteControl?.stop();
 			await this.runtimeHost.dispose();
 			this.themeController.disableAutoSync();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
+			await flushStdout();
+			killTrackedDetachedChildren();
 			process.exit(0);
 		}
 
@@ -4418,25 +5154,56 @@ export class InteractiveMode {
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
 		this.themeController.disableAutoSync();
 		await this.ui.terminal.drainInput(1000);
+		// The user ended pi, so the terminal must not bring it back. Signal shutdowns above keep the command.
+		this.programResume?.clear();
 
 		this.stop();
+		await this.remoteControl?.stop();
 		await this.runtimeHost.dispose();
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		if (resumeCommand) {
-			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
+			// Own line so the command can be selected with a triple-click (#12237).
+			process.stdout.write(`${chalk.dim("To resume this session:")}\n${resumeCommand}\n`);
 		}
 
+		await flushStdout();
+		// dispose() only starts killing a running `!` command, which on Windows loses the race with
+		// exit. After the last await, so it also catches a shell spawned after the abort.
+		killTrackedDetachedChildren();
 		process.exit(0);
 	}
 
-	private emergencyTerminalExit(): never {
+	/**
+	 * Shut down after the terminal went away (see DEAD_TERMINAL_ERROR_CODES). No output can be shown
+	 * and no input can arrive anymore, so running on would leave a headless process nobody can reach.
+	 * Unix usually sends SIGHUP as well, which starts the signal shutdown; Windows sends no signal when
+	 * the console host exits, so this is its only shutdown path (#12317).
+	 *
+	 * Like the signal shutdown, it settles the session and emits session_shutdown so the aborted turn is
+	 * saved and extensions can stop their work, but it writes nothing to the terminal. The error is
+	 * recorded instead, so the next start can say why pi disappeared; stderr is the same dead terminal.
+	 * A shutdown that is already running (SIGHUP) finishes on its own and records nothing. Either way
+	 * the process exits with 129 (128 + SIGHUP) after at most TERMINAL_LOST_EXIT_TIMEOUT_MS.
+	 */
+	private handleTerminalLost(error: Error): void {
+		if (this.terminalLost) return;
+		this.terminalLost = true;
+		const exit = () => {
+			// dispose() only starts killing a running `!` command (see shutdown()).
+			killTrackedDetachedChildren();
+			process.exit(129);
+		};
+		setTimeout(exit, TERMINAL_LOST_EXIT_TIMEOUT_MS);
+		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
-		this.unregisterSignalHandlers();
+		this.recordCrash("terminal_lost", error);
 		killTrackedDetachedChildren();
-		// The terminal is gone. Do not run normal shutdown because TUI and
-		// extension cleanup can write restore sequences and re-trigger EIO.
-		process.exit(129);
+		// As in shutdown(): remote control (its tunnel included) stops before the runtime is disposed.
+		const remoteStopped = this.remoteControl?.stop().catch(() => {});
+		void Promise.resolve(remoteStopped)
+			.then(() => this.runtimeHost.dispose())
+			.finally(exit);
 	}
 
 	/**
@@ -4446,15 +5213,16 @@ export class InteractiveMode {
 	 * tears down the process while leaving the terminal in raw mode with no
 	 * cursor, requiring `stty sane && reset` to recover.
 	 *
-	 * Unlike emergencyTerminalExit, the terminal is still alive here, so we
+	 * Unlike handleTerminalLost, the terminal is still alive here, so we
 	 * call ui.stop() to restore cooked mode, the cursor, and disable bracketed
 	 * paste / Kitty / modifyOtherKeys sequences.
+	 *
+	 * Terminal errors never get here: they are emitted on the std streams,
+	 * whose error handler takes them. An uncaught EPIPE or EIO comes from
+	 * something else, such as a write to the stdin of an exited child process,
+	 * and is a real crash (#12317).
 	 */
 	private uncaughtCrash(error: Error): never {
-		// A dead terminal is not a pi crash. Do not try to restore it or record it.
-		if (isDeadTerminalError(error)) {
-			this.emergencyTerminalExit();
-		}
 		if (this.isShuttingDown) {
 			process.exit(1);
 		}
@@ -4495,7 +5263,9 @@ export class InteractiveMode {
 		} else {
 			// Windows: Ctrl+Break, and the console window closing (SIGHUP; Windows ends the process a few seconds later).
 			// Without a handler either ends Pi on the spot: the terminal is left on the alternate screen with its input modes
-			// on, and extensions get no session_shutdown.
+			// on, and extensions get no session_shutdown (#12133). A console child calling
+			// GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) on a process that is not a group leader sends it to every process
+			// in the console.
 			signals.push("SIGBREAK", "SIGHUP");
 		}
 
@@ -4503,8 +5273,8 @@ export class InteractiveMode {
 			const handler = () => {
 				// SIGHUP no longer hard-exits: graceful shutdown emits session_shutdown
 				// first, then attempts terminal restore. A genuinely dead terminal
-				// surfaces as an EIO on the restore writes, which the stdout/stderr
-				// error handler converts into emergencyTerminalExit (see #4144, #5080).
+				// surfaces as EIO, which the stream error handler turns into a bounded
+				// wait for this shutdown (see #4144, #5080).
 				killTrackedDetachedChildren();
 				void this.shutdown({ fromSignal: true });
 			};
@@ -4513,10 +5283,8 @@ export class InteractiveMode {
 		}
 
 		const terminalErrorHandler = (error: Error) => {
-			if (isDeadTerminalError(error)) {
-				this.emergencyTerminalExit();
-			}
-			throw error;
+			if (!isDeadTerminalError(error)) throw error;
+			this.handleTerminalLost(error);
 		};
 		// stdin needs the handler too: once the terminal is gone, reads and setRawMode
 		// fail with EIO (orphaned background process group) or ENOTTY (revoked tty).
@@ -4532,6 +5300,8 @@ export class InteractiveMode {
 		const uncaughtExceptionHandler = (error: Error) => this.uncaughtCrash(error);
 		process.prependListener("uncaughtException", uncaughtExceptionHandler);
 		this.signalCleanupHandlers.push(() => process.off("uncaughtException", uncaughtExceptionHandler));
+		// Node raises an unhandled rejection as an uncaught exception; Bun exits without calling the handler above.
+		this.signalCleanupHandlers.push(onUnhandledRejection((error) => this.uncaughtCrash(error)));
 	}
 
 	private unregisterSignalHandlers(): void {
@@ -4562,6 +5332,7 @@ export class InteractiveMode {
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
 			this.ui.start();
+			this.programResume?.reportAgain();
 			this.ui.requestRender(true);
 		});
 
@@ -4666,14 +5437,14 @@ export class InteractiveMode {
 
 	private setToolsExpanded(expanded: boolean): void {
 		if (expanded === this.toolOutputExpanded) return;
-
+		prepareTranscriptReflow(this.renderer);
 		this.toolOutputExpanded = expanded;
 		const activeHeader = this.customHeader ?? this.builtInHeader;
 		if (isExpandable(activeHeader)) {
 			activeHeader.setExpanded(expanded);
 		}
-		for (const container of [this.loadedResourcesContainer, this.chatContainer]) {
-			for (const child of container.children) {
+		for (const container of [this.loadedResourcesContainer, this.chatContainer, this.pendingMessagesContainer]) {
+			for (const child of residentChildren(container)) {
 				if (isExpandable(child)) {
 					child.setExpanded(expanded);
 				}
@@ -4684,7 +5455,7 @@ export class InteractiveMode {
 
 	/** Update rendered assistant messages without rebuilding live tool components. */
 	private updateThinkingBlockVisibility(): void {
-		for (const child of this.chatContainer.children) {
+		for (const child of this.chatContainer.residentChildren) {
 			if (child instanceof AssistantMessageComponent) {
 				child.setHideThinkingBlock(this.hideThinkingBlock);
 			}
@@ -4693,6 +5464,7 @@ export class InteractiveMode {
 	}
 
 	private toggleThinkingBlockVisibility(): void {
+		prepareTranscriptReflow(this.renderer);
 		this.hideThinkingBlock = !this.hideThinkingBlock;
 		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
 		this.updateThinkingBlockVisibility();
@@ -4710,6 +5482,8 @@ export class InteractiveMode {
 			});
 			if (result.status === "complete") {
 				this.editor.setText(result.content);
+			} else {
+				this.showStatus(result.message);
 			}
 		} finally {
 			this.ui.start();
@@ -4738,10 +5512,29 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	/**
+	 * Starts Pi-Bolt's background update when `piBolt.autoUpdate` is on and this installation takes one now (planAutoUpdate),
+	 * after the first frame. Returns whether it started. Its one line comes when it is done; nothing when there is no update.
+	 */
+	private startPiBoltAutoUpdate(): boolean {
+		const plan = planAutoUpdate(this.settingsManager.getPiBoltAutoUpdate());
+		if (plan.kind !== "start") return false;
+		startAutoUpdate(plan.installDir, (line) => {
+			if (!this.isInitialized) return;
+			if (line.kind === "error") this.showWarning(line.text);
+			else {
+				this.chatContainer.addChild(new Spacer(1));
+				this.chatContainer.addChild(new ThemedText(() => theme.fg("success", line.text), 1, 0));
+				this.ui.requestRender();
+			}
+		});
+		return true;
+	}
+
 	showNewVersionNotification(release: LatestPiRelease): void {
 		const updateInstruction = () =>
 			theme.fg("muted", `New ${PIBOLT ? "Pi-Bolt " : ""}version ${release.version} is available. Run `) +
-			theme.fg("accent", `${COMMAND_NAME} update`);
+			theme.fg("accent", PIBOLT ? piBoltUpdateCommand() : `${COMMAND_NAME} update`);
 		const changelogUrl = PIBOLT ? PIBOLT_RELEASES_URL : "https://pi.dev/changelog";
 		const changelogLine = () => {
 			const changelogLink = getCapabilities().hyperlinks
@@ -4759,9 +5552,7 @@ export class InteractiveMode {
 		if (note) {
 			this.chatContainer.addChild(new Spacer(1));
 			this.chatContainer.addChild(
-				new Markdown(note, 1, 0, this.getMarkdownThemeWithSettings(), {
-					color: (text) => theme.fg("muted", text),
-				}),
+				this.createChangelogMarkdown(note, 1, 0, { color: (text) => theme.fg("muted", text) }),
 			);
 			this.chatContainer.addChild(new Spacer(1));
 		}
@@ -4828,6 +5619,10 @@ export class InteractiveMode {
 
 	private updatePendingMessagesDisplay(): void {
 		this.pendingMessagesContainer.clear();
+		// User bash output shown while the agent works lives here until it moves to the chat.
+		for (const component of this.pendingBashComponents) {
+			this.pendingMessagesContainer.addChild(component);
+		}
 		const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
 		if (steeringMessages.length > 0 || followUpMessages.length > 0) {
 			this.pendingMessagesContainer.addChild(new Spacer(1));
@@ -4856,7 +5651,7 @@ export class InteractiveMode {
 			return 0;
 		}
 		const queuedText = allQueued.join("\n\n");
-		const currentText = options?.currentText ?? this.editor.getText();
+		const currentText = options?.currentText ?? this.editor.getExpandedText?.() ?? this.editor.getText();
 		const combinedText = [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
 		this.editor.setText(combinedText);
 		this.updatePendingMessagesDisplay();
@@ -5044,11 +5839,12 @@ export class InteractiveMode {
 					hideThinkingBlock: this.hideThinkingBlock,
 					mermaidRenderingMode: this.settingsManager.getMermaidRenderingMode(),
 					collapseChangelog: this.settingsManager.getCollapseChangelog(),
-					enableInstallTelemetry: this.settingsManager.getEnableInstallTelemetry(),
+					remoteControlEnabled: this.settingsManager.getRemoteControlEnabled(),
+					...(PIBOLT ? { piBoltAutoUpdate: this.settingsManager.getPiBoltAutoUpdate() } : {}),
 					doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
 					treeFilterMode: this.settingsManager.getTreeFilterMode(),
 					showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
-					showCacheMissNotices: this.settingsManager.getShowCacheMissNotices(),
+					shadedCodeBlocks: this.settingsManager.getShadedCodeBlocks(),
 					defaultProjectTrust: this.settingsManager.getDefaultProjectTrust(),
 					editorPaddingX: this.settingsManager.getEditorPaddingX(),
 					outputPad: this.settingsManager.getOutputPad(),
@@ -5062,6 +5858,7 @@ export class InteractiveMode {
 					fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 					fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 					warnings: this.settingsManager.getWarnings(),
+					notices: this.settingsManager.getNotices(),
 				},
 				{
 					onAutoCompactChange: (enabled) => {
@@ -5069,16 +5866,18 @@ export class InteractiveMode {
 						this.footer.setAutoCompactEnabled(enabled);
 					},
 					onShowImagesChange: (enabled) => {
+						prepareTranscriptReflow(this.renderer);
 						this.settingsManager.setShowImages(enabled);
-						for (const child of this.chatContainer.children) {
+						for (const child of this.chatContainer.residentChildren) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setShowImages(enabled);
 							}
 						}
 					},
 					onImageWidthCellsChange: (width) => {
+						prepareTranscriptReflow(this.renderer);
 						this.settingsManager.setImageWidthCells(width);
-						for (const child of this.chatContainer.children) {
+						for (const child of this.chatContainer.residentChildren) {
 							if (child instanceof ToolExecutionComponent) {
 								child.setImageWidthCells(width);
 							}
@@ -5138,29 +5937,41 @@ export class InteractiveMode {
 						}
 					},
 					onThemeChange: (themeSetting) => {
+						prepareTranscriptReflow(this.renderer);
 						this.settingsManager.setTheme(themeSetting);
 						this.themeController.setThemeSetting(themeSetting);
 					},
 					onThemePreview: (themeName) => this.themeController.preview(themeName),
 					onHideThinkingBlockChange: (hidden) => {
+						prepareTranscriptReflow(this.renderer);
 						this.hideThinkingBlock = hidden;
 						this.settingsManager.setHideThinkingBlock(hidden);
 						this.updateThinkingBlockVisibility();
 					},
 					onMermaidRenderingModeChange: (mode) => {
+						prepareTranscriptReflow(this.renderer);
 						this.settingsManager.setMermaidRenderingMode(mode);
 						this.chatContainer.invalidate();
 						this.ui.requestRender();
 					},
-					onShowCacheMissNoticesChange: (shown) => {
-						this.settingsManager.setShowCacheMissNotices(shown);
-						this.rebuildChatFromMessages();
+					onShadedCodeBlocksChange: (shaded) => {
+						prepareTranscriptReflow(this.renderer);
+						this.settingsManager.setShadedCodeBlocks(shaded);
+						setShadedCodeBlocks(shaded);
+						// (Redrawn, not rebuilt: an answer that is streaming keeps its component.)
+						this.ui.invalidate();
+						this.ui.requestRender();
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						this.settingsManager.setCollapseChangelog(collapsed);
 					},
-					onEnableInstallTelemetryChange: (enabled) => {
-						this.settingsManager.setEnableInstallTelemetry(enabled);
+					onPiBoltAutoUpdateChange: (enabled) => {
+						this.settingsManager.setPiBoltAutoUpdate(enabled);
+					},
+					onRemoteControlEnabledChange: (enabled) => {
+						this.settingsManager.setRemoteControlEnabled(enabled);
+						this.stopRemoteControlWhenOff();
+						this.setupAutocompleteProvider();
 					},
 					onQuietStartupChange: (quiet) => {
 						this.settingsManager.setQuietStartup(quiet);
@@ -5186,10 +5997,11 @@ export class InteractiveMode {
 						}
 					},
 					onOutputPadChange: (padding) => {
+						prepareTranscriptReflow(this.renderer);
 						this.settingsManager.setOutputPad(padding);
 						this.outputPad = padding;
 						for (const container of [this.chatContainer, this.pendingMessagesContainer]) {
-							for (const child of container.children) {
+							for (const child of residentChildren(container)) {
 								if ("setOutputPad" in child && typeof child.setOutputPad === "function") {
 									child.setOutputPad(padding);
 								}
@@ -5228,6 +6040,7 @@ export class InteractiveMode {
 						this.settingsManager.setFullscreenExitOutput(output);
 					},
 					onFullscreenScrollbarChange: (mode) => {
+						prepareTranscriptReflow(this.renderer);
 						this.settingsManager.setFullscreenScrollbar(mode);
 						this.applyFullscreenScrollbarSetting();
 					},
@@ -5242,6 +6055,11 @@ export class InteractiveMode {
 					onWarningsChange: (warnings) => {
 						this.settingsManager.setWarnings(warnings);
 					},
+					onNoticeChange: (key, shown) => {
+						this.settingsManager.setNotice(key, shown);
+						// Cache miss, cache warming and compaction notices are derived when the transcript renders.
+						this.rebuildChatFromMessages();
+					},
 					onCancel: () => {
 						done();
 						this.ui.requestRender();
@@ -5249,6 +6067,62 @@ export class InteractiveMode {
 				},
 			);
 			return { component: selector, focus: selector.getSettingsList() };
+		});
+	}
+
+	private handleThemeCommand(themeName?: string): void {
+		if (!themeName) {
+			this.showThemeSelector();
+			return;
+		}
+		const available = getAvailableThemes();
+		if (!available.includes(themeName)) {
+			this.showError(`Unknown theme "${themeName}". Available themes: ${available.join(", ")}.`);
+			return;
+		}
+		this.selectTheme(themeName);
+	}
+
+	private selectTheme(themeName: string): void {
+		this.settingsManager.setTheme(themeName);
+		this.themeController.setThemeSetting(themeName);
+		this.showStatus(`Theme: ${themeName}`);
+	}
+
+	private showThemeSelector(): void {
+		// The theme in use is the one selected: of a light/dark pair, the one the terminal's appearance picked.
+		const current = this.themeController.getActiveThemeName();
+		const restore = this.themeController.previewRestorer();
+		this.showSelector((done) => {
+			// (Set once a theme is chosen or the list is closed: a selector replaced before that, by an extension's dialog
+			// for one, gives back the theme in use instead of leaving the last preview on the screen.)
+			let settled = false;
+			const selector = new ThemeSelectorComponent(
+				current,
+				(themeName) => {
+					settled = true;
+					done();
+					// Enter on the member of a light/dark pair in use keeps the pair setting as it is.
+					if (this.themeController.isPairMemberInUse(themeName)) {
+						restore();
+						return;
+					}
+					this.selectTheme(themeName);
+				},
+				() => {
+					settled = true;
+					done();
+					restore();
+				},
+				(themeName) => this.themeController.preview(themeName),
+			);
+			return {
+				component: selector,
+				focus: selector.getSelectList(),
+				dispose: () => {
+					if (!settled) restore();
+				},
+			};
 		});
 	}
 
@@ -5682,8 +6556,14 @@ export class InteractiveMode {
 				realLeafId,
 				this.ui.terminal.rows,
 				async (entryId) => {
-					// Selecting the current leaf is a no-op (already there)
-					if (entryId === this.sessionManager.getLeafId()) {
+					// Selecting the current leaf is a no-op (already there), unless it is a user or custom message,
+					// which moves the leaf to its parent.
+					const entry = this.sessionManager.getEntry(entryId);
+					if (
+						entryId === this.sessionManager.getLeafId() &&
+						entry &&
+						resolveTreeNavigationTarget(entry).newLeafId === entryId
+					) {
 						done();
 						this.showStatus("Already at this point");
 						return;
@@ -5772,7 +6652,7 @@ export class InteractiveMode {
 						}
 
 						// Update UI
-						this.chatContainer.clear();
+						clearTranscriptForRebuild(this.renderer, this.chatContainer);
 						this.renderInitialMessages();
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
@@ -5821,14 +6701,12 @@ export class InteractiveMode {
 				(onProgress, signal) =>
 					SessionManager.list(
 						this.sessionManager.getCwd(),
-						this.sessionManager.getSessionDir(),
+						this.sessionManager.getCustomSessionDir(),
 						onProgress,
 						signal,
 					),
 				(onProgress, signal) =>
-					this.sessionManager.usesDefaultSessionDir()
-						? SessionManager.listAll(onProgress, signal)
-						: SessionManager.listAll(this.sessionManager.getSessionDir(), onProgress, signal),
+					SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal),
 				async (sessionPath) => {
 					done();
 					await this.handleResumeSession(sessionPath);
@@ -5875,36 +6753,59 @@ export class InteractiveMode {
 			return result;
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
-				const selectedCwd = await this.promptForMissingSessionCwd(error);
-				if (!selectedCwd) {
-					this.showStatus("Resume cancelled");
-					return { cancelled: true };
+				switch (await this.promptForMissingSessionCwd(error)) {
+					case "continue": {
+						const result = await this.runtimeHost.switchSession(sessionPath, {
+							cwdOverride: error.issue.fallbackCwd,
+							withSession: options?.withSession,
+							projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+						});
+						if (!result.cancelled) this.showStatus(`Resumed session in ${error.issue.fallbackCwd}`);
+						return result;
+					}
+					case "fork":
+						return this.switchToForkedSession(sessionPath, error.issue.fallbackCwd, options);
+					case undefined:
+						this.showStatus("Resume cancelled");
+						return { cancelled: true };
 				}
-				const result = await this.runtimeHost.switchSession(sessionPath, {
-					cwdOverride: selectedCwd,
-					withSession: options?.withSession,
-					projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-				});
-				if (result.cancelled) {
-					return result;
-				}
-				this.showStatus("Resumed session in current cwd");
-				return result;
 			}
 			return this.handleFatalRuntimeError("Failed to resume session", error);
 		}
+	}
+
+	/** Fork a session whose stored cwd is gone into `cwd` and switch to the fork, like `--session <id>` from another project (#11060). */
+	private async switchToForkedSession(
+		sourcePath: string,
+		cwd: string,
+		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
+	): Promise<{ cancelled: boolean }> {
+		const fork = SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getCustomSessionDir());
+		const forkPath = fork.getSessionFile()!;
+		const result = await this.runtimeHost.switchSession(forkPath, {
+			withSession: options?.withSession,
+			projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+		});
+		if (result.cancelled) {
+			// An extension vetoed the switch; drop the fork so cancelling leaves no copy behind.
+			fs.rmSync(forkPath, { force: true });
+			return result;
+		}
+		this.showStatus(`Forked into new session ${fork.getSessionId()} in ${cwd}`);
+		return result;
 	}
 
 	private getLoginProviderOptions(authType?: "oauth" | "api_key"): AuthSelectorProvider[] {
 		const options: AuthSelectorProvider[] = [];
 		for (const provider of this.session.modelRuntime.getProviders()) {
 			const authStatus = this.session.modelRuntime.getProviderAuthStatus(provider.id);
-			const status = authStatus.configured
-				? {
-						type: this.session.modelRuntime.isUsingOAuth(provider.id) ? ("oauth" as const) : ("api_key" as const),
-						source: authStatus.label ?? authStatus.source,
-					}
-				: undefined;
+			let status: AuthSelectorStatus | undefined;
+			if (authStatus.configured) {
+				const type = this.session.modelRuntime.isUsingOAuth(provider.id) ? "oauth" : "api_key";
+				status = { kind: "configured", type, source: authStatus.label ?? authStatus.source };
+			} else if (authStatus.source === "stored") {
+				status = { kind: "unresolved" };
+			}
 			const subscription = provider.auth.oauth?.isSubscription === true;
 			if ((!authType || authType === "oauth") && provider.auth.oauth) {
 				options.push({
@@ -5927,35 +6828,23 @@ export class InteractiveMode {
 				});
 			}
 		}
-		return options.sort((a, b) => a.name.localeCompare(b.name));
+		// The sort is stable, so a provider's account option stays above its API key option.
+		return options.sort(compareProviders);
 	}
 
 	private async getLogoutProviderOptions(): Promise<AuthSelectorProvider[]> {
 		return (await this.session.modelRuntime.listCredentials({ signal: AbortSignal.timeout(15_000) }))
-			.map(({ providerId, type }) => {
+			.map(({ providerId, type }): AuthSelectorProvider => {
 				const provider = this.session.modelRuntime.getProvider(providerId);
 				return {
 					id: providerId,
 					name: provider?.name ?? providerId,
 					authType: type,
-					status: { type, source: "stored credential" },
+					status: { kind: "configured", type, source: "stored credential" },
 					subscription: provider?.auth.oauth?.isSubscription === true,
 				};
 			})
-			.sort((a, b) => a.name.localeCompare(b.name));
-	}
-
-	private findLoginProviderOptions(providerRef: string): AuthSelectorProvider[] {
-		const normalizedProviderRef = providerRef.trim().toLowerCase();
-		if (!normalizedProviderRef) {
-			return [];
-		}
-
-		return this.getLoginProviderOptions().filter(
-			(provider) =>
-				provider.id.toLowerCase() === normalizedProviderRef ||
-				provider.name.toLowerCase() === normalizedProviderRef,
-		);
+			.sort(compareProviders);
 	}
 
 	private async handleLoginCommand(providerRef?: string): Promise<void> {
@@ -5964,7 +6853,7 @@ export class InteractiveMode {
 			return;
 		}
 
-		const providerOptions = this.findLoginProviderOptions(providerRef);
+		const providerOptions = findMatchingProviders(this.getLoginProviderOptions(), providerRef);
 		if (providerOptions.length === 1) {
 			await this.startProviderLogin(providerOptions[0]!);
 			return;
@@ -6108,8 +6997,9 @@ export class InteractiveMode {
 					}
 				},
 				initialSearchInput,
+				this.ui,
 			);
-			return { component: selector, focus: selector };
+			return { component: selector, focus: selector, dispose: () => selector.dispose() };
 		});
 	}
 
@@ -6168,8 +7058,10 @@ export class InteractiveMode {
 					done();
 					this.ui.requestRender();
 				},
+				undefined,
+				this.ui,
 			);
-			return { component: selector, focus: selector };
+			return { component: selector, focus: selector, dispose: () => selector.dispose() };
 		});
 	}
 
@@ -6179,25 +7071,34 @@ export class InteractiveMode {
 		authType: "oauth" | "api_key",
 		previousModel: Model<any> | undefined,
 	): Promise<void> {
-		const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
+		const actionLabel =
+			authType === "oauth"
+				? (this.session.modelRuntime.getProvider(providerId)?.auth.oauth?.signedInLabel ??
+					`Logged in to ${providerName}`)
+				: `Saved API key for ${providerName}`;
 
 		const session = this.session;
+		// Matches LLAMA_PROVIDER_ID from extensions/llama/provider.ts; kept inline to avoid coupling interactive mode to the built-in extension.
+		const isLlamaCpp = providerId === "llama.cpp";
 		// Dynamic catalogs may be empty until the first authenticated network refresh.
 		const deferSelection =
 			isUnknownModel(previousModel) &&
-			hasDefaultModelProvider(providerId) &&
-			!session.modelRuntime
-				.getAvailableSnapshot()
-				.some((model) => model.provider === providerId && model.id === defaultModelPerProvider[providerId]);
+			(isLlamaCpp ||
+				(hasDefaultModelProvider(providerId) &&
+					!session.modelRuntime
+						.getAvailableSnapshot()
+						.some((model) => model.provider === providerId && model.id === defaultModelPerProvider[providerId])));
 		const finishAuthentication = async () => {
 			let selectedModel: Model<any> | undefined;
+			let selectionStatus: string | undefined;
 			let selectionError: string | undefined;
 			if (isUnknownModel(previousModel)) {
 				const availableModels = this.session.modelRuntime.getAvailableSnapshot();
 				const providerModels = availableModels.filter((model) => model.provider === providerId);
-				// Matches LLAMA_PROVIDER_ID from extensions/llama/provider.ts; kept inline to avoid coupling interactive mode to the built-in extension.
-				if (providerId === "llama.cpp") {
-					selectionError = llamaCppPostLoginGuidance(actionLabel, providerModels.length);
+				if (isLlamaCpp) {
+					const guidance = llamaCppPostLoginGuidance(actionLabel, providerModels.length);
+					selectionStatus = guidance.status;
+					selectionError = guidance.error;
 				} else if (!hasDefaultModelProvider(providerId)) {
 					selectionError = `${actionLabel}, but no default model is configured for provider "${providerId}". Use /model to select a model.`;
 				} else if (providerModels.length === 0) {
@@ -6228,6 +7129,9 @@ export class InteractiveMode {
 			if (selectedModel) {
 				this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. Credentials saved to ${getAuthPath()}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(selectedModel);
+			} else if (selectionStatus) {
+				this.showStatus(`${selectionStatus} Credentials saved to ${getAuthPath()}`);
+				void this.maybeWarnAboutAnthropicSubscriptionAuth();
 			} else {
 				this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}`);
 				if (selectionError) {
@@ -6447,7 +7351,15 @@ export class InteractiveMode {
 
 	private async showLoginDialog(providerId: string, providerName: string, onBack?: () => void): Promise<void> {
 		const previousModel = this.session.model;
-		const dialog = new LoginDialogComponent(this.ui, providerId, (_success, _message) => {}, providerName);
+		// A provider's own sign-in wording (e.g. "Sign in with ChatGPT") replaces the generic "Login to <provider>".
+		const loginLabel = this.session.modelRuntime.getProvider(providerId)?.auth.oauth?.loginLabel;
+		const dialog = new LoginDialogComponent(
+			this.ui,
+			providerId,
+			(_success, _message) => {},
+			providerName,
+			loginLabel,
+		);
 		this.editorContainer.clear();
 		this.editorContainer.addChild(dialog);
 		this.ui.setFocus(dialog);
@@ -6485,26 +7397,9 @@ export class InteractiveMode {
 	 * when missing. Nothing is asked when a global server already uses this login.
 	 */
 	private offerRadiusMcpServer(providerId: string, providerName: string): void {
-		const mcpPath = path.join(getAgentDir(), "mcp.json");
-		const normalizeUrl = (url: string) => url.replace(/\/+$/u, "");
-		const { servers } = loadMcpConfig({
-			agentDir: getAgentDir(),
-			cwd: this.sessionManager.getCwd(),
-			projectTrusted: false,
-		});
-		const existing = servers.find(
-			(server) => "url" in server.config && normalizeUrl(server.config.url) === normalizeUrl(RADIUS_MCP_URL),
-		);
-		if (existing && "url" in existing.config && existing.config.auth?.provider === providerId) return;
-
-		let name = existing?.name ?? "radius";
-		if (!existing && servers.some((server) => server.name === name)) name = "radius-mcp";
-		const config: McpHttpServerConfig =
-			existing && "url" in existing.config
-				? { ...existing.config, auth: { provider: providerId } }
-				: { url: RADIUS_MCP_URL, auth: { provider: providerId } };
-		// `auth` replaces the MCP OAuth sign-in.
-		delete config.oauth;
+		const plan = planRadiusMcpServer(providerId, getAgentDir(), this.sessionManager.getCwd());
+		if (!plan) return;
+		const { mcpPath, name, config } = plan;
 
 		this.showSelector((done) => {
 			const selector = new ExtensionSelectorComponent(
@@ -6585,12 +7480,13 @@ export class InteractiveMode {
 			}
 			this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 			this.outputPad = this.settingsManager.getOutputPad();
+			setShadedCodeBlocks(this.settingsManager.getShadedCodeBlocks());
 			this.rebuildChatFromMessages();
 			chatRestoredBeforeSessionStart = true;
 		};
 
 		try {
-			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
+			await this.runtimeHost.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
 			restoreChatBeforeSessionStart();
 			this.keybindings.reload();
 			const activeHeader = this.customHeader ?? this.builtInHeader;
@@ -6610,7 +7506,12 @@ export class InteractiveMode {
 			const savedImplicitProjectTrust = this.maybeSaveImplicitProjectTrustAfterReload();
 			const modelsJsonError = this.session.modelRuntime.getError();
 			if (modelsJsonError) {
-				this.showError(`models.json error: ${modelsJsonError}`);
+				this.showWarning(`models.json error: ${modelsJsonError}`);
+			}
+			this.showRuntimeDiagnostics(this.runtimeHost.takeUnreportedDiagnostics());
+			const keybindingsError = this.keybindings.getLoadError();
+			if (keybindingsError) {
+				this.showWarning(keybindingsError);
 			}
 			this.showStatus(
 				savedImplicitProjectTrust
@@ -6697,18 +7598,21 @@ export class InteractiveMode {
 			this.showStatus(`Session imported from: ${inputPath}`);
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
-				const selectedCwd = await this.promptForMissingSessionCwd(error);
-				if (!selectedCwd) {
-					this.showStatus("Import cancelled");
-					return;
+				switch (await this.promptForMissingSessionCwd(error)) {
+					case "continue": {
+						const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
+						this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
+						return;
+					}
+					case "fork": {
+						const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
+						if (result.cancelled) this.showStatus("Import cancelled");
+						return;
+					}
+					case undefined:
+						this.showStatus("Import cancelled");
+						return;
 				}
-				const result = await this.runtimeHost.importFromJsonl(inputPath, selectedCwd);
-				if (result.cancelled) {
-					this.showStatus("Import cancelled");
-					return;
-				}
-				this.showStatus(`Session imported from: ${inputPath}`);
-				return;
 			}
 			if (error instanceof SessionImportFileNotFoundError) {
 				this.showError(`Failed to import session: ${error.message}`);
@@ -6716,6 +7620,38 @@ export class InteractiveMode {
 			}
 			await this.handleFatalRuntimeError("Failed to import session", error);
 		}
+	}
+
+	private async handleRemoteControlCommand(args: string): Promise<void> {
+		if (!this.settingsManager.getRemoteControlEnabled()) {
+			// (Started while it was on: turned off elsewhere since, and read again by /reload.)
+			await this.remoteControl?.stop();
+			this.showStatus(REMOTE_CONTROL_OFF_MESSAGE);
+			return;
+		}
+		if (!this.remoteControl) {
+			const { RemoteControlController } = await loadRemoteControl();
+			this.remoteControl = new RemoteControlController({
+				getSession: () => this.session,
+				settingsManager: this.settingsManager,
+				agentDir: getAgentDir(),
+				version: PIBOLT?.version ?? VERSION,
+				showStatus: (message) => this.showStatus(message),
+				showWarning: (message) => this.showWarning(message),
+				showError: (message) => this.showError(message),
+				showLines: (lines) => {
+					this.chatContainer.addChild(new Spacer(1));
+					this.chatContainer.addChild(new Text(lines.join("\n"), 1, 0));
+					this.ui.requestRender();
+				},
+				setStatus: (text) => this.setExtensionStatus("remote-control", text),
+				select: (title, options) => this.showExtensionSelector(title, options),
+				copyToClipboard: (text) => copyToClipboard(text),
+				columns: () => this.ui.terminal.columns,
+				rows: () => this.ui.terminal.rows,
+			});
+		}
+		await this.remoteControl.handleCommand(args);
 	}
 
 	private async handleShareCommand(): Promise<void> {
@@ -6899,7 +7835,7 @@ export class InteractiveMode {
 			new ThemedText(() => theme.bold(theme.fg("accent", PIBOLT ? "What's New in Pi" : "What's New")), 1, 0),
 		);
 		this.chatContainer.addChild(new Spacer(1));
-		this.chatContainer.addChild(new Markdown(changelogMarkdown, 1, 1, this.getMarkdownThemeWithSettings()));
+		this.chatContainer.addChild(this.createChangelogMarkdown(changelogMarkdown, 1, 1));
 		this.chatContainer.addChild(new DynamicBorder());
 		this.ui.requestRender();
 	}
@@ -6944,6 +7880,7 @@ export class InteractiveMode {
 		const yankPop = this.getEditorKeyDisplay("tui.editor.yankPop");
 		const undo = this.getEditorKeyDisplay("tui.editor.undo");
 		const tab = this.getEditorKeyDisplay("tui.input.tab");
+		const cancelAutocomplete = this.getEditorKeyDisplay("tui.select.cancel");
 
 		// App keybindings
 		const interrupt = this.getAppKeyDisplay("app.interrupt");
@@ -6991,7 +7928,8 @@ export class InteractiveMode {
 | Key | Action |
 |-----|--------|
 | \`${tab}\` | Path completion / accept autocomplete |
-| \`${interrupt}\` | Cancel autocomplete / abort streaming |
+| \`${cancelAutocomplete}\` | Cancel autocomplete |
+| \`${interrupt}\` | Abort streaming or running bash command |
 | \`${clear}\` | Clear editor (first) / exit (second) |
 | \`${exit}\` | Exit (when editor is empty) |
 | \`${suspend}\` | Suspend to background |
@@ -7119,6 +8057,7 @@ export class InteractiveMode {
 
 			// Create UI component for display
 			this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext, this.outputPad);
+			this.bashComponent.setExpanded(this.toolOutputExpanded);
 			if (this.session.isStreaming) {
 				this.pendingMessagesContainer.addChild(this.bashComponent);
 				this.pendingBashComponents.push(this.bashComponent);
@@ -7135,6 +8074,7 @@ export class InteractiveMode {
 				result.cancelled,
 				result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
 				result.fullOutputPath,
+				result.fullOutputError,
 			);
 
 			// Record the result in session
@@ -7147,6 +8087,7 @@ export class InteractiveMode {
 		// Normal execution path (possibly with custom operations)
 		const isDeferred = this.session.isStreaming;
 		this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext, this.outputPad);
+		this.bashComponent.setExpanded(this.toolOutputExpanded);
 
 		if (isDeferred) {
 			// Show in pending area when agent is streaming
@@ -7176,6 +8117,7 @@ export class InteractiveMode {
 					result.cancelled,
 					result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
 					result.fullOutputPath,
+					result.fullOutputError,
 				);
 			}
 		} catch (error) {
@@ -7212,6 +8154,7 @@ export class InteractiveMode {
 		this.unsubscribeCapabilityChanges?.();
 		this.unsubscribeCapabilityChanges = undefined;
 		this.idleCollector?.dispose();
+		if (this.transcriptCompactionTimer) clearTimeout(this.transcriptCompactionTimer);
 		if (this.unsubscribe) {
 			this.unsubscribe();
 		}

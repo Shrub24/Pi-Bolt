@@ -32,6 +32,13 @@ arm64 | aarch64) PIBOLT_ARCH=arm64 ;;
 esac
 # shellcheck disable=SC2034 # for the scripts that source this
 PIBOLT_PLATFORM="$PIBOLT_OS-$PIBOLT_ARCH"
+# The C library on Linux: musl (Alpine) or glibc (empty). A musl build's release files and variants say so (linux-x64-musl,
+# x64-musl-baseline: PIBOLT_RELEASE_PLATFORM), so that a musl system never gets a glibc build. Bun's --target and the native
+# prebuilds stay PIBOLT_PLATFORM: a musl Bun's target is musl unless it is told otherwise.
+PIBOLT_LIBC=""
+if [ "$PIBOLT_OS" = linux ]; then case "$(ldd --version 2>&1 || true)" in *musl*) PIBOLT_LIBC=musl ;; esac; fi
+# shellcheck disable=SC2034 # for the scripts that source this
+PIBOLT_RELEASE_PLATFORM="$PIBOLT_PLATFORM${PIBOLT_LIBC:+-$PIBOLT_LIBC}"
 
 # abspath PATH: PATH made absolute with symbolic links resolved, whether or not it exists (GNU realpath -m; macOS has no -m).
 abspath() { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
@@ -47,6 +54,16 @@ if ! command -v timeout >/dev/null 2>&1; then
 	fi
 	PATH="$PIBOLT_WORK/bin:$PATH"
 fi
+
+# runtime_is_older BUN: whether the runtime is another engine than this tree's, which a test of what this tree's engine does is
+# skipped for: PIBOLT_RUNTIME_OLDER is set, or the RUNTIME_STAMP beside the runtime is not this tree's (scripts/runtime-stamp.sh).
+# CI tests with the latest release's runtime until a release ships the engine of the commit; the release workflow runs them on it.
+runtime_is_older() {
+	[ -n "${PIBOLT_RUNTIME_OLDER:-}" ] && return 0
+	local stamp
+	stamp="$(dirname "$1")/RUNTIME_STAMP"
+	[ -f "$stamp" ] && [ "$(cat "$stamp")" != "$("$PIBOLT_ROOT/scripts/runtime-stamp.sh" ${PIBOLT_LIBC:+"$PIBOLT_LIBC"})" ]
+}
 
 # sha256 [ARGS]: sha256sum, or shasum -a 256 where there is none (older macOS). Same output.
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
@@ -116,7 +133,14 @@ stage_plugins() {
 		import "../dist/bun/runtime-setup.js";
 		import { setupCli } from "../dist/cli/setup.js";
 		import { main } from "../dist/main.js";
-		import plugins from "./src/$(basename "$manifest")";
+
+		// Loaded with import(), as pi-bolt-compile.ts's ENTRY explains: imported with this module, the plugins' top-level code
+		// would join Pi's in one function, which the compiler refuses past 256 KB of bytecode (#129); required, a plugin with an
+		// \`await\` at its top level would stop the bundler (#142). Split (--splitting), the manifest and the modules only it
+		// imports are a file of their own. They still run in the order the manifest imports them, at the same point of the start.
+		// (Not split, as with --stable: each module is a function of its own, and a plugin that waits at its top level runs after
+		// the plugins beside it that do not.)
+		const { default: plugins } = await import("./src/$(basename "$manifest")");
 
 		// A named plugin is a built-in extension (\`builtin:<name>\`): it can be turned off (\`-builtin:<name>\` in the \`extensions\`
 		// setting, or the config screen), and an extension of the same tools loaded at run time replaces it (replaceable) instead of

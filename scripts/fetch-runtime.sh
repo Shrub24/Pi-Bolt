@@ -19,12 +19,12 @@ need curl
 REPO="https://github.com/opensec-git/Pi-Bolt"
 if [ "$TAG" = latest ]; then BASE="$REPO/releases/latest/download"; else BASE="$REPO/releases/download/$TAG"; fi
 BASE="${PIBOLT_DOWNLOAD_BASE:-$BASE}"
-NAME=pi-bolt-runtime-$PIBOLT_PLATFORM.tar.gz
+NAME=pi-bolt-runtime-$PIBOLT_RELEASE_PLATFORM.tar.gz
 
 # verify_signature FILE SIG KEY: dies unless SIG is KEY's signature of FILE.
 verify_signature() {
 	local openssl candidate
-	for candidate in openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+	for candidate in openssl openssl3 /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
 		command -v "$candidate" >/dev/null 2>&1 || continue
 		case "$("$candidate" version 2>/dev/null)" in "OpenSSL "[3-9]* | "OpenSSL "[1-9][0-9]*) openssl=$candidate; break ;; esac
 	done
@@ -46,12 +46,20 @@ curl -fL --progress-bar -o "$TMP/$NAME" "$BASE/$NAME"
 curl -fsSL -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS"
 curl -fsSL -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" || die "no signature at $BASE/SHA256SUMS.sig: the runtime is not used"
 verify_signature "$TMP/SHA256SUMS" "$TMP/SHA256SUMS.sig" "$PIBOLT_ROOT/keys/release.pub"
+# The checksums' first line says which release they are, as the installers check: another release's, signed all the same,
+# would otherwise give its runtime (another engine) as the one asked for.
+if [ "$TAG" != latest ] && [ "$(head -n 1 "$TMP/SHA256SUMS")" != "# pi-bolt ${TAG#bolt-v}" ]; then
+	die "the checksums at $BASE are not those of $TAG (they begin \"$(head -n 1 "$TMP/SHA256SUMS")\")"
+fi
 check_sum "$TMP" "$NAME" || die "checksum mismatch for $NAME"
 tar -C "$TMP" -xzf "$TMP/$NAME"
 mkdir -p "$PIBOLT_WORK/runtime"
-install -m 755 "$TMP/pi-bolt-runtime-$PIBOLT_PLATFORM/bun" "$PIBOLT_WORK/runtime/bun"
-# Which engine it is, as the release's signed checksums give it (scripts/build-pi.sh records it, for `pi-bolt doctor`).
-if curl -fsSL -o "$TMP/RUNTIME_STAMP" "$BASE/RUNTIME_STAMP" 2>/dev/null && check_sum "$TMP" RUNTIME_STAMP; then
+install -m 755 "$TMP/pi-bolt-runtime-$PIBOLT_RELEASE_PLATFORM/bun" "$PIBOLT_WORK/runtime/bun"
+# Which engine it is, as the release's signed checksums give it (scripts/build-pi.sh records it, for `pi-bolt doctor`): the musl
+# runtime's archive has its own stamp (scripts/runtime-stamp.sh musl), checked with the archive.
+if [ -n "$PIBOLT_LIBC" ]; then
+	cp "$TMP/pi-bolt-runtime-$PIBOLT_RELEASE_PLATFORM/RUNTIME_STAMP" "$PIBOLT_WORK/runtime/RUNTIME_STAMP" 2>/dev/null || rm -f "$PIBOLT_WORK/runtime/RUNTIME_STAMP"
+elif curl -fsSL -o "$TMP/RUNTIME_STAMP" "$BASE/RUNTIME_STAMP" 2>/dev/null && check_sum "$TMP" RUNTIME_STAMP; then
 	cp "$TMP/RUNTIME_STAMP" "$PIBOLT_WORK/runtime/RUNTIME_STAMP"
 else
 	rm -f "$PIBOLT_WORK/runtime/RUNTIME_STAMP"

@@ -17,7 +17,11 @@ import { createHarness, getUserTexts, type Harness } from "./harness.ts";
 
 type SessionWithCompactionInternals = {
 	_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
-	_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
+	_runAutoCompaction: (
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		recoveryStep?: number,
+	) => Promise<boolean>;
 };
 
 function createUsage(totalTokens: number) {
@@ -131,6 +135,38 @@ describe("AgentSession compaction characterization", () => {
 		while (harnesses.length > 0) {
 			harnesses.pop()?.cleanup();
 		}
+	});
+
+	it("reports the newly saved checkpoint when manual and automatic compactions reuse a summary", async () => {
+		const reported: string[] = [];
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "Same summary",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+					pi.on("session_compact", ({ compactionEntry }) => {
+						reported.push(compactionEntry.id);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		for (const reason of ["manual", "manual", "threshold"]) {
+			await harness.session.prompt("one");
+			await harness.session.prompt("two");
+			if (reason === "manual") await harness.session.compact();
+			else
+				await (harness.session as unknown as SessionWithCompactionInternals)._runAutoCompaction("threshold", false);
+		}
+		const saved = harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction");
+		expect(saved).toHaveLength(3);
+		expect(reported).toEqual(saved.map((entry) => entry.id));
 	});
 
 	it("manually compacts using an extension-provided summary", async () => {
@@ -723,13 +759,18 @@ describe("AgentSession compaction characterization", () => {
 			}
 		});
 
-		await sessionInternals._checkCompaction(lengthOverflowMessage);
-		await sessionInternals._checkCompaction({ ...lengthOverflowMessage, timestamp: Date.now() + 1 });
+		for (let attempt = 0; attempt < 4; attempt++) {
+			await sessionInternals._checkCompaction({ ...lengthOverflowMessage, timestamp: Date.now() + attempt });
+		}
 
-		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(1);
-		expect(compactionErrors).toContain(
-			"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
-		);
+		expect(runAutoCompactionSpy.mock.calls).toEqual([
+			["overflow", true, 0, 100],
+			["overflow", true, 1, 100],
+			["overflow", true, 2, 100],
+		]);
+		expect(compactionErrors).toEqual([
+			expect.stringMatching(/^Context overflow recovery failed after 3 compact-and-retry attempts/),
+		]);
 	});
 
 	it("cancels in-progress manual compaction when abortCompaction is called", async () => {
@@ -802,7 +843,8 @@ describe("AgentSession compaction characterization", () => {
 		await expect(sessionInternals._runAutoCompaction("threshold", false)).resolves.toBe(true);
 	});
 
-	it("does not retry overflow recovery more than once", async () => {
+	// earendil-works/pi#11281: each further attempt uses the next, smaller recovery step, up to the last one.
+	it("stops overflow recovery after the last recovery step", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
@@ -819,13 +861,18 @@ describe("AgentSession compaction characterization", () => {
 			}
 		});
 
-		await sessionInternals._checkCompaction(overflowMessage);
-		await sessionInternals._checkCompaction({ ...overflowMessage, timestamp: Date.now() + 1 });
+		for (let attempt = 0; attempt < 4; attempt++) {
+			await sessionInternals._checkCompaction({ ...overflowMessage, timestamp: Date.now() + attempt });
+		}
 
-		expect(runAutoCompactionSpy).toHaveBeenCalledTimes(1);
-		expect(compactionErrors).toContain(
-			"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
-		);
+		expect(runAutoCompactionSpy.mock.calls).toEqual([
+			["overflow", true, 0, 128_000],
+			["overflow", true, 1, 128_000],
+			["overflow", true, 2, 128_000],
+		]);
+		expect(compactionErrors).toEqual([
+			"Context overflow recovery failed after 3 compact-and-retry attempts: even the smallest context Pi can build (system prompt, summary and the latest messages, with large messages shortened) exceeds the model's limit. Try switching to a larger-context model or starting a new session.",
+		]);
 	});
 
 	it("compacts successful overflow responses without retrying", async () => {
@@ -922,7 +969,12 @@ describe("AgentSession compaction characterization", () => {
 
 		await sessionInternals._checkCompaction(errorAssistant);
 
-		expect(runAutoCompactionSpy).toHaveBeenCalledWith("threshold", false);
+		expect(runAutoCompactionSpy).toHaveBeenCalledWith(
+			"threshold",
+			false,
+			undefined,
+			harness.getModel().contextWindow,
+		);
 	});
 
 	it("does not trigger threshold compaction for error messages when no prior usage exists", async () => {
@@ -989,6 +1041,24 @@ describe("AgentSession compaction characterization", () => {
 		await sessionInternals._checkCompaction(errorAssistant);
 
 		expect(runAutoCompactionSpy).not.toHaveBeenCalled();
+	});
+
+	it("checks ordinary replies without copying history, including imported replies with missing usage", async () => {
+		const harness = await createHarness({ models: [{ id: "faux-1", contextWindow: 200_000 }] });
+		harnesses.push(harness);
+		const session = harness.session as unknown as SessionWithCompactionInternals;
+		const normal = createAssistant(harness, { totalTokens: 100 });
+		const imported = createAssistant(harness, {});
+		Reflect.deleteProperty(imported, "usage");
+		harness.sessionManager.appendMessage(normal);
+		harness.sessionManager.appendMessage(imported);
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+		const branch = vi.spyOn(harness.sessionManager, "getBranch");
+		const projection = vi.spyOn(harness.sessionManager, "buildSessionProjection");
+		expect(await session._checkCompaction(normal)).toBe(false);
+		expect(await session._checkCompaction(imported)).toBe(false);
+		expect(branch).not.toHaveBeenCalled();
+		expect(projection).not.toHaveBeenCalled();
 	});
 
 	it("does not trigger threshold compaction below the threshold or when disabled", async () => {

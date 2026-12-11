@@ -27,8 +27,11 @@ import type {
 import { appendAssistantMessageDiagnostic, createAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
-import { parseStreamingJson, parseStreamingJsonWhileStreaming } from "../utils/json-parse.ts";
+import { getIdentityHeaders } from "../utils/identity.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
+import { SseDecoder } from "../utils/sse.ts";
+import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+import { ownedSlice } from "../utils/text.ts";
 
 export interface PiMessagesOptions extends StreamOptions {
 	reasoning?: ThinkingLevel;
@@ -73,6 +76,7 @@ export type PiMessagesEvent =
 			reason: Extract<PiMessagesStopReason, "stop" | "length" | "toolUse">;
 			usage: PiMessagesUsage;
 			responseId?: string;
+			responseModel?: string;
 			providerThinkingLevel?: string;
 			rewrite?: PiMessagesRewriteImpact;
 	  }
@@ -82,6 +86,7 @@ export type PiMessagesEvent =
 			usage: PiMessagesUsage;
 			errorMessage?: string;
 			responseId?: string;
+			responseModel?: string;
 			providerThinkingLevel?: string;
 			rewrite?: PiMessagesRewriteImpact;
 	  };
@@ -119,7 +124,7 @@ function parsePiMessagesErrorBody(body: string): PiMessagesErrorBody | undefined
 
 function truncateDiagnosticString(value: string): string {
 	const maxLength = 8192;
-	return value.length > maxLength ? `${value.slice(0, maxLength)}…` : value;
+	return value.length > maxLength ? `${ownedSlice(value, 0, maxLength)}…` : value;
 }
 
 function formatPiMessagesResponseError(
@@ -177,7 +182,7 @@ function appendRewriteDiagnostic(message: AssistantMessage, rewrite: PiMessagesR
 	});
 }
 
-function createEventConverter(model: Model<"pi-messages">) {
+function createEventConverter(model: Model<"pi-messages">, stream: AssistantMessageEventStream) {
 	const partial: AssistantMessage = {
 		role: "assistant",
 		content: [],
@@ -188,37 +193,43 @@ function createEventConverter(model: Model<"pi-messages">) {
 		stopReason: "pending",
 		timestamp: Date.now(),
 	};
-	const toolJson = new Map<number, string>();
+	const toolArguments = new Map<number, ToolCallArgumentsStream>();
 
 	return (event: PiMessagesEvent): AssistantMessageEvent => {
+		if ("contentIndex" in event) {
+			// The index comes from the wire and keys the content array: `__proto__` would reach Array.prototype, and a huge
+			// index would make a sparse array of billions of holes. A start adds the next block; other events need one.
+			const index: unknown = event.contentIndex;
+			const limit = event.type.endsWith("_start") ? partial.content.length : partial.content.length - 1;
+			if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > limit) {
+				throw new Error(`Invalid contentIndex ${JSON.stringify(index)} in pi-messages ${event.type} event`);
+			}
+		}
 		switch (event.type) {
 			case "done":
-				// A tool call without its toolcall_end keeps all the arguments that arrived (they are parsed only as they
-				// grow while streaming).
-				for (const [contentIndex, json] of toolJson) {
-					(partial.content[contentIndex] as ToolCall).arguments = parseStreamingJson<ToolCall["arguments"]>(json);
-				}
 				Object.assign(partial, {
 					stopReason: event.reason,
 					usage: event.usage,
 					responseId: event.responseId,
 				});
+				if (event.responseModel !== undefined) {
+					partial.responseModel = event.responseModel;
+				}
 				if (event.providerThinkingLevel !== undefined) {
 					partial.providerThinkingLevel = event.providerThinkingLevel;
 				}
 				appendRewriteDiagnostic(partial, event.rewrite);
 				return { type: "done", reason: event.reason, message: partial };
 			case "error":
-				// Tool calls cut off mid-stream keep all the arguments that arrived, as before.
-				for (const [contentIndex, json] of toolJson) {
-					(partial.content[contentIndex] as ToolCall).arguments = parseStreamingJson<ToolCall["arguments"]>(json);
-				}
 				Object.assign(partial, {
 					stopReason: event.reason,
 					usage: event.usage,
 					errorMessage: event.errorMessage,
 					responseId: event.responseId,
 				});
+				if (event.responseModel !== undefined) {
+					partial.responseModel = event.responseModel;
+				}
 				if (event.providerThinkingLevel !== undefined) {
 					partial.providerThinkingLevel = event.providerThinkingLevel;
 				}
@@ -258,19 +269,17 @@ function createEventConverter(model: Model<"pi-messages">) {
 					name: event.toolName,
 					arguments: {},
 				};
-				toolJson.set(event.contentIndex, "");
+				toolArguments.set(event.contentIndex, new ToolCallArgumentsStream(stream));
 				break;
 			case "toolcall_delta": {
-				const json = `${toolJson.get(event.contentIndex) ?? ""}${event.delta}`;
-				toolJson.set(event.contentIndex, json);
-				// toolcall_end carries the final arguments; parsing all that arrived on every delta was quadratic.
-				const block = partial.content[event.contentIndex] as ToolCall;
-				block.arguments = parseStreamingJsonWhileStreaming<ToolCall["arguments"]>(block, json, block.arguments);
+				const args = toolArguments.get(event.contentIndex);
+				args?.appendTo(partial.content[event.contentIndex] as ToolCall, event.delta);
 				break;
 			}
 			case "toolcall_end":
+				toolArguments.get(event.contentIndex)?.endPreview();
 				Object.assign(partial.content[event.contentIndex]!, event.toolCall);
-				toolJson.delete(event.contentIndex);
+				toolArguments.delete(event.contentIndex);
 				return {
 					type: "toolcall_end",
 					contentIndex: event.contentIndex,
@@ -284,50 +293,33 @@ function createEventConverter(model: Model<"pi-messages">) {
 }
 
 async function* readPiMessagesEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<PiMessagesEvent> {
-	const decoder = new TextDecoder();
 	const reader = stream.getReader();
-	let buffer = "";
+	const sse = new SseDecoder();
+	let finished = false;
 
 	try {
 		while (true) {
 			const { done, value } = await reader.read();
-			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-			buffer = buffer.replace(/\r\n/g, "\n");
+			finished = done;
+			const events = done ? sse.end() : sse.push(value);
 
-			let split = buffer.indexOf("\n\n");
-			while (split !== -1) {
-				const event = parsePiMessagesEvent(buffer.slice(0, split));
+			for (const { data } of events) {
+				const text = data.trim();
+				const event = text && text !== "[DONE]" ? (JSON.parse(text) as PiMessagesEvent | null) : undefined;
 				if (event) {
 					yield event;
 				}
-				buffer = buffer.slice(split + 2);
-				split = buffer.indexOf("\n\n");
 			}
 
 			if (done) {
 				break;
 			}
 		}
-
-		if (buffer.trim()) {
-			const event = parsePiMessagesEvent(buffer);
-			if (event) {
-				yield event;
-			}
-		}
 	} finally {
+		// Stopped before the end (a parse error, or the consumer stopped): close the connection.
+		if (!finished) void reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}
-}
-
-function parsePiMessagesEvent(raw: string): PiMessagesEvent | undefined {
-	const data = raw
-		.split("\n")
-		.find((line) => line.startsWith("data:"))
-		?.slice(5)
-		.trim();
-
-	return data && data !== "[DONE]" ? (JSON.parse(data) as PiMessagesEvent) : undefined;
 }
 
 function createErrorEvent(model: Model<"pi-messages">, error: unknown, aborted: boolean): AssistantMessageEvent {
@@ -367,8 +359,8 @@ export const stream: StreamFunction<"pi-messages", PiMessagesOptions> = (
 	context: TranscriptContext,
 	options?: PiMessagesOptions,
 ): AssistantMessageEventStream => {
-	const eventStream = new AssistantMessageEventStream();
-	const convertEvent = createEventConverter(model);
+	const eventStream = new AssistantMessageEventStream(options);
+	const convertEvent = createEventConverter(model, eventStream);
 
 	void (async () => {
 		try {
@@ -401,12 +393,15 @@ export const stream: StreamFunction<"pi-messages", PiMessagesOptions> = (
 
 			const response = await (options?.fetch ?? globalThis.fetch)(url, {
 				method: "POST",
-				headers: {
-					authorization: `Bearer ${apiKey}`,
-					accept: "text/event-stream",
-					"content-type": "application/json",
-					...providerHeadersToRecord(options?.headers),
-				},
+				headers: providerHeadersToRecord(
+					getIdentityHeaders(model, options?.identity),
+					{
+						authorization: `Bearer ${apiKey}`,
+						accept: "text/event-stream",
+						"content-type": "application/json",
+					},
+					options?.headers,
+				),
 				body: JSON.stringify(payload),
 				signal: options?.signal,
 			});

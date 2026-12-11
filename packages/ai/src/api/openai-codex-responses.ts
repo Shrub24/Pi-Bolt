@@ -5,7 +5,6 @@ import type {
 	ResponseInput,
 	ResponseStreamEvent,
 } from "openai/resources/responses/responses.js";
-
 import { clampThinkingLevel } from "../models.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
 import type {
@@ -27,22 +26,24 @@ import {
 	formatThrownValue,
 } from "../utils/diagnostics.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
-import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { AssistantMessageEventStream, FifoQueue } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
+import { getIdentityHeaders } from "../utils/identity.ts";
+import { cachedArrayToJSON, cacheJsonSerialization } from "../utils/json-body.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
-import { getPiUserAgent } from "../utils/pi-user-agent.ts";
-import { getSystemMessageText } from "../utils/text.ts";
-import {
-	getDeclaredTools,
-	getInitialSystemMessage,
-	normalizeContext,
-	resolveTranscript,
-	resolveTranscriptTools,
-} from "../utils/transcript.ts";
+import { jsonBodyParts } from "../utils/request-body.ts";
+import { beginRequestCache, type RequestCacheRun } from "../utils/request-cache.ts";
+import { SseDecoder } from "../utils/sse.ts";
+import { getDeclaredTools, normalizeContext, resolveTranscript } from "../utils/transcript.ts";
 import { uuidv7 } from "../utils/uuid.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { convertResponsesMessages, convertResponsesTools, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	convertResolvedResponsesInput,
+	convertResponsesMessages,
+	convertResponsesTools,
+	processResponsesStream,
+} from "./openai-responses-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 // ============================================================================
@@ -62,6 +63,8 @@ const CODEX_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]
 const WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE = 1009;
 const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached";
 const PREVIOUS_RESPONSE_NOT_FOUND_CODE = "previous_response_not_found";
+// The Responses API rejects max_output_tokens below 16: https://github.com/earendil-works/pi/issues/6265
+const MIN_OUTPUT_TOKENS = 16;
 
 const CODEX_RESPONSE_STATUSES = new Set<CodexResponseStatus>([
 	"completed",
@@ -90,9 +93,9 @@ interface RequestBody {
 	model: string;
 	store?: boolean;
 	stream?: boolean;
-	instructions?: string;
 	previous_response_id?: string;
 	input?: ResponseInput;
+	max_output_tokens?: number;
 	tools?: OpenAITool[];
 	tool_choice?: OpenAICodexResponsesOptions["toolChoice"];
 	parallel_tool_calls?: boolean;
@@ -181,11 +184,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 			reject(new Error("Request was aborted"));
 			return;
 		}
-		const timeout = setTimeout(resolve, ms);
-		signal?.addEventListener("abort", () => {
+		const onAbort = () => {
 			clearTimeout(timeout);
 			reject(new Error("Request was aborted"));
-		});
+		};
+		const timeout = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
@@ -212,16 +219,44 @@ function loadNodeZlib(): typeof NodeZlib | null {
 	return (process as ProcessWithBuiltinModule).getBuiltinModule?.("node:zlib") ?? null;
 }
 
+/** Sessions whose Codex SSE requests are sent uncompressed after the backend rejected a zstd body (#12060). */
+const uncompressedSseSessions = new Set<string>();
+
+/**
+ * The Codex backend's answer to a zstd request body it could not take: exactly `400 {"detail":"Bad Request"}` (#12060).
+ * Other 400s, such as invalid parameters, carry their own message and are not resent.
+ */
+function isCompressedBodyRejection(status: number, errorText: string): boolean {
+	if (status !== 400) return false;
+	const parsed = parseJsonObject(errorText);
+	return parsed !== undefined && Object.keys(parsed).length === 1 && parsed.detail === "Bad Request";
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+	try {
+		const value: unknown = JSON.parse(text);
+		return typeof value === "object" && value !== null && !Array.isArray(value)
+			? (value as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function canCompressRequestBodyZstd(): boolean {
+	return typeof loadNodeZlib()?.zstdCompressSync === "function";
+}
+
 // Returns the zstd-compressed body bytes, or null when compression is
 // unavailable (browser/Vite builds). Callers fall back to sending the
 // uncompressed JSON when this returns null.
-function compressRequestBodyZstd(bodyJson: string): Uint8Array<ArrayBuffer> | null {
+function compressRequestBodyZstd(bodyUtf8: Uint8Array): Uint8Array<ArrayBuffer> | null {
 	const zlib = loadNodeZlib();
 	if (!zlib || typeof zlib.zstdCompressSync !== "function") {
 		return null;
 	}
 	try {
-		const compressed = zlib.zstdCompressSync(bodyJson, {
+		const compressed = zlib.zstdCompressSync(bodyUtf8, {
 			params: { [zlib.constants.ZSTD_c_compressionLevel]: REQUEST_COMPRESSION_ZSTD_LEVEL },
 		});
 		// A copy owns a plain ArrayBuffer, which fetch accepts as a body under every lib.
@@ -229,6 +264,20 @@ function compressRequestBodyZstd(bodyJson: string): Uint8Array<ArrayBuffer> | nu
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * The UTF-8 bytes of JSON.stringify(body). The input items reuse the bytes they were sent as in the conversation's
+ * previous request (request-body.ts), and with `cache` the bytes of the items its run handed out, so only new or
+ * changed items are serialized again.
+ */
+function encodeRequestBody(
+	body: RequestBody,
+	conversation: string | undefined,
+	cache: RequestCacheRun | undefined,
+): Blob {
+	const parts = jsonBodyParts(body, "input", conversation ?? "", cachedArrayToJSON, cache?.sentValues());
+	return new Blob(parts ?? [JSON.stringify(body)]);
 }
 
 // ============================================================================
@@ -240,16 +289,18 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 	context: TranscriptContext,
 	options?: OpenAICodexResponsesOptions,
 ): AssistantMessageEventStream => {
-	const stream = new AssistantMessageEventStream();
+	const stream = new AssistantMessageEventStream(options);
 	const normalizedContext = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages);
 
 	(async () => {
+		const configurationUpdateEffort = getConfigurationUpdateEffort(model, options);
 		const output: AssistantMessage = {
 			role: "assistant",
 			content: [],
 			api: "openai-codex-responses" as Api,
 			provider: model.provider,
 			model: model.id,
+			...(configurationUpdateEffort === undefined ? {} : { providerThinkingLevel: configurationUpdateEffort }),
 			usage: {
 				input: 0,
 				output: 0,
@@ -262,6 +313,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			timestamp: Date.now(),
 		};
 
+		let cache: RequestCacheRun | undefined;
 		try {
 			const apiKey = options?.apiKey;
 			if (!apiKey) {
@@ -270,26 +322,72 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 
 			const accountId = extractAccountId(apiKey);
 			const grammarToolInputProperties = createGrammarToolInputProperties(
-				getDeclaredTools(normalizedContext.messages),
+				model.compat?.supportsOpenAIGrammarTools ? getDeclaredTools(normalizedContext.messages) : undefined,
 				model.compat?.supportsOpenAIGrammarTools ?? false,
 			);
-			const cacheSessionId = options?.cacheRetention === "none" ? undefined : options?.sessionId;
-			const codexSessionId = clampOpenAIPromptCacheKey(cacheSessionId);
-			let body = buildRequestBody(model, normalizedContext, options, codexSessionId, grammarToolInputProperties);
-			const nextBody = await options?.onPayload?.(body, model);
+			const codexSessionId = clampOpenAIPromptCacheKey(
+				options?.cacheRetention === "none" ? undefined : options?.sessionId,
+			);
+			const cacheSessionId =
+				options?.cacheRetention === "none" || options?.disableContinuation ? undefined : options?.sessionId;
+			// Everything buildRequestBody's conversion reads besides the messages: the model and its compat settings.
+			const payloadHook = options?.onPayload;
+			cache = payloadHook
+				? undefined
+				: beginRequestCache("openai-codex-responses", options, [
+						model.id,
+						model.provider,
+						model.api,
+						model.input,
+						model.reasoning,
+						model.compat,
+						grammarToolInputProperties,
+						configurationUpdateEffort !== undefined,
+					]);
+			let body = buildRequestBody(
+				model,
+				normalizedContext,
+				options,
+				codexSessionId,
+				grammarToolInputProperties,
+				configurationUpdateEffort,
+				cache,
+			);
+			cache?.end();
+			const nextBody = await payloadHook?.call(options, body, model);
 			if (nextBody !== undefined) {
 				body = nextBody as RequestBody;
 			}
+
 			const websocketRequestId = codexSessionId || uuidv7();
-			const sseHeaders = buildSSEHeaders(model.headers, options?.headers, accountId, apiKey, codexSessionId);
+			// Codex expects an originator on every request; it is not attribution.
+			const identityHeaders = { originator: "pi", ...getIdentityHeaders(model, options?.identity) };
+			const sseHeaders = buildSSEHeaders(
+				identityHeaders,
+				model.headers,
+				options?.headers,
+				accountId,
+				apiKey,
+				codexSessionId,
+			);
 			const websocketHeaders = buildWebSocketHeaders(
+				identityHeaders,
 				model.headers,
 				options?.headers,
 				accountId,
 				apiKey,
 				websocketRequestId,
 			);
-			const bodyJson = JSON.stringify(body);
+			// The whole body as bytes is needed only on the SSE path and for a WebSocket failure's diagnostic: a
+			// WebSocket request sends its own serialization (only the new input, when it continues a response).
+			let bodyBytes: Blob | undefined;
+			const getBodyBytes = (): Blob => {
+				if (!bodyBytes) {
+					cacheJsonSerialization(body.input, options?.sessionId);
+					bodyBytes = encodeRequestBody(body, options?.sessionId, cache);
+				}
+				return bodyBytes;
+			};
 			const httpTimeoutMs = normalizeTimeoutMs(options?.timeoutMs);
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options?.websocketConnectTimeoutMs);
 			const transport = options?.transport || "auto";
@@ -322,6 +420,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							},
 							httpTimeoutMs,
 							websocketConnectTimeoutMs,
+							payloadHook !== undefined,
 							cacheSessionId,
 							accountId,
 							grammarToolInputProperties,
@@ -332,6 +431,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							throw new Error("Request was aborted");
 						}
 						assertSuccessfulOutput(output);
+						recordWebSocketSuccess(cacheSessionId);
 						stream.push({
 							type: "done",
 							reason: output.stopReason,
@@ -361,7 +461,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 								...(websocketStarted ? {} : { fallbackTransport: "sse" }),
 								eventsEmitted: websocketStarted,
 								phase: websocketStarted ? "after_message_stream_start" : "before_message_stream_start",
-								requestBytes: new TextEncoder().encode(bodyJson).byteLength,
+								requestBytes: getBodyBytes().size,
 							}),
 						);
 						recordWebSocketFailure(cacheSessionId, error);
@@ -377,11 +477,16 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			// Compress the request body once for the SSE path. The Codex backend
 			// decodes Content-Encoding: zstd; the WebSocket transport above sends the
 			// uncompressed JSON frame, matching the official Codex client.
-			const compressedBody = compressRequestBodyZstd(bodyJson);
+			const compressionSessionId = options?.sessionId;
+			let compressedBody =
+				canCompressRequestBodyZstd() &&
+				!(compressionSessionId !== undefined && uncompressedSseSessions.has(compressionSessionId))
+					? compressRequestBodyZstd(new Uint8Array(await getBodyBytes().arrayBuffer()))
+					: null;
 			if (compressedBody) {
 				sseHeaders.set("content-encoding", "zstd");
 			}
-			const sseBody: Uint8Array<ArrayBuffer> | string = compressedBody ?? bodyJson;
+			let sseBody: Uint8Array<ArrayBuffer> | string = compressedBody ?? JSON.stringify(body);
 
 			// Fetch with retry logic for rate limits and transient errors
 			let response: Response | undefined;
@@ -422,6 +527,16 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 					}
 
 					const errorText = await response.text();
+					if (compressedBody && isCompressedBodyRejection(response.status, errorText)) {
+						// The backend sometimes rejects a valid zstd body (#12060). Send the same JSON uncompressed, once,
+						// without using a retry, and keep the session's later SSE requests uncompressed.
+						compressedBody = null;
+						sseHeaders.delete("content-encoding");
+						sseBody = JSON.stringify(body);
+						if (compressionSessionId !== undefined) uncompressedSseSessions.add(compressionSessionId);
+						attempt--;
+						continue;
+					}
 					if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
 						const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
 						const delayMs =
@@ -483,11 +598,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
-			for (const block of output.content) {
-				// Streaming scratch buffers are only used during parsing; never persist them.
-				delete (block as { partialJson?: string }).partialJson;
-				delete (block as { customInput?: unknown }).customInput;
-			}
+			cache?.end();
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
 			stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -512,8 +623,9 @@ export const streamSimple: StreamFunction<"openai-codex-responses", SimpleStream
 		...buildBaseOptions(model, context, options, apiKey),
 		toolChoice: options?.toolChoice,
 	} satisfies OpenAICodexResponsesOptions;
-	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
-	const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
+	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : "off";
+	// Off is sent as effort none, so with configuration_update items switching to it keeps the cache.
+	const reasoningEffort = clampedReasoning !== "off" ? clampedReasoning : model.reasoning ? "none" : undefined;
 
 	return stream(model, context, {
 		...base,
@@ -525,37 +637,63 @@ export const streamSimple: StreamFunction<"openai-codex-responses", SimpleStream
 // Request Building
 // ============================================================================
 
+/** Effort to send in configuration_update items, or undefined to send it as reasoning.effort. */
+function getConfigurationUpdateEffort(
+	model: Model<"openai-codex-responses">,
+	options: OpenAICodexResponsesOptions | undefined,
+): string | undefined {
+	if (!model.compat?.supportsMidConvoEffort || options?.reasoningEffort === undefined) return undefined;
+	return resolveReasoningEffort(model, options.reasoningEffort) ?? undefined;
+}
+
+/** Provider-native effort for a requested level; null when the model takes no reasoning field for it. */
+function resolveReasoningEffort(
+	model: Model<"openai-codex-responses">,
+	reasoningEffort: NonNullable<OpenAICodexResponsesOptions["reasoningEffort"]>,
+): string | null {
+	if (reasoningEffort === "none") {
+		return model.thinkingLevelMap?.off === undefined ? "none" : model.thinkingLevelMap.off;
+	}
+	return model.thinkingLevelMap?.[reasoningEffort] ?? reasoningEffort;
+}
+
 function buildRequestBody(
 	model: Model<"openai-codex-responses">,
 	context: TranscriptContext,
 	options: OpenAICodexResponsesOptions | undefined,
 	cacheSessionId: string | undefined,
-	grammarToolInputProperties: ReadonlyMap<string, string> = createGrammarToolInputProperties(
-		getDeclaredTools(context.messages),
-		model.compat?.supportsOpenAIGrammarTools ?? false,
-	),
+	grammarToolInputProperties: ReadonlyMap<string, string>,
+	configurationUpdateEffort: string | undefined,
+	cache?: RequestCacheRun,
 ): RequestBody {
 	const supportsStrictMode = model.compat?.supportsStrictMode ?? true;
 	const supportsOpenAIGrammarTools = model.compat?.supportsOpenAIGrammarTools ?? false;
 	const supportsAdditionalTools = model.compat?.supportsAdditionalTools ?? false;
 	const supportsToolSearch = model.compat?.supportsToolSearch ?? false;
-	const transcriptTools = resolveTranscriptTools(context.messages, supportsAdditionalTools || supportsToolSearch);
-	const messages = convertResponsesMessages(model, context, CODEX_TOOL_CALL_PROVIDERS, {
-		includeSystemPrompt: false,
+	// The system prompt goes into a leading developer item, not top-level `instructions`, as in Codex.
+	// From GPT-6.2 on, the backend appends `instructions` after `input`, so every new turn changed the
+	// prompt before the system prompt and it was never served from the prompt cache (#12273).
+	// On the Codex backend, medium + a high update can reason less than request-level high (#12361).
+	// Pin the initial effort instead. The public OpenAI Responses API was not implicated.
+	const {
+		input: messages,
+		requestTools,
+		requestEffortBaseline,
+	} = convertResolvedResponsesInput(model, context, CODEX_TOOL_CALL_PROVIDERS, {
 		grammarToolInputProperties,
 		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
 		supportsAdditionalTools,
 		supportsToolSearch,
 		toolOptions: { strict: null, supportsStrictMode, supportsOpenAIGrammarTools },
+		configurationUpdateEffort,
+		effortBaseline: "initial",
+		cache,
 	});
 
-	const initialSystemMessage = getInitialSystemMessage(context.messages);
-	const instructions = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
 	const body: RequestBody = {
 		model: model.id,
 		store: false,
 		stream: true,
-		instructions: instructions || "You are a helpful assistant.",
 		input: messages,
 		text: { verbosity: options?.textVerbosity || "low" },
 		include: ["reasoning.encrypted_content"],
@@ -563,6 +701,10 @@ function buildRequestBody(
 		tool_choice: options?.toolChoice ?? "auto",
 		parallel_tool_calls: true,
 	};
+
+	if (options?.maxTokens && (model.compat?.supportsMaxOutputTokens ?? true)) {
+		body.max_output_tokens = Math.max(options.maxTokens, MIN_OUTPUT_TOKENS);
+	}
 
 	if (options?.temperature !== undefined) {
 		body.temperature = options.temperature;
@@ -572,8 +714,8 @@ function buildRequestBody(
 		body.service_tier = options.serviceTier;
 	}
 
-	if (transcriptTools.requestTools.length > 0) {
-		body.tools = convertResponsesTools(transcriptTools.requestTools, {
+	if (requestTools.length > 0) {
+		body.tools = convertResponsesTools(requestTools, {
 			strict: null,
 			supportsStrictMode,
 			supportsOpenAIGrammarTools,
@@ -581,12 +723,7 @@ function buildRequestBody(
 	}
 
 	if (options?.reasoningEffort !== undefined) {
-		const effort =
-			options.reasoningEffort === "none"
-				? model.thinkingLevelMap?.off === undefined
-					? "none"
-					: model.thinkingLevelMap.off
-				: (model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort);
+		const effort = requestEffortBaseline ?? resolveReasoningEffort(model, options.reasoningEffort);
 		if (effort !== null) {
 			body.reasoning = {
 				effort,
@@ -801,8 +938,7 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 	if (!response.body) return;
 
 	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
+	const sse = new SseDecoder();
 	const onAbort = () => {
 		void reader.cancel().catch(() => {});
 	};
@@ -817,33 +953,20 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 			if (signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
-			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-			// Treat EOF as terminating the residual SSE frame.
-			if (done && buffer.trim()) buffer += "\n\n";
+			const events = done ? sse.end() : sse.push(value);
 
-			let idx = buffer.indexOf("\n\n");
-			while (idx !== -1) {
-				const chunk = buffer.slice(0, idx);
-				buffer = buffer.slice(idx + 2);
-
-				const dataLines = chunk
-					.split("\n")
-					.filter((l) => l.startsWith("data:"))
-					.map((l) => l.slice(5).trim());
-				if (dataLines.length > 0) {
-					const data = dataLines.join("\n").trim();
-					if (data && data !== "[DONE]") {
-						try {
-							yield JSON.parse(data) as Record<string, unknown>;
-						} catch (cause) {
-							throw new CodexProtocolError(`Invalid Codex SSE JSON: ${formatThrownValue(cause)}`, {
-								cause,
-								payload: data,
-							});
-						}
+			for (const event of events) {
+				const data = event.data.trim();
+				if (data && data !== "[DONE]") {
+					try {
+						yield JSON.parse(data) as Record<string, unknown>;
+					} catch (cause) {
+						throw new CodexProtocolError(`Invalid Codex SSE JSON: ${formatThrownValue(cause)}`, {
+							cause,
+							payload: data,
+						});
 					}
 				}
-				idx = buffer.indexOf("\n\n");
 			}
 
 			if (done) break;
@@ -865,7 +988,9 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 
 const OPENAI_BETA_RESPONSES_WEBSOCKETS = "responses_websockets=2026-02-06";
 const SESSION_WEBSOCKET_CACHE_TTL_MS = 5 * 60 * 1000;
-const SESSION_WEBSOCKET_MAX_AGE_MS = 55 * 60 * 1000;
+// The server closes a socket after 60 minutes, even mid-response, and the in-flight response is lost.
+// New requests open a fresh socket after 45 minutes, leaving 15 minutes for long responses.
+const SESSION_WEBSOCKET_MAX_AGE_MS = 45 * 60 * 1000;
 
 type WebSocketEventType = "open" | "message" | "error" | "close";
 type WebSocketListener = (event: unknown) => void;
@@ -878,16 +1003,19 @@ interface WebSocketLike {
 }
 
 interface CachedWebSocketContinuationState {
-	lastRequestBody: RequestBody;
+	head: string;
+	/** The settings after the input, without `max_output_tokens` (see prepareWebSocketFrame). */
+	tailKey: string;
+	/** Exactly the input already present on this connection, including the last assistant response. */
+	input: (ResponseInput[number] | SentJson)[];
 	lastResponseId: string;
-	lastResponseItems: ResponseInput;
 }
 
 interface CachedWebSocketConnection {
 	socket: WebSocketLike;
 	busy: boolean;
 	createdAt: number;
-	idleTimer?: ReturnType<typeof setTimeout>;
+	cancelIdle?: () => void;
 	continuation?: CachedWebSocketContinuationState;
 }
 
@@ -908,9 +1036,19 @@ export interface OpenAICodexWebSocketDebugStats {
 	lastWebSocketError?: string;
 }
 
+// After a WebSocket failure a session uses SSE until `retryAt`, then tries WebSocket again. Each
+// consecutive failure doubles the cooldown up to the maximum; a WebSocket success clears the state.
+interface WebSocketSseFallbackState {
+	consecutiveFailures: number;
+	retryAt: number;
+}
+
+const WEBSOCKET_SSE_FALLBACK_BASE_COOLDOWN_MS = 60 * 1000;
+const WEBSOCKET_SSE_FALLBACK_MAX_COOLDOWN_MS = 30 * 60 * 1000;
+
 const websocketSessionCache = new Map<string, Map<string, CachedWebSocketConnection>>();
 const websocketDebugStats = new Map<string, OpenAICodexWebSocketDebugStats>();
-const websocketSseFallbackSessions = new Set<string>();
+const websocketSseFallbackSessions = new Map<string, WebSocketSseFallbackState>();
 
 function getOrCreateWebSocketDebugStats(sessionId: string): OpenAICodexWebSocketDebugStats {
 	let stats = websocketDebugStats.get(sessionId);
@@ -934,7 +1072,11 @@ function getOrCreateWebSocketDebugStats(sessionId: string): OpenAICodexWebSocket
 
 export function getOpenAICodexWebSocketDebugStats(sessionId: string): OpenAICodexWebSocketDebugStats | undefined {
 	const stats = websocketDebugStats.get(sessionId);
-	return stats ? { ...stats } : undefined;
+	if (!stats) return undefined;
+	// The fallback expires with time rather than with a request, so report its current state.
+	return stats.websocketFallbackActive === undefined
+		? { ...stats }
+		: { ...stats, websocketFallbackActive: isWebSocketSseFallbackActive(sessionId) };
 }
 
 export function resetOpenAICodexWebSocketDebugStats(sessionId?: string): void {
@@ -949,7 +1091,8 @@ export function resetOpenAICodexWebSocketDebugStats(sessionId?: string): void {
 
 export function closeOpenAICodexWebSocketSessions(sessionId?: string): void {
 	const closeEntry = (entry: CachedWebSocketConnection) => {
-		if (entry.idleTimer) clearTimeout(entry.idleTimer);
+		entry.cancelIdle?.();
+		entry.continuation = undefined;
 		closeWebSocketSilently(entry.socket, 1000, "debug_close");
 	};
 	if (sessionId) {
@@ -963,10 +1106,18 @@ export function closeOpenAICodexWebSocketSessions(sessionId?: string): void {
 	websocketSessionCache.clear();
 }
 
-registerSessionResourceCleanup(closeOpenAICodexWebSocketSessions);
+// An ended session also drops its debug stats and transport fallback state: kept, they add one entry per session for
+// the life of the process (review claim A3).
+registerSessionResourceCleanup((sessionId) => {
+	closeOpenAICodexWebSocketSessions(sessionId);
+	resetOpenAICodexWebSocketDebugStats(sessionId);
+	if (sessionId === undefined) uncompressedSseSessions.clear();
+	else uncompressedSseSessions.delete(sessionId);
+});
 
 function isWebSocketSseFallbackActive(sessionId: string | undefined): boolean {
-	return sessionId ? websocketSseFallbackSessions.has(sessionId) : false;
+	const state = sessionId ? websocketSseFallbackSessions.get(sessionId) : undefined;
+	return state !== undefined && Date.now() < state.retryAt;
 }
 
 function recordWebSocketSseFallback(sessionId: string | undefined): void {
@@ -978,12 +1129,27 @@ function recordWebSocketSseFallback(sessionId: string | undefined): void {
 
 function recordWebSocketFailure(sessionId: string | undefined, error: unknown): void {
 	if (!sessionId) return;
-	websocketSseFallbackSessions.add(sessionId);
+	// A concurrent request that fails during an active cooldown does not count as another
+	// failed retry, so only extend the backoff once the previous cooldown has run out.
+	if (!isWebSocketSseFallbackActive(sessionId)) {
+		const consecutiveFailures = (websocketSseFallbackSessions.get(sessionId)?.consecutiveFailures ?? 0) + 1;
+		const cooldownMs = Math.min(
+			WEBSOCKET_SSE_FALLBACK_BASE_COOLDOWN_MS * 2 ** (consecutiveFailures - 1),
+			WEBSOCKET_SSE_FALLBACK_MAX_COOLDOWN_MS,
+		);
+		websocketSseFallbackSessions.set(sessionId, { consecutiveFailures, retryAt: Date.now() + cooldownMs });
+	}
 
 	const stats = getOrCreateWebSocketDebugStats(sessionId);
 	stats.websocketFailures++;
 	stats.lastWebSocketError = formatThrownValue(error);
 	stats.websocketFallbackActive = true;
+}
+
+function recordWebSocketSuccess(sessionId: string | undefined): void {
+	if (!sessionId || !websocketSseFallbackSessions.delete(sessionId)) return;
+	const stats = websocketDebugStats.get(sessionId);
+	if (stats) stats.websocketFallbackActive = false;
 }
 
 type WebSocketConstructor = new (
@@ -1060,17 +1226,47 @@ function closeWebSocketSilently(socket: WebSocketLike, code = 1000, reason = "do
 	} catch {}
 }
 
-function scheduleSessionWebSocketExpiry(sessionId: string, accountId: string, entry: CachedWebSocketConnection): void {
-	if (entry.idleTimer) {
-		clearTimeout(entry.idleTimer);
-	}
-	entry.idleTimer = setTimeout(() => {
-		if (entry.busy) return;
-		closeWebSocketSilently(entry.socket, 1000, "idle_timeout");
-		const accountEntries = websocketSessionCache.get(sessionId);
-		if (accountEntries?.get(accountId) === entry) accountEntries.delete(accountId);
-		if (accountEntries?.size === 0) websocketSessionCache.delete(sessionId);
-	}, SESSION_WEBSOCKET_CACHE_TTL_MS);
+function forgetWebSocket(sessionId: string, accountId: string, entry: CachedWebSocketConnection): void {
+	entry.cancelIdle?.();
+	entry.continuation = undefined;
+	const entries = websocketSessionCache.get(sessionId);
+	if (entries?.get(accountId) !== entry) return;
+	entries.delete(accountId);
+	if (entries.size === 0) websocketSessionCache.delete(sessionId);
+}
+
+function leaseCachedWebSocket(sessionId: string, accountId: string, entry: CachedWebSocketConnection, reused: boolean) {
+	entry.cancelIdle?.();
+	entry.busy = true;
+	return {
+		socket: entry.socket,
+		entry,
+		reused,
+		release({ keep }: { keep?: boolean } = {}) {
+			if (
+				!keep ||
+				!isWebSocketReusable(entry.socket) ||
+				websocketSessionCache.get(sessionId)?.get(accountId) !== entry
+			) {
+				forgetWebSocket(sessionId, accountId, entry);
+				closeWebSocketSilently(entry.socket);
+				return;
+			}
+			entry.busy = false;
+			const onClose = () => forgetWebSocket(sessionId, accountId, entry);
+			const timer = setTimeout(() => {
+				onClose();
+				closeWebSocketSilently(entry.socket, 1000, "idle_timeout");
+			}, SESSION_WEBSOCKET_CACHE_TTL_MS);
+			timer.unref?.();
+			entry.cancelIdle = () => {
+				entry.cancelIdle = undefined;
+				clearTimeout(timer);
+				entry.socket.removeEventListener("close", onClose);
+			};
+			entry.socket.addEventListener("close", onClose);
+		},
+	};
 }
 
 async function connectWebSocket(
@@ -1165,87 +1361,28 @@ async function acquireWebSocket(
 	reused: boolean;
 	release: (options?: { keep?: boolean }) => void;
 }> {
-	if (!sessionId) {
-		const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-		return {
-			socket,
-			reused: false,
-			release: () => closeWebSocketSilently(socket),
-		};
-	}
-
-	let accountEntries = websocketSessionCache.get(sessionId);
-	const cached = accountEntries?.get(accountId);
-	if (cached) {
-		if (cached.idleTimer) {
-			clearTimeout(cached.idleTimer);
-			cached.idleTimer = undefined;
-		}
-		if (!cached.busy && isWebSocketSessionExpired(cached)) {
-			closeWebSocketSilently(cached.socket, 1000, "connection_age_limit");
-			accountEntries?.delete(accountId);
-			if (accountEntries?.size === 0) websocketSessionCache.delete(sessionId);
-		} else if (!cached.busy && isWebSocketReusable(cached.socket)) {
-			cached.busy = true;
-			return {
-				socket: cached.socket,
-				entry: cached,
-				reused: true,
-				release: ({ keep } = {}) => {
-					if (!keep || !isWebSocketReusable(cached.socket)) {
-						closeWebSocketSilently(cached.socket);
-						const currentEntries = websocketSessionCache.get(sessionId);
-						if (currentEntries?.get(accountId) === cached) currentEntries.delete(accountId);
-						if (currentEntries?.size === 0) websocketSessionCache.delete(sessionId);
-						return;
-					}
-					cached.busy = false;
-					scheduleSessionWebSocketExpiry(sessionId, accountId, cached);
-				},
-			};
-		}
-		if (cached.busy) {
-			const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-			return {
-				socket,
-				reused: false,
-				release: () => {
-					closeWebSocketSilently(socket);
-				},
-			};
-		}
-		if (!isWebSocketReusable(cached.socket)) {
-			closeWebSocketSilently(cached.socket);
-			accountEntries?.delete(accountId);
-			if (accountEntries?.size === 0) websocketSessionCache.delete(sessionId);
-		}
+	const cached = sessionId ? websocketSessionCache.get(sessionId)?.get(accountId) : undefined;
+	if (sessionId && cached && !cached.busy) {
+		const expired = isWebSocketSessionExpired(cached);
+		if (!expired && isWebSocketReusable(cached.socket))
+			return leaseCachedWebSocket(sessionId, accountId, cached, true);
+		forgetWebSocket(sessionId, accountId, cached);
+		closeWebSocketSilently(cached.socket, 1000, expired ? "connection_age_limit" : "done");
 	}
 
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-	const entry: CachedWebSocketConnection = { socket, busy: true, createdAt: Date.now() };
-	accountEntries = websocketSessionCache.get(sessionId);
-	if (!accountEntries) {
-		accountEntries = new Map();
-		websocketSessionCache.set(sessionId, accountEntries);
+	// A concurrent connect may have filled the slot while this socket was opening.
+	let entries = sessionId ? websocketSessionCache.get(sessionId) : undefined;
+	if (!sessionId || cached?.busy || entries?.has(accountId)) {
+		return { socket, reused: false, release: () => closeWebSocketSilently(socket) };
 	}
-	accountEntries.set(accountId, entry);
-	return {
-		socket,
-		entry,
-		reused: false,
-		release: ({ keep } = {}) => {
-			if (!keep || !isWebSocketReusable(entry.socket)) {
-				closeWebSocketSilently(entry.socket);
-				if (entry.idleTimer) clearTimeout(entry.idleTimer);
-				const currentEntries = websocketSessionCache.get(sessionId);
-				if (currentEntries?.get(accountId) === entry) currentEntries.delete(accountId);
-				if (currentEntries?.size === 0) websocketSessionCache.delete(sessionId);
-				return;
-			}
-			entry.busy = false;
-			scheduleSessionWebSocketExpiry(sessionId, accountId, entry);
-		},
-	};
+	if (!entries) {
+		entries = new Map();
+		websocketSessionCache.set(sessionId, entries);
+	}
+	const entry: CachedWebSocketConnection = { socket, busy: true, createdAt: Date.now() };
+	entries.set(accountId, entry);
+	return leaseCachedWebSocket(sessionId, accountId, entry, false);
 }
 
 function extractWebSocketError(event: unknown): Error {
@@ -1288,7 +1425,7 @@ function extractWebSocketCloseError(event: unknown): Error {
 	return new Error("WebSocket closed");
 }
 
-async function decodeWebSocketData(data: unknown): Promise<string | null> {
+function decodeWebSocketData(data: unknown): string | null | Promise<string> {
 	if (typeof data === "string") return data;
 	if (data instanceof ArrayBuffer) {
 		return new TextDecoder().decode(new Uint8Array(data));
@@ -1299,8 +1436,7 @@ async function decodeWebSocketData(data: unknown): Promise<string | null> {
 	}
 	if (data && typeof data === "object" && "arrayBuffer" in data) {
 		const blobLike = data as { arrayBuffer: () => Promise<ArrayBuffer> };
-		const arrayBuffer = await blobLike.arrayBuffer();
-		return new TextDecoder().decode(new Uint8Array(arrayBuffer));
+		return blobLike.arrayBuffer().then((bytes) => new TextDecoder().decode(new Uint8Array(bytes)));
 	}
 	return null;
 }
@@ -1310,7 +1446,9 @@ async function* parseWebSocket(
 	signal?: AbortSignal,
 	idleTimeoutMs?: number,
 ): AsyncGenerator<Record<string, unknown>> {
-	const queue: Record<string, unknown>[] = [];
+	const queue = new FifoQueue<Record<string, unknown>>();
+	let waitingFrames: FifoQueue<unknown> | undefined;
+	let pendingError: Error | undefined;
 	let pending: (() => void) | null = null;
 	let done = false;
 	let failed: Error | null = null;
@@ -1323,50 +1461,83 @@ async function* parseWebSocket(
 		resolve();
 	};
 
-	const onMessage: WebSocketListener = (event) => {
-		void (async () => {
-			let text: string | null = null;
-			try {
-				if (!event || typeof event !== "object" || !("data" in event)) return;
-				text = await decodeWebSocketData((event as { data?: unknown }).data);
-				if (!text) return;
-				const parsed = JSON.parse(text) as Record<string, unknown>;
-				const type = typeof parsed.type === "string" ? parsed.type : "";
-				if (type === "response.completed" || type === "response.done" || type === "response.incomplete") {
-					sawCompletion = true;
-					done = true;
-				}
-				queue.push(parsed);
-				wake();
-			} catch (cause) {
-				failed = new CodexProtocolError(`Invalid Codex WebSocket JSON: ${formatThrownValue(cause)}`, {
-					cause,
-					payload: text,
-				});
+	const invalid = (cause: unknown, payload: string | null) => {
+		failed = new CodexProtocolError(`Invalid Codex WebSocket JSON: ${formatThrownValue(cause)}`, { cause, payload });
+		done = true;
+		wake();
+	};
+
+	const accept = (text: string | null) => {
+		if (!text || done) return;
+		try {
+			const parsed = JSON.parse(text) as Record<string, unknown>;
+			const type = parsed.type;
+			if (type === "response.completed" || type === "response.done" || type === "response.incomplete") {
+				sawCompletion = true;
+				done = true;
+			}
+			queue.enqueue(parsed);
+			wake();
+		} catch (cause) {
+			invalid(cause, text);
+		}
+	};
+
+	const decode = (data: unknown): void | Promise<void> => {
+		const text = decodeWebSocketData(data);
+		if (text !== null && typeof text !== "string") return text.then(accept);
+		accept(text);
+	};
+
+	// A Blob can finish decoding after subsequent text frames or the socket close. Keep that arrival order.
+	const drain = async (first: Promise<void>) => {
+		try {
+			await first;
+			while (!done && waitingFrames?.length) {
+				const decoded = decode(waitingFrames.dequeue());
+				if (decoded) await decoded;
+			}
+		} catch (cause) {
+			if (!done) invalid(cause, null);
+		} finally {
+			waitingFrames = undefined;
+			if (pendingError && !done) {
+				failed = pendingError;
 				done = true;
 				wake();
 			}
-		})();
+		}
 	};
 
-	const onError: WebSocketListener = (event) => {
-		failed = extractWebSocketError(event);
-		done = true;
-		wake();
+	const onMessage: WebSocketListener = (event) => {
+		if (done || pendingError || !event || typeof event !== "object" || !("data" in event)) return;
+		try {
+			if (waitingFrames) {
+				waitingFrames.enqueue(event.data);
+				return;
+			}
+			const decoded = decode(event.data);
+			if (decoded) {
+				waitingFrames = new FifoQueue();
+				void drain(decoded);
+			}
+		} catch (cause) {
+			invalid(cause, null);
+		}
 	};
 
-	const onClose: WebSocketListener = (event) => {
-		if (sawCompletion) {
-			done = true;
-			wake();
+	const endSocket = (error: Error) => {
+		if (done) return;
+		if (waitingFrames) {
+			pendingError ??= error;
 			return;
 		}
-		if (!failed) {
-			failed = extractWebSocketCloseError(event);
-		}
+		failed = error;
 		done = true;
 		wake();
 	};
+	const onError: WebSocketListener = (event) => endSocket(extractWebSocketError(event));
+	const onClose: WebSocketListener = (event) => endSocket(extractWebSocketCloseError(event));
 
 	const onAbort = () => {
 		failed = new Error("Request was aborted");
@@ -1385,7 +1556,7 @@ async function* parseWebSocket(
 				throw new Error("Request was aborted");
 			}
 			if (queue.length > 0) {
-				yield queue.shift()!;
+				yield queue.dequeue()!;
 				continue;
 			}
 			if (done) break;
@@ -1416,6 +1587,8 @@ async function* parseWebSocket(
 			throw new Error("WebSocket stream closed before response.completed");
 		}
 	} finally {
+		done = true;
+		waitingFrames = undefined;
 		socket.removeEventListener("message", onMessage);
 		socket.removeEventListener("error", onError);
 		socket.removeEventListener("close", onClose);
@@ -1423,58 +1596,171 @@ async function* parseWebSocket(
 	}
 }
 
-function requestBodyWithoutInput(body: RequestBody): RequestBody {
-	const { input: _input, previous_response_id: _previousResponseId, ...rest } = body;
-	return rest;
+const { isRawJSON } = JSON as unknown as { isRawJSON?: (value: unknown) => boolean };
+
+function hasToJSON(value: unknown): boolean {
+	return typeof value === "object" && value !== null && typeof (value as { toJSON?: unknown }).toJSON === "function";
 }
 
-function responseInputsEqual(a: ResponseInput | undefined, b: ResponseInput | undefined): boolean {
-	return JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+/** Deeper than this, sameJsonData leaves the answer to JSON.stringify (which also reports a cycle as before). */
+const SAME_JSON_MAX_DEPTH = 64;
+
+/**
+ * True when `a` and `b` are the same plain data, which JSON.stringify serializes to the same text: the same value, or
+ * plain objects (keys in the same order) and arrays whose values are the same plain data. False for anything else
+ * (a toJSON, a class instance, raw JSON, differing data), also when the two would still serialize alike.
+ */
+function sameJsonData(a: unknown, b: unknown, depth: number): boolean {
+	// JSON.stringify throws for a bigint: never called equal here.
+	if (a === b) return typeof a !== "bigint";
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null || depth > SAME_JSON_MAX_DEPTH) {
+		return false;
+	}
+	if (hasToJSON(a) || hasToJSON(b)) return false;
+	if (Array.isArray(a)) {
+		if (!Array.isArray(b) || a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (!sameJsonData(a[i], b[i], depth + 1)) return false;
+		}
+		return true;
+	}
+	if (Array.isArray(b) || !isPlainJsonRecord(a) || !isPlainJsonRecord(b)) return false;
+	const keysA = Object.keys(a);
+	const keysB = Object.keys(b);
+	if (keysA.length !== keysB.length) return false;
+	for (let i = 0; i < keysA.length; i++) {
+		const key = keysA[i];
+		if (key !== keysB[i]) return false;
+		if (!sameJsonData((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1)) {
+			return false;
+		}
+	}
+	return true;
 }
 
-function requestBodiesMatchExceptInput(a: RequestBody, b: RequestBody): boolean {
-	return JSON.stringify(requestBodyWithoutInput(a)) === JSON.stringify(requestBodyWithoutInput(b));
+function isPlainJsonRecord(value: object): boolean {
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || (proto === null && !isRawJSON?.(value));
 }
 
-function getCachedWebSocketInputDelta(
+function hasToolSchema(item: unknown): boolean {
+	return typeof item === "object" && item !== null && "tools" in item;
+}
+
+/** The spelling matters for raw JSON numbers. Parsing them can lose precision. */
+class SentJson {
+	readonly text: string;
+	constructor(text: string) {
+		this.text = text;
+	}
+}
+
+/** Serialize an input element at its actual array index. A custom toJSON may use that index. */
+function encodeInputItem(value: unknown, index: number): string {
+	if (value !== null && (typeof value === "object" || typeof value === "function" || typeof value === "bigint")) {
+		const boxed = (typeof value === "bigint" ? Object(value) : value) as { toJSON?: (key: string) => unknown };
+		if ("toJSON" in boxed) {
+			const serializer = boxed.toJSON;
+			return (
+				JSON.stringify({
+					toJSON: () =>
+						typeof serializer === "function" ? Reflect.apply(serializer, value, [String(index)]) : value,
+				}) ?? "null"
+			);
+		}
+	}
+	return JSON.stringify(value) ?? "null";
+}
+
+interface WebSocketFrame {
+	wire: string;
+	inputCount: number;
+	previousId?: string;
+	next?: Omit<CachedWebSocketContinuationState, "lastResponseId">;
+}
+
+function prepareWebSocketFrame(
 	body: RequestBody,
-	continuation: CachedWebSocketContinuationState,
-): ResponseInput | undefined {
-	if (!requestBodiesMatchExceptInput(body, continuation.lastRequestBody)) {
-		return undefined;
+	entry: CachedWebSocketConnection | undefined,
+	hooked: boolean,
+): WebSocketFrame {
+	const frame = { type: "response.create", ...body };
+	const current = frame.input;
+	if (
+		!entry ||
+		!Array.isArray(current) ||
+		Object.hasOwn(frame, "previous_response_id") ||
+		frame.type !== "response.create" ||
+		hasToJSON(frame) ||
+		hasToJSON(current) ||
+		Object.getPrototypeOf(current) !== Array.prototype
+	) {
+		return { wire: JSON.stringify(frame), inputCount: current?.length ?? 0, previousId: frame.previous_response_id };
 	}
 
-	const currentInput = body.input ?? [];
-	const baseline = [...(continuation.lastRequestBody.input ?? []), ...continuation.lastResponseItems];
-	if (currentInput.length < baseline.length) {
-		return undefined;
+	// Keep input in its original position. Settings after it can have serializers that the input affects.
+	const before: Record<string, unknown> = Object.create(null);
+	const after: Record<string, unknown> = Object.create(null);
+	let settings = before;
+	for (const [key, value] of Object.entries(frame)) {
+		if (key === "input") settings = after;
+		else settings[key] = value;
 	}
-
-	const prefix = currentInput.slice(0, baseline.length);
-	if (!responseInputsEqual(prefix, baseline)) {
-		return undefined;
+	const start = JSON.stringify(before).slice(0, -1);
+	const head = start + (start === "{" ? "" : ",") + '"input":';
+	const prior = entry.continuation;
+	const count = current.length;
+	let matched = prior && prior.head === head && prior.input.length <= count ? prior : undefined;
+	const priorCount = matched?.input.length ?? 0;
+	const captured = matched?.input ?? [];
+	for (let i = 0; i < count; i++) {
+		const item = current[i]!;
+		const previous = matched?.input[i];
+		if (!hooked && matched && i < priorCount && previous === item) continue;
+		if (hooked || hasToolSchema(item)) {
+			const text = encodeInputItem(item, i);
+			if (
+				matched &&
+				i < priorCount &&
+				(previous instanceof SentJson ? previous.text : encodeInputItem(previous, i)) !== text
+			)
+				matched = undefined;
+			captured[i] = previous instanceof SentJson && previous.text === text ? previous : new SentJson(text);
+		} else {
+			if (matched && i < priorCount && item !== previous) {
+				if (
+					previous instanceof SentJson
+						? encodeInputItem(item, i) !== previous.text
+						: !sameJsonData(item, previous, 0) && encodeInputItem(item, i) !== encodeInputItem(previous, i)
+				)
+					matched = undefined;
+			}
+			captured[i] = item;
+		}
 	}
-
-	return currentInput.slice(baseline.length);
-}
-
-function buildCachedWebSocketRequestBody(entry: CachedWebSocketConnection, body: RequestBody): RequestBody {
-	const continuation = entry.continuation;
-	if (!continuation) {
-		return body;
+	const end = JSON.stringify(after).slice(1);
+	const tail = end === "}" ? end : "," + end;
+	// The output limit is a setting of this response only, and the context clamp changes it from turn to turn once the
+	// input grows past about 125k tokens. Comparing it dropped the continuation on every such turn (#12444).
+	let tailKey = tail;
+	if (Object.hasOwn(after, "max_output_tokens")) {
+		const { max_output_tokens: _limit, ...rest } = after;
+		tailKey = JSON.stringify(rest);
 	}
-
-	const delta = getCachedWebSocketInputDelta(body, continuation);
-	if (!delta || !continuation.lastResponseId) {
-		entry.continuation = undefined;
-		return body;
-	}
-
-	return {
-		...body,
-		previous_response_id: continuation.lastResponseId,
-		input: delta,
-	};
+	if (matched?.tailKey !== tailKey) matched = undefined;
+	const from = matched ? priorCount : 0;
+	const suffix = from ? captured.slice(from) : captured;
+	const encoded = suffix.some((item) => item instanceof SentJson)
+		? "[" +
+			suffix.map((item, i) => (item instanceof SentJson ? item.text : encodeInputItem(item, from + i))).join(",") +
+			"]"
+		: JSON.stringify(suffix);
+	const previousId = matched?.lastResponseId;
+	const wire =
+		head +
+		encoded +
+		(previousId ? tail.slice(0, -1) + `,"previous_response_id":${JSON.stringify(previousId)}}` : tail);
+	return { wire, inputCount: count - from, previousId, next: { head, tailKey, input: captured } };
 }
 
 async function* startWebSocketOutputOnFirstEvent(
@@ -1501,6 +1787,7 @@ async function processWebSocketStream(
 	onStart: () => void,
 	idleTimeoutMs: number | undefined,
 	websocketConnectTimeoutMs: number | undefined,
+	hooked: boolean,
 	cacheSessionId: string | undefined,
 	accountId: string,
 	grammarToolInputProperties: ReadonlyMap<string, string>,
@@ -1519,28 +1806,29 @@ async function processWebSocketStream(
 	const useCachedContext = options?.transport === "websocket-cached" || options?.transport === "auto";
 	// ChatGPT Codex Responses rejects `store: true` ("Store must be set to false").
 	// WebSocket continuation still works via connection-scoped previous_response_id state.
-	const fullBody = body;
-	const requestBody = useCachedContext && entry ? buildCachedWebSocketRequestBody(entry, fullBody) : fullBody;
-	const stats = cacheSessionId ? getOrCreateWebSocketDebugStats(cacheSessionId) : undefined;
-	if (stats) {
-		stats.requests++;
-		if (reused) stats.connectionsReused++;
-		else stats.connectionsCreated++;
-		if (useCachedContext) stats.cachedContextRequests++;
-		if (requestBody.store === true) stats.storeTrueRequests++;
-		stats.lastInputItems = requestBody.input?.length ?? 0;
-		if (requestBody.previous_response_id) {
-			stats.deltaRequests++;
-			stats.lastDeltaInputItems = requestBody.input?.length ?? 0;
-			stats.lastPreviousResponseId = requestBody.previous_response_id;
-		} else {
-			stats.fullContextRequests++;
-			stats.lastDeltaInputItems = undefined;
-			stats.lastPreviousResponseId = undefined;
-		}
-	}
 	try {
-		socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
+		const prepared = prepareWebSocketFrame(body, useCachedContext ? entry : undefined, hooked);
+
+		const stats = cacheSessionId ? getOrCreateWebSocketDebugStats(cacheSessionId) : undefined;
+		if (stats) {
+			stats.requests++;
+			if (reused) stats.connectionsReused++;
+			else stats.connectionsCreated++;
+			if (useCachedContext) stats.cachedContextRequests++;
+			if (body.store === true) stats.storeTrueRequests++;
+			stats.lastInputItems = prepared.inputCount;
+			if (prepared.previousId) {
+				stats.deltaRequests++;
+				stats.lastDeltaInputItems = prepared.inputCount;
+				stats.lastPreviousResponseId = prepared.previousId;
+			} else {
+				stats.fullContextRequests++;
+				stats.lastDeltaInputItems = undefined;
+				stats.lastPreviousResponseId = undefined;
+			}
+		}
+		socket.send(prepared.wire);
+		const accepted = prepared.next;
 		await processResponsesStream(
 			startWebSocketOutputOnFirstEvent(
 				mapCodexEvents(
@@ -1563,21 +1851,17 @@ async function processWebSocketStream(
 		);
 		if (options?.signal?.aborted) {
 			keepConnection = false;
-		} else if (useCachedContext && entry && output.responseId) {
+		} else if (accepted && entry && output.responseId) {
 			const responseItems = convertResponsesMessages(
 				model,
 				normalizeContext({ messages: [output] }),
 				CODEX_TOOL_CALL_PROVIDERS,
-				{
-					includeSystemPrompt: false,
-					grammarToolInputProperties,
-				},
+				{ grammarToolInputProperties },
 			).filter((item) => item.type !== "function_call_output" && item.type !== "custom_tool_call_output");
-			entry.continuation = {
-				lastRequestBody: fullBody,
-				lastResponseId: output.responseId,
-				lastResponseItems: responseItems,
-			};
+			for (const item of responseItems) accepted.input.push(item);
+			entry.continuation = { ...accepted, lastResponseId: output.responseId };
+		} else if (entry) {
+			entry.continuation = undefined;
 		}
 	} catch (error) {
 		if (entry) {
@@ -1639,13 +1923,14 @@ function extractAccountId(token: string): string {
 }
 
 function buildBaseCodexHeaders(
+	defaultHeaders: Record<string, string>,
 	initHeaders: Record<string, string> | undefined,
 	additionalHeaders: ProviderHeaders | undefined,
 	accountId: string,
 	token: string,
 ): Headers {
 	// Defaults first so model and caller headers can override them, matching the other providers.
-	const headers = new Headers({ originator: "pi", "User-Agent": getPiUserAgent() });
+	const headers = new Headers(defaultHeaders);
 	for (const [key, value] of Object.entries(initHeaders || {})) {
 		headers.set(key, value);
 	}
@@ -1662,13 +1947,14 @@ function buildBaseCodexHeaders(
 }
 
 function buildSSEHeaders(
+	defaultHeaders: Record<string, string>,
 	initHeaders: Record<string, string> | undefined,
 	additionalHeaders: ProviderHeaders | undefined,
 	accountId: string,
 	token: string,
 	sessionId?: string,
 ): Headers {
-	const headers = buildBaseCodexHeaders(initHeaders, additionalHeaders, accountId, token);
+	const headers = buildBaseCodexHeaders(defaultHeaders, initHeaders, additionalHeaders, accountId, token);
 	headers.set("OpenAI-Beta", "responses=experimental");
 	headers.set("accept", "text/event-stream");
 	headers.set("content-type", "application/json");
@@ -1682,13 +1968,14 @@ function buildSSEHeaders(
 }
 
 function buildWebSocketHeaders(
+	defaultHeaders: Record<string, string>,
 	initHeaders: Record<string, string> | undefined,
 	additionalHeaders: ProviderHeaders | undefined,
 	accountId: string,
 	token: string,
 	requestId: string,
 ): Headers {
-	const headers = buildBaseCodexHeaders(initHeaders, additionalHeaders, accountId, token);
+	const headers = buildBaseCodexHeaders(defaultHeaders, initHeaders, additionalHeaders, accountId, token);
 	headers.delete("accept");
 	headers.delete("content-type");
 	headers.delete("OpenAI-Beta");

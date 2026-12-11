@@ -1,17 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { iterateSseMessages, type ServerSentEvent } from "../src/utils/sse.ts";
+import {
+	createSseDecoder,
+	decodeSseText,
+	iterateSseMessages,
+	type ServerSentEvent,
+	SseDecoder,
+	type SseDecoderState,
+} from "../src/utils/sse.ts";
 
 // The Anthropic provider's server-sent event parser moved to utils/sse.ts. Below is the parser as it was in
-// anthropic-messages.ts; the moved one must give the same events for the same bytes, however they are split into reads.
+// anthropic-messages.ts (with Pi 1.6.1's empty-event rule); the moved one must give the same events for the same bytes,
+// however they are split into reads.
 
-interface SseDecoderState {
+interface ReferenceState {
 	event: string | null;
 	data: string[];
 	raw: string[];
 }
 
-function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
+function flushSseEvent(state: ReferenceState): ServerSentEvent | null {
 	if (!state.event && state.data.length === 0) {
+		// Pi 1.6.1: an empty event name and the comment lines of an event without data are dropped.
+		state.event = null;
+		state.raw = [];
 		return null;
 	}
 
@@ -27,7 +38,7 @@ function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
 	return event;
 }
 
-function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | null {
+function decodeSseLine(line: string, state: ReferenceState): ServerSentEvent | null {
 	if (line === "") {
 		return flushSseEvent(state);
 	}
@@ -59,7 +70,7 @@ function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | 
  * every line, and slicing that rest off, made decoding a read quadratic in the number of events it carried. A "\r" at
  * the end of `buffer` waits for the next read unless `final`, since it may be the start of a "\r\n".
  */
-function* decodeSseLines(buffer: string, state: SseDecoderState, final: boolean): Generator<ServerSentEvent, string> {
+function* decodeSseLines(buffer: string, state: ReferenceState, final: boolean): Generator<ServerSentEvent, string> {
 	let lineStart = 0;
 	let carriageReturn = buffer.indexOf("\r");
 	let newline = buffer.indexOf("\n");
@@ -88,7 +99,7 @@ async function* referenceIterateSseMessages(
 ): AsyncGenerator<ServerSentEvent> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
-	const state: SseDecoderState = { event: null, data: [], raw: [] };
+	const state: ReferenceState = { event: null, data: [], raw: [] };
 	let buffer = "";
 
 	try {
@@ -203,6 +214,51 @@ async function expectSame(chunks: Uint8Array[]): Promise<void> {
 }
 
 describe("iterateSseMessages matches the parser it replaced", () => {
+	it("supports reading, replacing and restoring the public decoder state between reads", () => {
+		const original = createSseDecoder();
+		expect([...decodeSseText(original, "event: test\ndata: pa", false)]).toEqual([]);
+		expect([...decodeSseText(original, "rt", false)]).toEqual([]);
+		expect(original.rest).toBe("data: part");
+
+		const restored: SseDecoderState = JSON.parse(JSON.stringify(original));
+		expect(restored).toEqual({
+			event: "test",
+			data: [],
+			raw: ["event: test"],
+			stripLineBom: false,
+			rest: "data: part",
+			skipLeadingNewline: false,
+		});
+		for (const state of [original, restored]) {
+			expect([...decodeSseText(state, "ial", false)]).toEqual([]);
+			expect(state.rest).toBe("data: partial");
+			state.rest = "data: replacement\r\n\r\ndata: next";
+			expect([...decodeSseText(state, "!", false)]).toEqual([
+				{ event: "test", data: "replacement", raw: ["event: test", "data: replacement"] },
+			]);
+			expect(state.rest).toBe("data: next!");
+			state.rest = "";
+			expect([...decodeSseText(state, "", true)]).toEqual([]);
+		}
+	});
+
+	it("delivers a fragmented 1 MiB line on the terminating CR and an unfinished second line at EOF", () => {
+		const state = createSseDecoder();
+		const read = (text: string, final = false) => Array.from(decodeSseText(state, text, final));
+		const pieces = Array.from({ length: 1024 }, (_, i) => String(i).padEnd(1024, "x"));
+		const payload = pieces.join("");
+
+		expect(read("event: tool\r\ndata: ")).toEqual([]);
+		for (const piece of pieces) expect(read(piece)).toEqual([]);
+		expect(read("\r")).toEqual([]);
+		expect(read("\n\r")).toEqual([{ event: "tool", data: payload, raw: ["event: tool", `data: ${payload}`] }]);
+
+		expect(read("")).toEqual([]);
+		expect(read("\ndata: ta")).toEqual([]);
+		expect(read("il")).toEqual([]);
+		expect(read("", true)).toEqual([{ event: null, data: "tail", raw: ["data: tail"] }]);
+	});
+
 	it("gives the same events for every split of each stream into two reads, and for one byte per read", async () => {
 		for (const text of CORPUS) {
 			const bytes = encoder.encode(text);
@@ -233,5 +289,56 @@ describe("iterateSseMessages matches the parser it replaced", () => {
 		const actual = await collect(iterateSseMessages(bodyOf(chunks), { signal: controller.signal }));
 		expect(actual).toEqual(expected);
 		expect(actual).toEqual({ events: [], error: "Request was aborted" });
+	});
+});
+
+function decode(bytes: Uint8Array, chunkSize: number): ServerSentEvent[] {
+	const decoder = new SseDecoder();
+	const events: ServerSentEvent[] = [];
+	for (let i = 0; i < bytes.length; i += chunkSize) events.push(...decoder.push(bytes.subarray(i, i + chunkSize)));
+	events.push(...decoder.end());
+	return events;
+}
+
+describe("SseDecoder", () => {
+	it("gives the same events for every chunking and line ending", () => {
+		for (const separator of ["\n", "\r\n", "\r"]) {
+			const text = [": keepalive", "event: delta", 'data: {"a":', 'data:  "é"}', "", "data: tail"].join(separator);
+			const bytes = new TextEncoder().encode(text);
+			for (let chunkSize = 1; chunkSize <= bytes.length; chunkSize++) {
+				expect(decode(bytes, chunkSize)).toEqual([
+					{
+						event: "delta",
+						data: '{"a":\n "é"}',
+						raw: [": keepalive", "event: delta", 'data: {"a":', 'data:  "é"}'],
+					},
+					{ event: null, data: "tail", raw: ["data: tail"] },
+				]);
+			}
+		}
+	});
+
+	it("does not end an event at a CRLF split across chunks", () => {
+		const decoder = new SseDecoder();
+		const encoder = new TextEncoder();
+		expect(decoder.push(encoder.encode("data: a\r"))).toEqual([]);
+		expect(decoder.push(encoder.encode("\ndata: b\r\n\r\n"))).toEqual([
+			{ event: null, data: "a\nb", raw: ["data: a", "data: b"] },
+		]);
+	});
+
+	it("does not carry an empty event name into the next event", () => {
+		const decoder = new SseDecoder();
+		expect(decoder.push(new TextEncoder().encode("event:\n\ndata: x\n\n"))).toEqual([
+			{ event: null, data: "x", raw: ["data: x"] },
+		]);
+	});
+
+	it("drops comment lines of events without data", () => {
+		const decoder = new SseDecoder();
+		const encoder = new TextEncoder();
+		expect(decoder.push(encoder.encode(": ping\n\ndata: x\n\n"))).toEqual([
+			{ event: null, data: "x", raw: ["data: x"] },
+		]);
 	});
 });

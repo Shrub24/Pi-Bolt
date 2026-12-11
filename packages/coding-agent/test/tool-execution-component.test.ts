@@ -7,7 +7,7 @@ import { getReadmePath } from "../src/config.ts";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { type BashOperations, createBashToolDefinition } from "../src/core/tools/bash.ts";
 import { createReadTool, createReadToolDefinition } from "../src/core/tools/read.ts";
-import { withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
+import { createAllToolRenderers, withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
@@ -95,6 +95,31 @@ describe("ToolExecutionComponent parity", () => {
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("custom call");
 		expect(rendered).toContain("custom result");
+	});
+
+	test.each(["default", "self"] as const)("drops replaced image children in the %s shell", (renderShell) => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		const definition = { ...createBaseToolDefinition(), renderShell, renderCall: () => new Text("call", 0, 0) };
+		const row = new ToolExecutionComponent("tool", "id", {}, {}, definition, createFakeTui(), process.cwd());
+		const png = {
+			type: "image",
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+		};
+		const text = { type: "text", text: "finished" };
+		row.updateResult({ content: [png, text, png], isError: false }, true);
+		const original = row.render(100).join("\n");
+		expect(original.split(png.data)).toHaveLength(3);
+		row.invalidate();
+		expect(row.render(100).join("\n")).toBe(original);
+		row.setShowImages(false);
+		expect(row.render(100).join("\n")).not.toContain(png.data);
+		row.setShowImages(true);
+		expect(row.render(100).join("\n").split(png.data)).toHaveLength(3);
+		row.updateResult({ content: [text], isError: false });
+		const finished = row.render(100).join("\n");
+		expect(finished).toContain("finished");
+		expect(finished).not.toContain(png.data);
 	});
 
 	test("self-rendered empty tool rows take no layout space", () => {
@@ -219,6 +244,37 @@ describe("ToolExecutionComponent parity", () => {
 		expect(rendered).not.toMatch(/line-4000[^\n]*\n[^\S\n]*\n[^\S\n]*\n \[Full output:/);
 		expect(rendered).toContain("Truncated: showing 2000 of 4000 lines");
 		expect(rendered).not.toContain("[Showing lines 2001-4000 of 4000. Full output:");
+	});
+
+	test("bash results draw the same without structuredContent, which the TUI does not keep", async () => {
+		const operations: BashOperations = {
+			exec: async (_command, _cwd, { onData }) => {
+				for (let i = 1; i <= 4000; i++) onData(Buffer.from(`line-${i} ${"x".repeat(200)}\n`));
+				return { exitCode: 3 };
+			},
+		};
+		const tool = createBashToolDefinition(process.cwd(), { operations, exposeSessionEnvironment: false });
+		const result = await tool.execute("tool-bash-sc", { command: "big" }, undefined, undefined, {} as never);
+		expect(JSON.stringify(result.structuredContent).length).toBeGreaterThan(500_000);
+		const render = (shown: Parameters<ToolExecutionComponent["updateResult"]>[0]) => {
+			const component = new ToolExecutionComponent(
+				"bash",
+				"tool-bash-sc",
+				{ command: "big" },
+				{},
+				tool,
+				createFakeTui(),
+				process.cwd(),
+			);
+			component.updateResult(shown, false);
+			const collapsed = component.render(120).join("\n");
+			component.setExpanded(true);
+			return [collapsed, component.render(120).join("\n")];
+		};
+		const full = render({ ...result, isError: true, durationMs: 1234 });
+		const kept = render({ content: result.content, details: result.details, isError: true, durationMs: 1234 });
+		expect(kept).toEqual(full);
+		expect(stripAnsi(full[1]!)).toContain("line-4000");
 	});
 
 	// Issue #9628: keep short durations precise and make long shell durations readable.
@@ -531,6 +587,59 @@ describe("ToolExecutionComponent parity", () => {
 		expect(rendered).not.toContain("two\n\n");
 	});
 
+	// #9265: every argument delta re-ran the call renderer; a streamed `write` re-highlighted its whole content each time.
+	test("renders streamed partial arguments once per frame, with the latest arguments", () => {
+		const write = createWriteToolDefinition(process.cwd());
+		let renderCalls = 0;
+		const counted: typeof write = {
+			...write,
+			renderCall: (...args) => {
+				renderCalls++;
+				return write.renderCall!(...args);
+			},
+		};
+		let renderRequests = 0;
+		const tui = { requestRender: () => renderRequests++ } as unknown as TUI;
+		const component = new ToolExecutionComponent("write", "tool-9", {}, {}, counted, tui, ".");
+		const lines = Array.from({ length: 200 }, (_, index) => `const line${index} = ${index};`);
+		const callsBefore = renderCalls;
+		let content = "";
+		for (const line of lines) {
+			content += `${line}\n`;
+			component.updateArgs({ path: "src/file.ts", content });
+		}
+		expect(renderCalls).toBe(callsBefore);
+		expect(renderRequests).toBeGreaterThan(0);
+
+		const streamed = stripAnsi(component.render(120).join("\n"));
+		expect(renderCalls - callsBefore).toBe(1);
+		// The same preview as rendering the final arguments directly.
+		const direct = new ToolExecutionComponent(
+			"write",
+			"tool-10",
+			{ path: "src/file.ts", content },
+			{},
+			write,
+			tui,
+			".",
+		);
+		expect(streamed).toBe(stripAnsi(direct.render(120).join("\n")));
+
+		// More deltas before the next frame: one more renderer run, which shows them all.
+		component.updateArgs({ path: "src/file.ts", content: `${content}const tail = 1;\n` });
+		const final = { path: "src/file.ts", content: `${content}const tail = 2;\n` };
+		component.updateArgs(final);
+		const next = stripAnsi(component.render(120).join("\n"));
+		expect(renderCalls - callsBefore).toBe(2);
+		expect(next).toContain("201 total");
+		expect(next).toBe(
+			stripAnsi(new ToolExecutionComponent("write", "t", final, {}, write, tui, ".").render(120).join("\n")),
+		);
+		// Rendering again without new arguments does not run the renderer.
+		component.render(120);
+		expect(renderCalls - callsBefore).toBe(2);
+	});
+
 	test("trims trailing blank display lines from read results", () => {
 		const component = new ToolExecutionComponent(
 			"read",
@@ -700,6 +809,58 @@ describe("ToolExecutionComponent parity", () => {
 			expect(expanded).toContain(scenario.hidden);
 		});
 	}
+
+	test("only reads inside the current package get compact documentation labels", () => {
+		const cwd = process.cwd();
+		const root = join(cwd, "fixture-pi");
+		const render = (path: string) => {
+			const row = new ToolExecutionComponent(
+				"read",
+				"doc-read",
+				{ path },
+				{},
+				createReadToolDefinition(cwd),
+				createFakeTui(),
+				cwd,
+			);
+			return stripAnsi(row.render(120).join("\n"));
+		};
+		vi.stubEnv("PI_PACKAGE_DIR", root);
+		try {
+			for (const [path, label] of [
+				[join(root, "docs", "AGENTS.md"), "read docs docs/AGENTS.md"],
+				[join(root, "examples", "sub", "hello.ts"), "read docs examples/sub/hello.ts"],
+				[join(root, "docs", "skill", "SKILL.md"), "[skill] skill"],
+			] as const) {
+				expect(render(path)).toContain(label);
+			}
+			for (const parts of [
+				["src", "README.md"],
+				["mydocs", "guide.md"],
+				["..", "other", "docs", "guide.md"],
+			]) {
+				expect(render(join(root, ...parts))).not.toContain("read docs ");
+			}
+			vi.stubEnv("PI_PACKAGE_DIR", join(cwd, "other"));
+			expect(render(join(root, "docs", "guide.md"))).not.toContain("read docs ");
+			expect(render(join(cwd, "other", "docs", "guide.md"))).toContain("read docs docs/guide.md");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	test("renderer maps keep their own shell renderers and preserve explicit tool overrides", () => {
+		const first = createAllToolRenderers();
+		const second = createAllToolRenderers();
+		expect(first).not.toBe(second);
+		for (const name of ["bash", "powershell"] as const) {
+			expect(first[name].renderCall).not.toBe(second[name].renderCall);
+			expect(first[name].renderResult).not.toBe(second[name].renderResult);
+		}
+		const override = { renderCall: vi.fn() };
+		expect(withBuiltInRenderers("read", override)).toEqual({ ...override, renderResult: first.read.renderResult });
+		expect(withBuiltInRenderers("extension-tool", override)).toBe(override);
+	});
 
 	for (const scenario of [
 		{ title: "SKILL.md", path: join(process.cwd(), "attio", "SKILL.md"), compact: "[skill] attio:120-329" },

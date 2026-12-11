@@ -7,6 +7,7 @@ import {
 	type AuthInteraction,
 	type AuthResult,
 	type ClassifierApi,
+	type ClassifierModel,
 	type Credential,
 	type ImageApi,
 	isModelType,
@@ -50,41 +51,67 @@ export interface ExtensionOAuthConfig {
 }
 
 interface ProviderModelConfigBase {
+	/** Model ID. */
 	id: string;
+	/** Display name. */
 	name: string;
+	/** API type override for this model. */
 	api?: string;
+	/** API endpoint URL override for this model. */
 	baseUrl?: string;
+	/** Supported input types. */
 	input: ("text" | "image")[];
+	/** Provider input limits and cache-safe image preprocessing metadata. */
 	inputLimits?: AnyModel["inputLimits"];
+	/** Per-million-token cost rates and optional request-wide input pricing tiers. */
 	cost: AnyModel["cost"];
+	/** Custom headers for this model. */
 	headers?: Record<string, string>;
+	/**
+	 * Place among similar matches in model lists and fuzzy lookups, on one scale across all providers.
+	 * Lower sorts first; unset is 0.
+	 */
+	rank?: number;
+	/** Short note that model lists show next to the model and search. */
+	label?: string;
 }
 
+/** Chat model configuration. Omitted `type` is normalized to `"chat"`. */
 export interface ProviderChatModelConfig extends ProviderModelConfigBase {
 	type?: "chat";
 	api?: Api;
+	/** Whether the model supports extended thinking. */
 	reasoning: boolean;
+	/** Maps pi thinking levels to provider/model-specific values; null marks a level unsupported. */
 	thinkingLevelMap?: Model<Api>["thinkingLevelMap"];
+	/** Best-effort prompt cache lifetime in seconds per retention tier. Unset disables cache warming. */
 	promptCache?: Model<Api>["promptCache"];
+	/** Maximum context window size in tokens. */
 	contextWindow: number;
+	/** Maximum output tokens. */
 	maxTokens: number;
 	samplingParams?: Model<Api>["samplingParams"];
 	samplingParamsByThinkingLevel?: Model<Api>["samplingParamsByThinkingLevel"];
+	/** OpenAI compatibility settings. */
 	compat?: Model<Api>["compat"];
 }
 
+/** Image-generation model configuration. */
 export interface ProviderImageModelConfig extends ProviderModelConfigBase {
 	type: "image";
 	api?: ImageApi;
 	output: ("text" | "image")[];
 }
 
+/** Structured classifier model configuration. */
 export interface ProviderClassifierModelConfig extends ProviderModelConfigBase {
 	type: "classifier";
 	api?: ClassifierApi;
 	contextWindow: number;
+	compat?: ClassifierModel<ClassifierApi>["compat"];
 }
 
+/** Configuration for a model within a provider. */
 export type ProviderModelConfig = ProviderChatModelConfig | ProviderImageModelConfig | ProviderClassifierModelConfig;
 
 /** Input type for the extension registerProvider API. */
@@ -107,6 +134,7 @@ export interface ProviderConfigInput {
 	refreshModels?(context: RefreshModelsContext): Promise<ProviderModelConfig[]>;
 }
 
+/** Whether and how a provider has auth. `configured: false` with `source: "stored"` is a stored credential that does not resolve. */
 export type AuthStatus = {
 	configured: boolean;
 	source?: "stored" | "runtime" | "environment" | "fallback" | "models_json_key" | "models_json_command";
@@ -190,6 +218,7 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 					output: override.cost.output ?? model.cost.output,
 					cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
 					cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
+					imageOutput: override.cost.imageOutput ?? model.cost.imageOutput,
 					tiers: override.cost.tiers ?? model.cost.tiers,
 				}
 			: model.cost,
@@ -324,16 +353,31 @@ function applyModelsJson(
 
 	const models: AnyModel[] = baseModels.map((model) => {
 		const baseUrl = config.oauth === "radius" ? model.baseUrl : (config.baseUrl ?? model.baseUrl);
-		return isModelType(model, "chat")
-			? { ...model, baseUrl, compat: mergeCompat(model.compat, config.compat) }
-			: { ...model, baseUrl };
+		if (isModelType(model, "chat")) return { ...model, baseUrl, compat: mergeCompat(model.compat, config.compat) };
+		// Classifier APIs read their own compat fields, such as how a System One service takes images.
+		if (isModelType(model, "classifier") && config.compat) {
+			return { ...model, baseUrl, compat: { ...model.compat, ...config.compat } };
+		}
+		return { ...model, baseUrl };
 	});
-	for (const definition of config.models ?? []) {
-		const existingIndex = models.findIndex((model) => isModelType(model, "chat") && model.id === definition.id);
-		const defaults = findModelDefaults(models, definition.id, definition.api ?? config.api);
+	if (!config.models?.length) return models;
+	const chatPositions = new Map<string, number>();
+	for (let i = 0; i < models.length; i++) {
+		const model = models[i];
+		if (isModelType(model, "chat") && !chatPositions.has(model.id)) chatPositions.set(model.id, i);
+	}
+	for (const definition of config.models) {
+		const existingIndex = chatPositions.get(definition.id);
+		// API and base URL are the only fields modelFromJson inherits from the catalog.
+		const api = definition.api ?? config.api;
+		const defaults =
+			api && (definition.baseUrl ?? config.baseUrl) ? undefined : findModelDefaults(models, definition.id, api);
 		const model = modelFromJson(providerId, definition, config, defaults);
-		if (existingIndex >= 0) models[existingIndex] = model;
-		else models.push(model);
+		if (existingIndex !== undefined) models[existingIndex] = model;
+		else {
+			chatPositions.set(model.id, models.length);
+			models.push(model);
+		}
 	}
 	return models;
 }
@@ -586,21 +630,26 @@ export function composeModelProvider(
 		options: StreamOptions | undefined,
 		simple: boolean,
 	): AssistantMessageEventStream =>
-		lazyStream(model, async () => {
-			if (extension?.streamSimple && model.api === extension.api) {
-				return extension.streamSimple(model, context, options as SimpleStreamOptions);
-			}
-			if (base && supportsBaseApi(model)) {
+		lazyStream(
+			model,
+			async () => {
+				if (extension?.streamSimple && model.api === extension.api) {
+					return extension.streamSimple(model, context, options as SimpleStreamOptions);
+				}
+				if (base && supportsBaseApi(model)) {
+					return simple
+						? base.streamSimple(model, context, options as SimpleStreamOptions)
+						: base.stream(model, context, options);
+				}
+				const api = getApiProvider(model.api);
+				if (!api) throw new Error(`No API provider registered for api: ${model.api}`);
 				return simple
-					? base.streamSimple(model, context, options as SimpleStreamOptions)
-					: base.stream(model, context, options);
-			}
-			const api = getApiProvider(model.api);
-			if (!api) throw new Error(`No API provider registered for api: ${model.api}`);
-			return simple
-				? api.streamSimple(model, context, options as SimpleStreamOptions)
-				: api.stream(model, context, options);
-		});
+					? api.streamSimple(model, context, options as SimpleStreamOptions)
+					: api.stream(model, context, options);
+			},
+			undefined,
+			options?.signal,
+		);
 
 	const provider: Provider = {
 		id: providerId,
@@ -610,6 +659,9 @@ export function composeModelProvider(
 		auth: { ...(apiKey ? { apiKey } : {}), ...(oauth ? { oauth } : {}) },
 		getModels: () => getAllModels().filter((model) => isModelType(model, "chat")),
 		getAllModels,
+		// Extension hooks read context.credential, so they need the default credential refresh.
+		refreshModelsAuth:
+			extension?.refreshModels || extension?.oauth?.modifyModels ? undefined : base?.refreshModelsAuth,
 		refreshModels:
 			base?.refreshModels || extension?.refreshModels || extension?.oauth?.modifyModels
 				? async (context) => {

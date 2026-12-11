@@ -1,110 +1,15 @@
 /**
  * Theme JSON validation, kept out of `theme.ts` on purpose.
  *
- * Validating user-authored theme files needs typebox, which costs ~17 MB of module graph to import.
- * Palette lookup does not, so a presentation that only uses built-in themes should never pay for it.
- * `main.ts` installs this validator before runtime resource loading; other consumers can opt in with
- * `setThemeJsonValidator()`. Built-in themes do not need validation.
+ * The CLI installs this validator before loading user themes. The generated check validates each document.
+ * An invalid document loads TypeBox's diagnostic formatter to explain the error.
  */
 
-import { type Static, type TProperties, Type } from "typebox";
-import { Value } from "typebox/value";
-import { THEME_TOKENS, type ThemeColorValues, type ThemeTokenDescriptors } from "./theme-tokens.ts";
+import { checkThemeDocument } from "../../../core/config-checks.generated.ts";
+import { loadTypeBoxValue } from "../../../core/typebox-lazy.ts";
+import { getThemeSchemas, type ValidatedThemeJson } from "./theme-schema-definition.ts";
 
-function colorValue(description?: string) {
-	return Type.Union(
-		[
-			Type.String({
-				description:
-					"Hex color (#RGB or #RRGGBB), OKLCH or OKHSL color, variable reference, or empty string for terminal default",
-			}),
-			Type.Integer({
-				minimum: 0,
-				maximum: 255,
-				description: "256-color palette index (0-255)",
-			}),
-		],
-		description ? { description } : {},
-	);
-}
-
-function themeTokenProperties(tokens: ThemeTokenDescriptors): TProperties {
-	const properties: TProperties = {};
-	for (const [name, descriptor] of Object.entries(tokens)) {
-		const schema = colorValue(descriptor.description);
-		properties[name] = descriptor.fallback === undefined ? schema : Type.Optional(schema);
-	}
-	return properties;
-}
-
-/**
- * The schemas, built on first use rather than when this module loads: `main.ts` imports `validateThemeJson` at every start,
- * and only a user-authored theme needs it. Themes are checked with `Value.Check()` against the schema as it is: `Compile()`
- * would generate a checker as source code first.
- */
-function buildThemeSchemas() {
-	const ColorValueSchema = colorValue();
-	const ThemeColorsSchema = Type.Unsafe<ThemeColorValues<ThemeColorValue>>(
-		Type.Object(themeTokenProperties(THEME_TOKENS), {
-			description:
-				"Theme color definitions (scrollbar, thinkingMax, and search highlight colors are optional and use compatible fallbacks)",
-			additionalProperties: false,
-		}),
-	);
-
-	const ThemeJsonSchema = Type.Object(
-		{
-			$schema: Type.Optional(Type.String({ description: "JSON schema reference" })),
-			name: Type.String({
-				pattern: "^[^/]+$",
-				description:
-					"Theme name. Must not contain '/' because it is reserved for automatic light/dark theme settings.",
-			}),
-			appearance: Type.Optional(
-				Type.Union([Type.Literal("dark"), Type.Literal("light")], {
-					description: "Background the theme is designed for. Detected from the theme colors when omitted.",
-				}),
-			),
-			vars: Type.Optional(
-				Type.Record(Type.String(), ColorValueSchema, {
-					description: "Reusable color variables",
-				}),
-			),
-			colors: ThemeColorsSchema,
-			export: Type.Optional(
-				Type.Object(
-					{
-						pageBg: Type.Optional(colorValue("Page background color")),
-						cardBg: Type.Optional(colorValue("Card/container background color")),
-						infoBg: Type.Optional(colorValue("Info sections background (system prompt, notices)")),
-					},
-					{
-						description: "Optional colors for HTML export (defaults derived from userMessageBg if not specified)",
-						additionalProperties: false,
-					},
-				),
-			),
-		},
-		{
-			title: "Pi Coding Agent Theme",
-			description: "Theme schema for Pi coding agent",
-			additionalProperties: false,
-		},
-	);
-	return { ColorValueSchema, ThemeJsonSchema };
-}
-
-let themeSchemas: ReturnType<typeof buildThemeSchemas> | undefined;
-
-/** The theme schemas (for the published JSON Schema and for validation). */
-export function getThemeSchemas(): ReturnType<typeof buildThemeSchemas> {
-	themeSchemas ??= buildThemeSchemas();
-	return themeSchemas;
-}
-
-/** A color: a string (hex, OKLCH or OKHSL, a variable, or "" for the terminal default) or a 256-color palette index. */
-export type ThemeColorValue = string | number;
-export type ValidatedThemeJson = Static<ReturnType<typeof buildThemeSchemas>["ThemeJsonSchema"]>;
+export { getThemeSchemas, type ThemeColorValue, type ValidatedThemeJson } from "./theme-schema-definition.ts";
 
 /** Validate one theme document, throwing a message that names the offending tokens. */
 export function validateThemeJson(label: string, json: unknown): ValidatedThemeJson {
@@ -120,8 +25,9 @@ export function validateThemeJson(label: string, json: unknown): ValidatedThemeJ
 		);
 	}
 
-	const { ThemeJsonSchema } = getThemeSchemas();
-	if (!Value.Check(ThemeJsonSchema, json)) {
+	if (!checkThemeDocument(json)) {
+		const { ThemeJsonSchema } = getThemeSchemas();
+		const { Value } = loadTypeBoxValue();
 		const errors = Array.from(Value.Errors(ThemeJsonSchema, json));
 		const missingColors = new Set<string>();
 		const otherErrors: string[] = [];

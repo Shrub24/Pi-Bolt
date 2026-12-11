@@ -14,7 +14,7 @@
 #   PIBOLT_CHANNEL   stable (the latest release; the default) or beta (the newest release, pre-releases included), for this
 #                    installation and its updates (`pi-bolt update --channel` changes it)
 #   PIBOLT_VARIANT   x64 (default), x64-baseline (any x86-64 CPU; picked when the CPU has no AVX2 and the release has one) or
-#                    x64-jit
+#                    jit (x64-jit)
 #   PIBOLT_INSTALL   where to install (default: %USERPROFILE%\.pi-bolt)
 #   PIBOLT_NO_PATH=1 leave PATH as it is: do not add the installation, nor take another variant off (pi-bolt update sets it)
 #   PIBOLT_YES=1     do not ask: take the default action and do not offer to start Pi-Bolt
@@ -25,7 +25,10 @@
 #                    without asking. Without it the installer asks when it can; a run that cannot ask, or PIBOLT_YES=1,
 #                    installs none.
 #   PIBOLT_DOWNLOAD_BASE  a mirror of a release to download everything from (its SHA256SUMS.sig too)
-#   PIBOLT_ALLOW_UNSIGNED=1  install a release whose checksums have no signature (a build of your own); never needed otherwise
+#   PIBOLT_ALLOW_UNSIGNED  the SHA-256 of a release's SHA256SUMS (the installer shows it), to install that download although it
+#                    has no signature (a build of your own); never needed otherwise. It matches those checksums only, so a
+#                    value left in the environment does nothing for another download. A signature that does not verify always
+#                    stops the install.
 #
 # A folder given in PIBOLT_INSTALL outside your profile is made yours, SYSTEM's and the Administrators' only.
 
@@ -112,7 +115,15 @@ function Get-Ed25519Multiple($curve, $scalar, $point) {
 	$sum
 }
 
-# Whether $signature (64 bytes) is $publicKey's (32 bytes) signature of $message.
+# Whether $point's order is 1, 2, 4 or 8 ([8]P is the neutral point, X = 0 and Y = Z). Neither a public key nor a signature's R
+# has one; with them, a "signature" can verify for any message.
+function Test-Ed25519SmallOrder($curve, $point) {
+	$eight = Get-Ed25519Multiple $curve ([System.Numerics.BigInteger]8) $point
+	(Get-Ed25519Mod $curve $eight[0]).IsZero -and (Get-Ed25519Mod $curve ($eight[1] - $eight[2])).IsZero
+}
+
+# Whether $signature (64 bytes) is $publicKey's (32 bytes) signature of $message. Strict: A and R must be canonical encodings of
+# points on the curve (y < p; x = 0 only with its sign bit 0) of more than small order, and s below L (RFC 8032, 5.1.7).
 function Test-Ed25519Signature([byte[]]$publicKey, [byte[]]$message, [byte[]]$signature) {
 	if ($publicKey.Length -ne 32 -or $signature.Length -ne 64) { return $false }
 	if ($null -eq $message) { $message = [byte[]]::new(0) }
@@ -120,6 +131,7 @@ function Test-Ed25519Signature([byte[]]$publicKey, [byte[]]$message, [byte[]]$si
 	$A = Get-Ed25519Point $curve $publicKey
 	$R = Get-Ed25519Point $curve ([byte[]]$signature[0..31])
 	if ($null -eq $A -or $null -eq $R) { return $false }
+	if ((Test-Ed25519SmallOrder $curve $A) -or (Test-Ed25519SmallOrder $curve $R)) { return $false }
 	$s = ConvertFrom-Ed25519Bytes ([byte[]]$signature[32..63])
 	if ($s -ge $curve.L) { return $false }
 	$sha = [System.Security.Cryptography.SHA512]::Create()
@@ -162,6 +174,14 @@ function Stop-PiBolt([string]$message) {
 }
 
 # --- Steps ------------------------------------------------------------------------------------------------------------
+
+# Whether the user let the download whose SHA256SUMS has the SHA-256 $hash be installed without a signature:
+# PIBOLT_ALLOW_UNSIGNED is that SHA-256, which no other download has (a value kept in the environment does not let another
+# release in). Never in the npm package's first run (PIBOLT_LAUNCHER).
+function Test-PiBoltUnsignedAllowed([string]$hash) {
+	$allowed = $env:PIBOLT_ALLOW_UNSIGNED
+	$env:PIBOLT_LAUNCHER -ne '1' -and $allowed -and $allowed.Trim().ToLowerInvariant() -eq $hash
+}
 
 function Test-PiBoltPrerequisites {
 	$problems = @()
@@ -453,9 +473,13 @@ function Install-PiBoltRelease($state) {
 				Stop-PiBolt "the release's signature does not verify: the download is not Pi-Bolt's. Nothing was installed."
 			}
 			$signed = $true
-		} elseif ($env:PIBOLT_ALLOW_UNSIGNED -ne '1') {
+		} else {
 			# (A mirror, PIBOLT_DOWNLOAD_BASE, copies the signature too: it is not a reason to do without it.)
-			Stop-PiBolt "the release has no signature (SHA256SUMS.sig), and every Windows release is signed. Nothing was installed."
+			$sumsHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sums).Hash.ToLowerInvariant()
+			if (-not (Test-PiBoltUnsignedAllowed $sumsHash)) {
+				$stale = if ($env:PIBOLT_ALLOW_UNSIGNED) { ' (PIBOLT_ALLOW_UNSIGNED is set, but not to this download''s SHA-256: it applies to one download only)' } else { '' }
+				Stop-PiBolt "the release has no signature (SHA256SUMS.sig), and every Windows release is signed. Nothing was installed$stale. Only for a build of your own: run the installer again with PIBOLT_ALLOW_UNSIGNED=$sumsHash, the SHA-256 of its SHA256SUMS."
+			}
 		}
 		# The signature covers the files, and the first line says which release they are: without it, an older release (signed all the
 		# same) could be served as a newer one.
@@ -540,10 +564,12 @@ function Install-PiBoltRelease($state) {
 			}
 		}
 		Install-PiBoltFiles (Join-Path $unpacked $name) $state.Dir
+		# No build ships the mobile UI skill: the copy an earlier build left in this folder goes.
+		Remove-Item -LiteralPath (Join-Path $state.Dir 'skills\pibolt-mobile-ui') -Recurse -Force -ErrorAction SilentlyContinue
 		Clear-PiBoltProgress
 		$size = (Get-Item -LiteralPath $file).Length
 		Write-Host ("  $green" + 'ok' + "$reset install complete $dim($($state.Platform)-$($state.Variant), $(Format-MB $size) MB from $from$(if ($signed) { ', signature verified' }))$reset")
-		if (-not $signed) { Write-Host "  ${dim}note: $from has no signature for this release (SHA256SUMS.sig): only its checksum was verified$reset" }
+		if (-not $signed) { [Console]::Error.WriteLine("  $bold${red}WARNING:$reset $from has no signature for this release (SHA256SUMS.sig). It was installed because PIBOLT_ALLOW_UNSIGNED is the SHA-256 of its SHA256SUMS: that checksum is all that shows what it is.") }
 	} finally {
 		Clear-PiBoltProgress
 		Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -590,8 +616,7 @@ function Add-PiBoltToPath([string]$dir, [bool]$existed = $false) {
 			return
 		}
 		if (Test-PiBoltCanAsk) {
-			Write-Host -NoNewline "`nAdd $dir to your PATH (for your user account)? [Y/n] "
-			$answer = Read-Host
+			$answer = Read-PiBoltAnswer "`nAdd $dir to your PATH (for your user account)? [Y/n] "
 			if ($answer -match '^(n|no)$') {
 				Write-Host "Not added. Run Pi-Bolt as:`n`n  & '$dir\pi-bolt.exe'"
 				return
@@ -621,6 +646,21 @@ function Test-PiBoltCanAsk { $env:PIBOLT_YES -ne '1' -and [Environment]::UserInt
 
 function Read-PiBoltKey {
 	try { return [string][Console]::ReadKey($true).KeyChar } catch { return '' }
+}
+
+# Clear-PiBoltTypeahead: drops what was typed at the console before a question. Read-PiBoltKey takes one key, so the Enter typed
+# after it stays in the console's input, and would answer the next question with its default (#103). Without a console to read
+# (input redirected, say) [Console]::KeyAvailable throws, and nothing was typed ahead.
+function Clear-PiBoltTypeahead {
+	try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
+}
+
+# Read-PiBoltAnswer PROMPT: asks a question and returns the line typed after it. What was typed before is dropped before the
+# question is shown, so an answer typed as soon as it appears is kept.
+function Read-PiBoltAnswer([string]$prompt) {
+	Clear-PiBoltTypeahead
+	Write-Host -NoNewline $prompt
+	Read-Host
 }
 
 function Select-PiBoltAction($state) {
@@ -747,8 +787,7 @@ function Install-PiBoltExtensions($state) {
 	if (-not $choice) {
 		Write-Host "`n${bold}Optional extensions by OpenSec$reset $dim(open source, built for Pi-Bolt)$reset`n"
 		foreach ($e in $wanted) { Write-Host ("  $cyan{0,-22}$reset {1}" -f $e.Package, $e.What) }
-		Write-Host -NoNewline "`nInstall them? [Y/n] "
-		if ((Read-Host) -match '^(n|no)$') { Write-Host "${dim}You can install them later with: pi-bolt install --pi-bolt npm:<name>$reset"; return }
+		if ((Read-PiBoltAnswer "`nInstall them? [Y/n] ") -match '^(n|no)$') { Write-Host "${dim}You can install them later with: pi-bolt install --pi-bolt npm:<name>$reset"; return }
 	}
 	$registry = if ($env:PIBOLT_NPM_REGISTRY) { $env:PIBOLT_NPM_REGISTRY.TrimEnd('/') } else { 'https://registry.npmjs.org' }
 	foreach ($e in $wanted) {
@@ -810,7 +849,8 @@ function Install-PiBolt {
 	$source = if ($env:PIBOLT_SOURCE) { $env:PIBOLT_SOURCE } else { 'auto' }
 	if ($source -notin 'auto', 'npm', 'github') { Stop-PiBolt 'PIBOLT_SOURCE must be auto, npm or github' }
 	$variant = $env:PIBOLT_VARIANT
-	if ($variant -and $variant -notin 'x64', 'x64-baseline', 'x64-jit') { Stop-PiBolt 'PIBOLT_VARIANT must be x64, x64-baseline or x64-jit' }
+	if ($variant -eq 'jit') { $variant = 'x64-jit' }
+	if ($variant -and $variant -notin 'x64', 'x64-baseline', 'x64-jit') { Stop-PiBolt 'PIBOLT_VARIANT must be x64, x64-baseline, x64-jit or jit' }
 	# Which release: the latest is looked up once (where its page redirects to), and everything is downloaded from that tag, so a
 	# release published meanwhile cannot mix two. The version is then checked against the signed checksums.
 	$shown = ''
@@ -874,7 +914,7 @@ function Install-PiBolt {
 			Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
 			if (Test-Path -LiteralPath $dir.FullName) { Write-Host "  ${dim}$($dir.FullName) is in use (is Pi-Bolt running?): close it, then remove the folder$reset" }
 		}
-		foreach ($item in 'cache', 'compile.json', 'channel') {
+		foreach ($item in 'cache', 'compile.json', 'channel', 'auto-update.json', 'auto-update.log', 'auto-update.lock', 'auto-update.skip') {
 			Remove-Item -LiteralPath (Join-Path $install $item) -Recurse -Force -ErrorAction SilentlyContinue
 		}
 		if ((Test-Path -LiteralPath $install) -and -not (Get-ChildItem -LiteralPath $install -Force)) { Remove-Item -LiteralPath $install -Force }
@@ -890,14 +930,16 @@ function Install-PiBolt {
 	# that Pi, if it is started before Pi-Bolt, does not find them (an earlier installer put them there).
 	Push-Location -LiteralPath $state.Dir
 	try { & $exe list *> $null } catch { } finally { Pop-Location }
+	# A remote control service that runs (an earlier version's) is restarted, so it runs this version; nothing when none runs.
+	Push-Location -LiteralPath $state.Dir
+	try { & $exe service restart *> $null } catch { } finally { Pop-Location }
 	$word = if ($action -eq 'reinstall' -and $state.Installed -and $state.Installed -ne $state.Shown) { 'updated' } elseif ($action -eq 'reinstall') { 'reinstalled' } else { 'installed' }
 	Write-Host "`nPi-Bolt $($state.Shown) was $word successfully $dim(Pi $(& $exe --version))$reset."
 	Add-PiBoltToPath $state.Dir ([bool]$state.Existed)
 	Install-PiBoltExtensions $state
 	if ((Get-Command pi-bolt -ErrorAction SilentlyContinue).Source -ieq $exe) { Write-Host "`nRun it with: ${bold}pi-bolt$reset" }
 	if ((Test-PiBoltCanAsk) -and $env:PIBOLT_NO_START -ne '1') {
-		Write-Host -NoNewline "`nStart pi-bolt now? [Y/n] "
-		if ((Read-Host) -notmatch '^(n|no)$') { Write-Host ''; & $exe }
+		if ((Read-PiBoltAnswer "`nStart pi-bolt now? [Y/n] ") -notmatch '^(n|no)$') { Write-Host ''; & $exe }
 	}
 }
 

@@ -1,6 +1,6 @@
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, win32 } from "node:path";
 import { spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 import { isProgramFile, windowsPathDirectories } from "./windows-path.ts";
@@ -8,20 +8,28 @@ import { isProgramFile, windowsPathDirectories } from "./windows-path.ts";
 export interface ShellConfig {
 	shell: string;
 	args: string[];
-	commandTransport?: "argv" | "stdin";
+	/** How the command reaches the shell: appended to `args` (default), written to stdin, or set in `SHELL_COMMAND_ENV_VAR`. */
+	commandTransport?: "argv" | "stdin" | "env";
 }
 
-/**
- * Find bash executable on PATH (cross-platform)
- */
+/** Environment variable that carries the command when `commandTransport` is `"env"`. */
+export const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+
+// Keep in sync with packages/durable/src/env/node.ts.
 function isLegacyWslBashPath(path: string): boolean {
-	const normalized = path.replace(/\//g, "\\").toLowerCase();
-	// System32's bash.exe, and the WSL Store app's alias in %LOCALAPPDATA%\Microsoft\WindowsApps (on the user's PATH whenever
-	// WSL is installed from the Store): both start WSL's bash, which reads the command from stdin.
-	return (
-		/^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized) ||
-		/\\microsoft\\windowsapps\\bash\.exe$/.test(normalized)
-	);
+	const normalized = win32.normalize(path).toLowerCase();
+	// The WSL Store app's alias in %LOCALAPPDATA%\Microsoft\WindowsApps (on the user's PATH whenever WSL is installed from
+	// the Store) starts WSL's bash too, which reads the command from stdin.
+	if (/\\microsoft\\windowsapps\\bash\.exe$/.test(normalized)) return true;
+	const systemRoot = process.env.SystemRoot;
+	if (systemRoot) {
+		if (!/^[a-z]:[\\/]/i.test(systemRoot)) return false;
+		return ["System32", "Sysnative"].some(
+			(directory) => normalized === win32.join(systemRoot, directory, "bash.exe").toLowerCase(),
+		);
+	}
+	// Fall back to conventional launcher paths only when the Windows directory is unknown.
+	return /^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized);
 }
 
 /**
@@ -44,8 +52,44 @@ function gitBashCandidates(): string[] {
 	return candidates;
 }
 
+// Keep in sync with packages/durable/src/env/node.ts.
+// Bash builds for Windows (Git Bash, MSYS2, Cygwin) parse their command line with the Cygwin
+// runtime, which silently cuts quoted arguments after about 8 KB and splits unquoted ones at
+// newlines (#12340), so `bash -c <command>` can run only part of a command. The command goes in
+// an environment variable instead, which arrives whole or not at all. The runner drops the
+// variable before the command runs so child processes do not inherit it, and fails if it is
+// missing, for callers that still append the command to `args`. The `unset` shares the
+// command's first line, so `$LINENO` and error line numbers match `bash -c`; `--` keeps a
+// command that starts with `-` from being read as an option of `eval`.
+const WINDOWS_ENV_COMMAND_RUNNER = `: "\${${SHELL_COMMAND_ENV_VAR}?pi: the command was not passed in ${SHELL_COMMAND_ENV_VAR}}"; eval -- "unset ${SHELL_COMMAND_ENV_VAR}; $${SHELL_COMMAND_ENV_VAR}"`;
+
 function getBashShellConfig(shell: string): ShellConfig {
-	return isLegacyWslBashPath(shell) ? { shell, args: ["-s"], commandTransport: "stdin" } : { shell, args: ["-c"] };
+	if (isLegacyWslBashPath(shell)) return { shell, args: ["-s"], commandTransport: "stdin" };
+	if (process.platform === "win32" && isWindowsBashPath(shell)) {
+		return { shell, args: ["-c", WINDOWS_ENV_COMMAND_RUNNER], commandTransport: "env" };
+	}
+	return { shell, args: ["-c"] };
+}
+
+// Other custom shells keep argv. Launchers under WindowsApps (the `bash.exe` alias and its
+// package directories) start WSL, which does not receive Windows environment variables.
+function isWindowsBashPath(path: string): boolean {
+	const segments = win32.normalize(path).toLowerCase().split("\\");
+	const name = segments.pop();
+	return (name === "bash.exe" || name === "bash") && !segments.includes("windowsapps");
+}
+
+// Matches harness-v2's pathExists (packages/durable/src/env/node.ts).
+// On Unix this is identical to existsSync() (both are access(F_OK)), just
+// spelled with try/catch. On Windows we explicitly avoid existsSync(): its
+// extra stat check rejects runnable Store aliases (nodejs/node#36790).
+function shellPathExists(path: string): boolean {
+	try {
+		accessSync(path, constants.F_OK);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 // Windows: what a PATH lookup found, by PATH and name. The shell tools look their shell up on every call, and starting
@@ -59,10 +103,10 @@ function findExecutableOnPath(executable: string, accept?: (file: string) => boo
 		const path = process.env.PATH ?? "";
 		const key = `${path}\0${executable}\0${accept ? "filtered" : ""}`;
 		const cached = foundOnWindowsPath.get(key);
-		if (cached && existsSync(cached)) return cached;
+		if (cached && shellPathExists(cached)) return cached;
 		for (const dir of windowsPathDirectories(path)) {
-			if (!isAbsolute(dir)) continue;
-			const file = join(dir, executable);
+			if (!win32.isAbsolute(dir)) continue;
+			const file = win32.join(dir, executable);
 			if ((!accept || accept(file)) && isProgramFile(file)) {
 				foundOnWindowsPath.set(key, file);
 				return file;
@@ -86,11 +130,33 @@ function findExecutableOnPath(executable: string, accept?: (file: string) => boo
 	return null;
 }
 
+// Keep in sync with packages/durable/src/env/node.ts.
+// Git for Windows reports its POSIX shell as `<root>/usr/bin/sh.exe`.
+const GIT_FOR_WINDOWS_SHELL_SUFFIX = win32.join("usr", "bin", "sh.exe");
+
+/**
+ * Find Git Bash of the Git for Windows installation whose git.exe is on PATH. Git itself reports
+ * where it is installed (`git var GIT_SHELL_PATH`, Git 2.47+), so this works for any install
+ * directory and any PATH layout (`cmd`, `bin`, `mingw64\bin`, `ucrt64\bin`, package-manager shims).
+ * It returns `<root>\bin\bash.exe`, not the shell Git reports: that launcher sets up MSYSTEM and
+ * PATH, without which `usr\bin\bash.exe` cannot find tools like `ls`.
+ */
+function findGitBashOfGitOnPath(): string | null {
+	const git = findExecutableOnPath("git.exe");
+	if (!git) return null;
+	const result = spawnSync(git, ["var", "GIT_SHELL_PATH"], { encoding: "utf-8", timeout: 5000, windowsHide: true });
+	if (result.status !== 0) return null;
+	const gitShell = win32.normalize(result.stdout.trim());
+	if (!gitShell.toLowerCase().endsWith(`\\${GIT_FOR_WINDOWS_SHELL_SUFFIX}`)) return null;
+	const bash = win32.join(gitShell.slice(0, -GIT_FOR_WINDOWS_SHELL_SUFFIX.length), "bin", "bash.exe");
+	return shellPathExists(bash) ? bash : null;
+}
+
 /**
  * Resolve shell configuration based on platform and an optional explicit shell path.
  * Resolution order:
  * 1. User-specified shellPath
- * 2. On Windows: Git Bash in known locations, then bash on PATH
+ * 2. On Windows: Git Bash in known locations, then Git Bash of git on PATH, then bash on PATH
  * 3. On Unix: /bin/bash, then bash on PATH, then fallback to sh
  */
 export function getShellConfig(customShellPath?: string): ShellConfig {
@@ -104,7 +170,7 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 					"PowerShell commands go through the powershell tool. Remove shellPath, or set it to a bash.exe.",
 			);
 		}
-		if (existsSync(customShellPath)) {
+		if (shellPathExists(customShellPath)) {
 			return getBashShellConfig(customShellPath);
 		}
 		throw new Error(`Custom shell path not found: ${customShellPath}`);
@@ -125,12 +191,19 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 		paths.push(...gitBashCandidates());
 
 		for (const path of paths) {
-			if (existsSync(path)) {
+			if (shellPathExists(path)) {
 				return getBashShellConfig(path);
 			}
 		}
 
-		// 3. Fallback: search bash.exe on PATH (Cygwin, MSYS2, then WSL's launchers last)
+		// 3. Git Bash installed elsewhere, found through git on PATH. This must precede the generic
+		// bash.exe lookup, which usually finds the WSL launcher in System32 first.
+		const gitBash = findGitBashOfGitOnPath();
+		if (gitBash) {
+			return getBashShellConfig(gitBash);
+		}
+
+		// 4. Fallback: search bash.exe on PATH (Cygwin, MSYS2, then WSL's launchers last)
 		const bashOnPath = findExecutableOnPath("bash.exe", (file) => !isLegacyWslBashPath(file));
 		if (bashOnPath) {
 			return getBashShellConfig(bashOnPath);
@@ -145,12 +218,13 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 				`  1. Install Git for Windows: https://git-scm.com/download/win\n` +
 				`  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n` +
 				"  3. Set shellPath in settings.json\n\n" +
-				`Searched Git Bash in:\n${paths.map((p) => `  ${p}`).join("\n")}`,
+				`Searched Git Bash in:\n${paths.map((p) => `  ${p}`).join("\n")}\n` +
+				"  the Git for Windows installation of git.exe on PATH",
 		);
 	}
 
 	// Unix: try /bin/bash, then bash on PATH, then fallback to sh
-	if (existsSync("/bin/bash")) {
+	if (shellPathExists("/bin/bash")) {
 		return getBashShellConfig("/bin/bash");
 	}
 
@@ -170,7 +244,21 @@ export function getPowerShellConfig(): ShellConfig {
 		throw new Error("The powershell tool is only available on Windows.");
 	}
 
-	const shell = findExecutableOnPath("pwsh.exe") ?? findExecutableOnPath("powershell.exe");
+	let shell = findExecutableOnPath("pwsh.exe");
+	// Installation directories may be on any drive and need not be on PATH.
+	const programFiles = process.env.ProgramFiles;
+	if (!shell && programFiles) {
+		const pwsh7 = win32.join(programFiles, "PowerShell", "7", "pwsh.exe");
+		if (shellPathExists(pwsh7)) shell = pwsh7;
+	}
+
+	shell ??= findExecutableOnPath("powershell.exe");
+	const systemRoot = process.env.SystemRoot;
+	if (!shell && systemRoot) {
+		const windowsPowerShell = win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+		if (shellPathExists(windowsPowerShell)) shell = windowsPowerShell;
+	}
+
 	if (!shell) {
 		throw new Error("No PowerShell executable found. Install PowerShell or add powershell.exe/pwsh.exe to PATH.");
 	}
@@ -180,27 +268,27 @@ export function getPowerShellConfig(): ShellConfig {
 
 export function getShellEnv(): NodeJS.ProcessEnv {
 	const binDir = getBinDir();
-	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-	const currentPath = process.env[pathKey] ?? "";
+	const env = { ...process.env };
+	const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const currentPath = env[pathKey] ?? "";
 	const pathEntries = currentPath.split(delimiter).filter(Boolean);
 	const hasBinDir = pathEntries.includes(binDir);
 	const updatedPath = hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter);
 
-	return {
-		...process.env,
-		[pathKey]: updatedPath,
-	};
+	env[pathKey] = updatedPath;
+	return env;
 }
 
 /**
  * Sanitize binary output for display/storage.
  * Removes characters that crash string-width or cause display issues:
- * - Control characters (except tab, newline, carriage return)
+ * - Control characters (except tab, newline, carriage return), DEL, and C1 controls (U+0080..U+009F, which some
+ *   terminals act on as escape sequences: U+009B starts a CSI sequence, U+009D an OSC one)
  * - Unicode interlinear annotation characters U+FFF9..U+FFFB (crash string-width due to a bug)
  */
 export function sanitizeBinaryOutput(str: string): string {
 	// All removed characters are single UTF-16 code units, so surrogate pairs are never split.
-	return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFF9-\uFFFB]/g, "");
+	return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\uFFF9-\uFFFB]/g, "");
 }
 
 /**
@@ -432,52 +520,46 @@ export function untrackDetachedChildPid(pid: number): void {
 	}
 }
 
+/** Kill every tracked shell process tree. On Windows this blocks until taskkill finishes. */
 export function killTrackedDetachedChildren(): void {
-	for (const pid of trackedDetachedChildPids) {
-		killProcessTree(pid, { sync: true });
+	if (trackedDetachedChildPids.size === 0) return;
+	if (process.platform === "win32") {
+		// Callers exit right after this. Exiting kills the shell (libuv's job object), and taskkill /T
+		// then no longer finds the shell's descendants, so wait for taskkill. windowsHide gives it its own
+		// console, so a console close (SIGHUP) does not end it too. One taskkill for all trees, then what
+		// it does not reach (see killProcessTree).
+		const pids = [...trackedDetachedChildPids];
+		const cleanups = pids.map(takeWindowsTreeCleanup);
+		try {
+			spawnSync(getTaskkillPath(), ["/F", "/T", ...pids.flatMap((pid) => ["/PID", String(pid)])], {
+				stdio: "ignore",
+				timeout: 2000,
+				windowsHide: true,
+			});
+		} catch {}
+		for (const cleanup of cleanups) cleanup();
+	} else {
+		for (const pid of trackedDetachedChildPids) {
+			killProcessTree(pid);
+		}
 	}
 	trackedDetachedChildPids.clear();
+}
+
+// Use the trusted System32 executable so cleanup does not depend on PATH.
+function getTaskkillPath(): string {
+	return join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
 }
 
 /**
  * Kill a process and all its children (cross-platform)
  */
-export function killProcessTree(pid: number, options?: { sync?: boolean }): void {
+export function killProcessTree(pid: number): void {
 	if (process.platform === "win32") {
-		// taskkill first, while the shell is there to walk the tree from; then, once it is done, what it does not reach:
-		// - the job of the tool's shell (see getWindowsJobs): everything started in it, whatever its parent. (Ended first, it
-		//   would end the shell, and a process the shell started before it was in the job, outside it, would then be reached
-		//   by neither: under load, Git Bash's launcher can have started bash, and bash a program, by then.)
-		// - a Cygwin-family shell's processes, by its group's variable (see killMsysGroup), whatever their parents. (Before
-		//   taskkill, it would end the processes that stand for a native program bash started, the parents of that program's
-		//   own tree, which taskkill would then no longer reach.)
-		// (The job is this kill's from here: the shell's exit, which taskkill brings, does not close it.)
-		const job = windowsJobOfPid.get(pid);
-		windowsJobOfPid.delete(pid);
-		const msys = msysGroupOfPid.get(pid);
-		let after = false;
-		const killRest = () => {
-			if (after) return;
-			after = true;
-			if (job !== undefined) {
-				try {
-					getWindowsJobs()?.terminate(job);
-					getWindowsJobs()?.close(job);
-				} catch {}
-			}
-			if (msys) killMsysGroup(msys.bash, msys.group);
-		};
-		// Use the trusted System32 executable so cleanup does not depend on PATH.
-		const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+		const killRest = takeWindowsTreeCleanup(pid);
+		// The trusted System32 executable, so cleanup does not depend on PATH.
+		const taskkill = getTaskkillPath();
 		const taskkillArgs = ["/F", "/T", "/PID", String(pid)];
-		if (options?.sync) {
-			// Pi is exiting: there is no later to wait for.
-			try {
-				spawnSync(taskkill, taskkillArgs, { stdio: "ignore", windowsHide: true, timeout: 5000 });
-			} catch {}
-			killRest();
-			return;
-		}
 		try {
 			const child = spawn(taskkill, taskkillArgs, {
 				stdio: "ignore",
@@ -492,6 +574,19 @@ export function killProcessTree(pid: number, options?: { sync?: boolean }): void
 			killRest();
 		}
 	} else {
+		if (process.platform === "darwin") {
+			// macOS signals group members individually after releasing the group lock. A killed
+			// child can wake its waiting shell before that shell is signalled, letting `a; b`
+			// start b during cancellation (#11252). Stop the group first to reduce this race;
+			// this is best-effort, not an atomic freeze. SIGKILL also kills stopped processes.
+			// Linux holds tasklist_lock across group signalling; child exit notification needs
+			// its write lock, so the shell is signalled before observing the killed child's exit.
+			try {
+				process.kill(-pid, "SIGSTOP");
+			} catch {
+				// A failed stop must not prevent the kill attempt or its single-process fallback.
+			}
+		}
 		// Use SIGKILL on Unix/Linux/Mac
 		try {
 			process.kill(-pid, "SIGKILL");
@@ -504,4 +599,33 @@ export function killProcessTree(pid: number, options?: { sync?: boolean }): void
 			}
 		}
 	}
+}
+
+/**
+ * What ends the rest of a tool shell's tree on Windows once taskkill is done, taken out of the tracking maps.
+ */
+function takeWindowsTreeCleanup(pid: number): () => void {
+	// taskkill first, while the shell is there to walk the tree from; then, once it is done, what it does not reach:
+	// - the job of the tool's shell (see getWindowsJobs): everything started in it, whatever its parent. (Ended first, it
+	//   would end the shell, and a process the shell started before it was in the job, outside it, would then be reached
+	//   by neither: under load, Git Bash's launcher can have started bash, and bash a program, by then.)
+	// - a Cygwin-family shell's processes, by its group's variable (see killMsysGroup), whatever their parents. (Before
+	//   taskkill, it would end the processes that stand for a native program bash started, the parents of that program's
+	//   own tree, which taskkill would then no longer reach.)
+	// (The job is this kill's from here: the shell's exit, which taskkill brings, does not close it.)
+	const job = windowsJobOfPid.get(pid);
+	windowsJobOfPid.delete(pid);
+	const msys = msysGroupOfPid.get(pid);
+	let after = false;
+	return () => {
+		if (after) return;
+		after = true;
+		if (job !== undefined) {
+			try {
+				getWindowsJobs()?.terminate(job);
+				getWindowsJobs()?.close(job);
+			} catch {}
+		}
+		if (msys) killMsysGroup(msys.bash, msys.group);
+	};
 }

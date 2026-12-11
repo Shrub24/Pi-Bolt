@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel, streamSimple } from "../src/compat.ts";
+import type { Context, Model } from "../src/types.ts";
+import { forgetReusableClients } from "../src/utils/sdk-client.ts";
 
 // Empty tools arrays must NOT be serialized as `tools: []` — some OpenAI-compatible
 // backends (e.g. DashScope / Aliyun Qwen via compatible-mode) reject the request with
@@ -55,6 +57,8 @@ vi.mock("openai", () => {
 
 describe("openai-completions empty tools handling", () => {
 	beforeEach(() => {
+		// Each test checks the options a new client is made with.
+		forgetReusableClients();
 		mockState.lastParams = undefined;
 		mockState.lastClientOptions = undefined;
 	});
@@ -128,7 +132,7 @@ describe("openai-completions empty tools handling", () => {
 
 	it("clamps default maxTokens to remaining context", async () => {
 		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
-		const model = { ...baseModel, api: "openai-completions", contextWindow: 10000, maxTokens: 8000 } as const;
+		const model = { ...baseModel, api: "openai-completions", contextWindow: 20000, maxTokens: 16000 } as const;
 
 		await streamSimple(
 			model,
@@ -140,31 +144,31 @@ describe("openai-completions empty tools handling", () => {
 
 		const params = mockState.lastParams as { max_tokens?: number; max_completion_tokens?: number };
 		expect(params.max_tokens).toBeUndefined();
-		expect(params.max_completion_tokens).toBe(3618);
+		expect(params.max_completion_tokens).toBe(13618);
 	});
 
 	it("clamps explicit maxTokens to remaining context", async () => {
 		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
-		const model = { ...baseModel, api: "openai-completions", contextWindow: 10000, maxTokens: 8000 } as const;
+		const model = { ...baseModel, api: "openai-completions", contextWindow: 20000, maxTokens: 16000 } as const;
 
 		await streamSimple(
 			model,
 			{
 				messages: [{ role: "user", content: "x".repeat(8000), timestamp: Date.now() }],
 			},
-			{ apiKey: "test", maxTokens: 7000 },
+			{ apiKey: "test", maxTokens: 15000 },
 		).result();
 
 		const params = mockState.lastParams as { max_tokens?: number; max_completion_tokens?: number };
 		expect(params.max_tokens).toBeUndefined();
-		expect(params.max_completion_tokens).toBe(3618);
+		expect(params.max_completion_tokens).toBe(13618);
 	});
 
 	it("uses conservative OpenAI-compatible fields for Cloudflare AI Gateway /compat models", async () => {
 		process.env.CLOUDFLARE_API_KEY = "cf-token";
 		process.env.CLOUDFLARE_ACCOUNT_ID = "account-id";
 		process.env.CLOUDFLARE_GATEWAY_ID = "gateway-id";
-		const model = getModel("cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6")!;
+		const model = getModel("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3")!;
 
 		await streamSimple(
 			model,
@@ -201,7 +205,7 @@ describe("openai-completions empty tools handling", () => {
 		process.env.CLOUDFLARE_API_KEY = "cf-token";
 		process.env.CLOUDFLARE_ACCOUNT_ID = "account-id";
 		process.env.CLOUDFLARE_GATEWAY_ID = "gateway-id";
-		const model = getModel("cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6")!;
+		const model = getModel("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3")!;
 
 		await streamSimple(model, {
 			messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
@@ -234,7 +238,7 @@ describe("openai-completions empty tools handling", () => {
 		process.env.CLOUDFLARE_API_KEY = "cf-token";
 		process.env.CLOUDFLARE_ACCOUNT_ID = "account-id";
 		process.env.CLOUDFLARE_GATEWAY_ID = "gateway-id";
-		const workersModel = getModel("cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6")!;
+		const workersModel = getModel("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3")!;
 
 		await streamSimple(
 			workersModel,
@@ -250,55 +254,62 @@ describe("openai-completions empty tools handling", () => {
 		expect(clientOptions.defaultHeaders?.["x-session-affinity"]).toBe("session-1");
 	});
 
-	it("still emits tools: [] for Anthropic/LiteLLM proxy when conversation has tool history", async () => {
-		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
-		const model = { ...baseModel, api: "openai-completions" } as const;
-
-		await streamSimple(
-			model,
-			{
-				messages: [
-					{ role: "user", content: "use the tool", timestamp: Date.now() },
-					{
-						role: "assistant",
-						content: [
-							{
-								type: "toolCall",
-								id: "t1",
-								name: "noop",
-								arguments: {},
-							},
-						],
-						stopReason: "toolUse",
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						api: "openai-completions",
-						provider: "openai",
-						model: "gpt-4o-mini",
-						timestamp: Date.now(),
+	describe("tool history without tools", () => {
+		const toolHistoryContext: Context = {
+			messages: [
+				{ role: "user", content: "use the tool", timestamp: Date.now() },
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: "t1", name: "noop", arguments: {} }],
+					stopReason: "toolUse",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					},
-					{
-						role: "toolResult",
-						toolCallId: "t1",
-						toolName: "noop",
-						content: [{ type: "text", text: "done" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-				tools: [],
-			},
-			{ apiKey: "test" },
-		).result();
+					api: "openai-completions",
+					provider: "openai",
+					model: "gpt-4o-mini",
+					timestamp: Date.now(),
+				},
+				{
+					role: "toolResult",
+					toolCallId: "t1",
+					toolName: "noop",
+					content: [{ type: "text", text: "done" }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			],
+			tools: [],
+		};
 
-		const params = mockState.lastParams as { tools?: unknown[] };
-		expect(Array.isArray(params.tools)).toBe(true);
-		expect(params.tools).toEqual([]);
+		// Regression for https://github.com/earendil-works/pi/issues/11843
+		it("omits tools by default", async () => {
+			const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
+			const model = { ...baseModel, api: "openai-completions" } as const;
+
+			await streamSimple(model, toolHistoryContext, { apiKey: "test" }).result();
+
+			const params = mockState.lastParams as { tools?: unknown[] };
+			expect(params.tools).toBeUndefined();
+		});
+
+		it("sends tools: [] when compat.requiresToolsWithToolHistory is set", async () => {
+			const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
+			const model: Model<"openai-completions"> = {
+				...baseModel,
+				api: "openai-completions",
+				compat: { requiresToolsWithToolHistory: true },
+			};
+
+			await streamSimple(model, toolHistoryContext, { apiKey: "test" }).result();
+
+			const params = mockState.lastParams as { tools?: unknown[] };
+			expect(params.tools).toEqual([]);
+		});
 	});
 });

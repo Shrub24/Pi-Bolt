@@ -32,6 +32,11 @@ A Pi-Bolt executable is a Bun single-file executable with two extra sections app
 
 Both appended sections are page-aligned, so that they can be mapped directly from the file.
 
+On macOS and Linux, the bundled program's bytecode descriptors can point directly into the serialized static heap.
+The writer checks that the linked bytecode and its string table are byte-identical, aligned, disjoint ranges before
+sharing them. Workers and the bytecode fallback read those same ranges through the module graph, even when the VM
+declines the native image. Windows keeps its fallback data in the graph because its heap arenas occupy separate PE sections.
+
 ## Build pipeline
 
 `scripts/build-pi.sh` runs `bun build --compile --bytecode` with the Pi-Bolt runtime and these settings:
@@ -119,7 +124,8 @@ are the engine stamp, the CPU features, the address space (for example a tight `
 - **Code and the static heap are file-backed.** Pages that are only read are shared with the page cache, and the kernel can drop
   them under memory pressure. A process's own memory (private dirty pages) is what it writes.
 - **No JIT.** With the JIT off there are no compiler threads, no JIT code caches and no profiling data.
-- **No bytecode**, because it is left out of the heap.
+- **Fallback bytecode stays file-backed.** In the default AOT build, bundled functions execute machine code.
+  The executable retains the serialized bytecode needed for fallback.
 
 ## JIT off and JIT on
 
@@ -152,7 +158,17 @@ executable format.
 - Realms other than the main one (`ShadowRealm`, `vm` contexts) commit their memory lazily, not 400 MB up front.
 - Address-space limits are handled: the static region and allocation pools shrink or fall back when `RLIMIT_AS` or
   `vm.overcommit_memory=2` will not give them their usual reservation.
-- Worker threads share the static heap.
+- Worker threads share the static heap. Each realm that runs the program (the main one, and one per worker) has a block of the
+  static region for its compiled code's data: 256 MB of addresses, used as it is written to. On Linux and macOS the blocks take the
+  end of the region's zero-filled arena (room for 14) and then, once those are in use, the arena that only a build of a heap uses
+  (room for 15 more), which a running program reserves only then, as addresses alone. Every worker is given its block when its VM
+  is made, whatever code it runs, and keeps it while it lives; one that finds none left runs without the static heap, from its
+  bytecode or its source, as a worker of a JIT-on build does, and the program goes on. In a build without the JIT such a worker
+  runs none of the compiled code: its code is interpreted, about half as fast. Under `vm.overcommit_memory=2` a block of the
+  second arena is charged to the commit limit (about 268 MB) when its worker starts; a worker that is refused one runs without it.
+- A crash of the engine is reported when a JavaScript listener has the signal it ends with (signal-exit listens to `SIGABRT` and
+  `SIGTRAP`): a failed assertion prints its message, Bun's crash report follows, and the process ends with the signal (status
+  134 for `SIGABRT`). A signal that is sent, by `kill` or `process.kill()`, goes to the listeners, as in Node.
 - Portable executables: the build links against a glibc 2.17 sysroot with static ICU.
 
 **Executable format (Bun)**
@@ -183,8 +199,23 @@ the engine's classes, the text of static strings. On Linux the runtime is linked
 On macOS the executable runs at the address it was linked for: `pi` is a small launcher
 ([`scripts/lib/darwin-launcher.c`](../scripts/lib/darwin-launcher.c)) that starts `pi-bin`, the executable beside it, that way in
 the same process (`posix_spawn` with `POSIX_SPAWN_SETEXEC`). The system's libraries still move at every boot; the build checks
-that the heap points at none of their functions or objects. If the executable is not at its address after all, it runs from
-bytecode.
+that the heap points at none of their functions or objects. The check reads every 8-byte word of the heap, data such as the
+bytecode it carries included, so it can warn about a word that only happens to equal a library symbol's address at that boot
+(`warning: the static heap points at ...`): a real pointer is reported on every machine, such a word on one machine and not on
+another. If the executable is not at its address after all, it runs from bytecode.
+
+**Binding libSystem's imports.** dyld looks each of `pi-bin`'s ~480 libSystem imports up in libSystem's 39 re-exported
+libraries one after another until one exports it (about 24 lookups each: libsystem_kernel, which has 175 of them, is 32nd), some
+25 million instructions at every start. The runtime loads `@rpath/libSystem.B.dylib`, with the rpaths
+`@executable_path/libsystem` and `/usr/lib` ([`scripts/build-runtime.sh`](../scripts/build-runtime.sh)), and the build puts a
+`libsystem/libSystem.B.dylib` beside `pi-bin` ([`scripts/lib/darwin_libsystem.py`](../scripts/lib/darwin_libsystem.py)): no
+code, it re-exports libsystem_c, \_m, \_kernel, \_platform and \_pthread, in libSystem's order, then libSystem itself. 420 of the
+imports are found in two to six lookups and the rest through libSystem as before: 16 million fewer instructions per start. The
+binary names no library of libSystem's, so nothing depends on how a macOS splits libSystem: a symbol that moves to another of
+its libraries is found through libSystem; a library that is gone is replaced by an empty one from `libsystem/fallback`; without
+`libsystem/` (a copied `pi-bin`, the runtime on its own) dyld loads `/usr/lib/libSystem.B.dylib`. libSystem's libraries export no
+name twice, so each import binds to what it bound to before; the build checks that with a program importing the same symbols,
+with, without and through the fallback, and leaves `libsystem/` out if one address differs.
 
 **A start from disk.** When `pi-bin` is not in memory (after a restart or an update), a start reads its pages one by one as each
 is first touched, and waits for the disk each time: about 170 ms instead of 30. `build-pi.sh` records which parts of `pi-bin` a

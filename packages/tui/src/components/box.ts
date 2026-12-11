@@ -1,16 +1,21 @@
 import {
 	type Component,
 	dispatchMouseEvent,
+	markReportsChanges,
 	markStableRender,
 	type RenderedChildren,
 	renderChildren,
+	reportRenderChange,
+	reportsChanges,
+	setRenderOwner,
+	setSubtreeReportsChanges,
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 } from "../tui.ts";
-import { flattenLines, visibleWidth } from "../utils.ts";
+import { applyBackgroundAround, flattenLines, INTERNED_LINE_LENGTH, internLine, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
-	childLines: string[];
+	childLines: readonly string[];
 	width: number;
 	bgSample: string | undefined;
 	lines: string[];
@@ -20,10 +25,13 @@ type RenderCache = {
  * Box component - a container that applies padding and background to all children
  */
 export class Box implements Component {
-	children: Component[] = [];
+	private childList: Component[] = [];
+	private childrenExposed = false;
 	private paddingX: number;
 	private paddingY: number;
 	private bgFn?: (text: string) => string;
+	/** What bgFn draws changes only with setBgFn() or invalidate() (setBackgroundReported()). */
+	private backgroundReported = false;
 
 	// Cache for rendered output
 	private cache?: RenderCache;
@@ -36,27 +44,63 @@ export class Box implements Component {
 		this.bgFn = bgFn;
 	}
 
+	/** The children. Using the array, which may change it, is reported as a change (markReportsChanges()). */
+	get children(): Component[] {
+		this.childrenExposed = true;
+		reportRenderChange(this);
+		return this.childList;
+	}
+
+	set children(children: Component[]) {
+		this.childList = children;
+		this.childrenExposed = true;
+		reportRenderChange(this);
+	}
+
+	/**
+	 * The children, without reporting a use: a subclass that defines `children` as a property of its own (a class field in
+	 * JavaScript) has its array read, and is then rendered as one that does not report its changes.
+	 */
+	private ownChildren(): Component[] {
+		return Object.hasOwn(this, "children") ? (this as { children: Component[] }).children : this.childList;
+	}
+
 	addChild(component: Component): void {
-		this.children.push(component);
+		this.ownChildren().push(component);
 		this.invalidateCache();
 	}
 
 	removeChild(component: Component): void {
-		const index = this.children.indexOf(component);
+		const children = this.ownChildren();
+		const index = children.indexOf(component);
 		if (index !== -1) {
-			this.children.splice(index, 1);
+			children.splice(index, 1);
 			this.invalidateCache();
 		}
 	}
 
 	clear(): void {
-		this.children = [];
+		if (Object.hasOwn(this, "children")) (this as { children: Component[] }).children = [];
+		else this.childList = [];
+		this.childrenExposed = false;
 		this.invalidateCache();
 	}
 
 	setBgFn(bgFn?: (text: string) => string): void {
 		this.bgFn = bgFn;
-		// Don't invalidate here - we'll detect bgFn changes by sampling output
+		// Not invalidated: a change of the background's output is found by sampling it. Rendered again to sample it.
+		reportRenderChange(this);
+	}
+
+	/**
+	 * Declares that what the background function draws changes only when setBgFn() or invalidate() is called: for a
+	 * function that reads a theme, when every theme change invalidates the components. The box then reports all its
+	 * changes (markReportsChanges()) and is rendered again only when one is reported. Otherwise a box with a background
+	 * is rendered on every frame, sampling the function to find a change, as a box always was.
+	 */
+	setBackgroundReported(reported: boolean): void {
+		this.backgroundReported = reported;
+		reportRenderChange(this);
 	}
 
 	setPaddingX(paddingX: number): void {
@@ -68,11 +112,12 @@ export class Box implements Component {
 	private invalidateCache(): void {
 		this.cache = undefined;
 		this.rendered = undefined;
+		reportRenderChange(this);
 	}
 
 	invalidate(): void {
 		this.invalidateCache();
-		for (const child of this.children) {
+		for (const child of this.ownChildren()) {
 			child.invalidate?.();
 		}
 	}
@@ -85,7 +130,7 @@ export class Box implements Component {
 
 		// The children as last drawn, at their drawn heights.
 		const rendered = this.rendered?.width === contentWidth ? this.rendered : undefined;
-		const children = rendered?.children ?? this.children;
+		const children = rendered?.children ?? this.ownChildren();
 		let childY = 0;
 		for (let i = 0; i < children.length; i++) {
 			const child = children[i]!;
@@ -105,7 +150,9 @@ export class Box implements Component {
 	}
 
 	render(width: number): string[] {
-		if (this.children.length === 0) {
+		const children = this.ownChildren();
+		if (children.length === 0) {
+			setSubtreeReportsChanges(this, !this.childrenExposed && children === this.childList);
 			return this.emptyLines;
 		}
 
@@ -115,8 +162,16 @@ export class Box implements Component {
 		// Render all children. Keep the child lines unpadded: children usually return the same string
 		// objects every frame, so the cache check below is a cheap identity comparison per line.
 		// Padding here would create new strings that must be compared character by character.
-		const rendered = renderChildren(this.children, contentWidth, this.rendered);
+		const rendered = renderChildren(children, contentWidth, this.rendered);
 		this.rendered = rendered;
+		// (Told of the children's changes; its own are reported only if theirs all are.)
+		let reports =
+			!this.childrenExposed && children === this.childList && (this.bgFn === undefined || this.backgroundReported);
+		for (const child of children) {
+			setRenderOwner(child, this);
+			if (!reportsChanges(child)) reports = false;
+		}
+		setSubtreeReportsChanges(this, reports);
 		const childLines = rendered.lines;
 
 		if (childLines.length === 0) {
@@ -176,8 +231,11 @@ export class Box implements Component {
 		const padNeeded = Math.max(0, width - visLen);
 		const padded = line + " ".repeat(padNeeded);
 		// Already padded to width, so apply the background directly instead of measuring the line again.
-		return this.bgFn ? this.bgFn(padded) : padded;
+		const result = this.bgFn ? applyBackgroundAround(padded, this.bgFn) : padded;
+		// (Padding and blank lines are drawn alike in every box: one copy of each, internLine().)
+		return line.length <= INTERNED_LINE_LENGTH ? internLine(result) : result;
 	}
 }
 
 markStableRender(Box);
+markReportsChanges(Box);

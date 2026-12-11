@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { normalizeSessionName, parseArgs } from "../src/cli/args.ts";
+import { missingExtensionPaths, normalizeSessionName, parseArgs } from "../src/cli/args.ts";
 
 describe("parseArgs", () => {
 	describe("--version flag", () => {
@@ -425,6 +428,14 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("--herdr-pi flag", () => {
+		test("parses --herdr-pi as a known flag, not an extension flag", () => {
+			const result = parseArgs(["--herdr-pi"]);
+			expect(result.herdrPi).toBe(true);
+			expect(result.unknownFlags.size).toBe(0);
+		});
+	});
+
 	describe("--tui-mode flag", () => {
 		test.each(["regular", "fullscreen"] as const)("parses %s mode", (mode) => {
 			const result = parseArgs(["--tui-mode", mode]);
@@ -583,5 +594,90 @@ describe("parseArgs", () => {
 			expect(result.fileArgs).toEqual(["prompt.md"]);
 			expect(result.messages).toEqual(["Do the task"]);
 		});
+	});
+});
+
+describe("missingExtensionPaths", () => {
+	test("reports a local path that does not exist", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-bolt-ext-"));
+		try {
+			const missing = join(dir, "nope.ts");
+			expect(missingExtensionPaths([missing])).toEqual([missing]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("leaves an existing file, builtin names and package sources alone", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-bolt-ext-"));
+		try {
+			const present = join(dir, "ext.ts");
+			writeFileSync(present, "export default function () {}\n");
+			expect(missingExtensionPaths([present, "builtin:mcp", "npm:pi-intercom", "git:github.com/x/y"])).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("returns nothing when no extension was given", () => {
+		expect(missingExtensionPaths(undefined)).toEqual([]);
+		expect(missingExtensionPaths([])).toEqual([]);
+	});
+});
+
+describe("parseArgs resumeFlags", () => {
+	test("records restriction and resource flags as typed, in order, with their values", () => {
+		const result = parseArgs([
+			"-t",
+			"read,grep",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--extension",
+			"/abs/other.ts",
+			"--skill",
+			"./skills",
+			"--append-system-prompt",
+			"Be terse",
+			"-na",
+		]);
+
+		expect(result.resumeFlags).toEqual([
+			"-t",
+			"read,grep",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--extension",
+			"/abs/other.ts",
+			"--skill",
+			"./skills",
+			"--append-system-prompt",
+			"Be terse",
+			"-na",
+		]);
+	});
+
+	test("leaves out flags kept in the session, session pickers, secrets, cosmetics and messages", () => {
+		const result = parseArgs([
+			"--model",
+			"sonnet",
+			"--thinking",
+			"high",
+			"--api-key",
+			"secret",
+			"--session",
+			"abc",
+			"-c",
+			"--offline",
+			"--tools",
+			"read",
+			"@notes.md",
+			"hello",
+			"--",
+			"--no-tools",
+		]);
+
+		expect(result.resumeFlags).toEqual(["--tools", "read"]);
 	});
 });

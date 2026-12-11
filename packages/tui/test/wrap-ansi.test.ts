@@ -51,6 +51,57 @@ describe("wrapTextWithAnsi", () => {
 		});
 	});
 
+	// #10925
+	describe("styled words at the wrap boundary", () => {
+		it("keeps the closing code on the wrapped line and drops the following space", () => {
+			assert.deepStrictEqual(wrapTextWithAnsi("aaaa \x1b[1mbold\x1b[22m next word", 9), [
+				"aaaa \x1b[1mbold\x1b[22m",
+				"next word",
+			]);
+		});
+
+		it("does not re-open a style closed by the dropped space", () => {
+			assert.deepStrictEqual(wrapTextWithAnsi("aaaa \x1b[31mred\x1b[39m  next", 8), [
+				"aaaa \x1b[31mred\x1b[39m",
+				"next",
+			]);
+		});
+
+		it("does not exceed width for styled whitespace wider than the line", () => {
+			for (const text of [
+				`\x1b[41m${" ".repeat(20)}\x1b[0m`,
+				`ab\x1b[41m${" ".repeat(20)}\x1b[49mcd`,
+				`\x1b[33m${" ".repeat(20)}x\x1b[39m`,
+			]) {
+				for (const line of wrapTextWithAnsi(text, 10)) {
+					assert.ok(visibleWidth(line) <= 10, JSON.stringify(line));
+				}
+			}
+		});
+
+		it("trims trailing spaces before the line-end reset when a long word follows", () => {
+			assert.deepStrictEqual(wrapTextWithAnsi("aaa\x1b[9m    abcdefghij\x1b[29m", 9), [
+				"aaa\x1b[9m\x1b[29m",
+				"\x1b[9mabcdefghi\x1b[29m",
+				"\x1b[9mj\x1b[29m",
+			]);
+		});
+
+		it("resets strikethrough at line end and restores it on the next line", () => {
+			assert.deepStrictEqual(wrapTextWithAnsi("aaaa \x1b[9mstrike me\x1b[29m next", 12), [
+				"aaaa \x1b[9mstrike\x1b[29m",
+				"\x1b[9mme\x1b[29m next",
+			]);
+		});
+
+		it("preserves background when resetting strikethrough at line end", () => {
+			assert.deepStrictEqual(wrapTextWithAnsi("\x1b[41;9mstrike me\x1b[0m", 6), [
+				"\x1b[41;9mstrike\x1b[29m",
+				"\x1b[9;41mme\x1b[0m",
+			]);
+		});
+	});
+
 	describe("background color preservation", () => {
 		it("should preserve background color across wrapped lines without full reset", () => {
 			const bgBlue = "\x1b[44m";
@@ -101,6 +152,16 @@ describe("wrapTextWithAnsi", () => {
 	});
 
 	describe("basic wrapping", () => {
+		it("keeps an ASCII row with styles and trailing spaces when it fits", () => {
+			const text = "\x1b[1mword\x1b[22m  ";
+			assert.deepStrictEqual(wrapTextWithAnsi(text, text.length), [text]);
+		});
+
+		it("wraps tabs and wide characters even when the source length fits", () => {
+			assert.deepStrictEqual(wrapTextWithAnsi("ab\tcd", 5), ["ab", "cd"]);
+			assert.deepStrictEqual(wrapTextWithAnsi("日本語", 3), ["日", "本", "語"]);
+		});
+
 		it("should handle LF, CRLF, and CR line endings", () => {
 			assert.deepStrictEqual(wrapTextWithAnsi("first\nsecond\r\nthird\rfourth", 80), [
 				"first",
@@ -191,6 +252,24 @@ describe("wrapTextWithAnsi", () => {
 			for (let i = 0; i < wrapped.length - 1; i++) {
 				assert.strictEqual(wrapped[i].endsWith("\x1b[0m"), false);
 			}
+		});
+
+		// earendil-works/pi#10925: the closing code of a styled word was attached to the next space,
+		// so a line wrapped at that space started with it
+		it("should not start a wrapped line with the space after a styled word", () => {
+			const text = "aaaa bbbb \x1b[1mbold\x1b[22m cccc dddd eeee ffff";
+
+			assert.deepStrictEqual(wrapTextWithAnsi(text, 14), [
+				"aaaa bbbb \x1b[1mbold\x1b[22m",
+				"cccc dddd eeee",
+				"ffff",
+			]);
+		});
+
+		it("should not wrap the closing code of a styled word onto an empty line", () => {
+			const text = "\x1b[1maaaa\x1b[22m bbbb";
+
+			assert.deepStrictEqual(wrapTextWithAnsi(text, 4), ["\x1b[1maaaa\x1b[22m", "bbbb"]);
 		});
 	});
 });

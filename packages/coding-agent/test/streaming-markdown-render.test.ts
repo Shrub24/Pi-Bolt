@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { type Component, Container, Text } from "@earendil-works/pi-tui";
+import { type Component, Container, type LiveLines, renderLiveLines, Text } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
-import { setMarkdownCachingForTest } from "../../tui/src/components/markdown.ts";
+import { setMarkdownCachingForTest, setMarkdownFastPathsForTest } from "../../tui/src/components/markdown.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
@@ -145,7 +145,7 @@ function renderFresh(
 	message: AssistantMessage,
 	streaming: boolean,
 	width: number,
-): string[] {
+): readonly string[] {
 	setMarkdownCachingForTest(false);
 	try {
 		const reply = new AssistantMessageComponent();
@@ -167,9 +167,23 @@ function streamAndCompare(text: string, sizes: () => number, widths: () => numbe
 	const reply = new AssistantMessageComponent();
 	const container = transcript(earlier, reply);
 	let steps = 0;
+	// Every other step, the transcript is read as the fullscreen layout reads it: live lines, brought up to date from the
+	// line they changed from.
+	const follower = { lines: [] as string[], source: undefined as LiveLines | undefined, revision: -1 };
+	const readLive = (width: number): string[] => {
+		const live = renderLiveLines(container, width)!;
+		const from = live === follower.source ? live.changedSince(follower.revision) : 0;
+		if (from !== Number.POSITIVE_INFINITY) {
+			follower.lines.length = Math.min(follower.lines.length, from);
+			for (let i = from; i < live.lines.length; i++) follower.lines.push(live.lines[i]!);
+		}
+		follower.source = live;
+		follower.revision = live.revision;
+		return follower.lines.slice();
+	};
 	const check = (message: AssistantMessage, streaming: boolean, width: number, at: string): void => {
 		reply.updateContent(message, streaming);
-		const lines = container.render(width);
+		const lines = steps % 2 === 0 ? container.render(width) : readLive(width);
 		const fresh = renderFresh(earlier, message, streaming, width);
 		if (JSON.stringify(lines) !== JSON.stringify(fresh)) {
 			expect(lines, `${at}, width ${width}`).toEqual(fresh);
@@ -201,6 +215,7 @@ describe("a streaming reply renders as it does from nothing", () => {
 	});
 	afterEach(() => {
 		setMarkdownCachingForTest(true);
+		setMarkdownFastPathsForTest(true);
 	});
 
 	for (const [name, text] of Object.entries(DOCUMENTS)) {
@@ -242,6 +257,40 @@ describe("a streaming reply renders as it does from nothing", () => {
 		);
 	});
 
+	test("a tool call that comes after the text, read live and rendered, with a thinking block before it", () => {
+		const document = `${DOCUMENTS.everything!.slice(0, 400)} ${Math.random()}`;
+		const earlier = assistantMessage("Earlier answer.");
+		const reply = new AssistantMessageComponent();
+		const container = transcript(earlier, reply);
+		let follower: { source?: LiveLines; revision: number; lines: string[] } = { revision: -1, lines: [] };
+		const read = (width: number): string[] => {
+			const live = renderLiveLines(container, width)!;
+			const from = live === follower.source ? live.changedSince(follower.revision) : 0;
+			if (from !== Number.POSITIVE_INFINITY) {
+				follower.lines.length = Math.min(follower.lines.length, from);
+				for (let i = from; i < live.lines.length; i++) follower.lines.push(live.lines[i]!);
+			}
+			follower = { source: live, revision: live.revision, lines: follower.lines };
+			return follower.lines.slice();
+		};
+		const withToolCall = (message: AssistantMessage): AssistantMessage => ({
+			...message,
+			content: [...message.content, { type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.txt" } }],
+			stopReason: "toolUse",
+		});
+		for (let length = 1; length <= document.length; length += 17) {
+			let message = assistantMessage(document.slice(0, length), THINKING);
+			if (length > document.length / 2) message = withToolCall(message);
+			reply.updateContent(message, true);
+			const expected = renderFresh(earlier, message, true, 70);
+			expect(read(70), `${length}`).toEqual(expected);
+			expect(container.render(70), `${length}`).toEqual(expected);
+		}
+		const complete = withToolCall(assistantMessage(document, THINKING));
+		reply.updateContent(complete, false);
+		expect(read(70)).toEqual(renderFresh(earlier, complete, false, 70));
+	});
+
 	test("chunks of 24 characters, as bench/long_answer.py streams them", () => {
 		streamAndCompare(
 			[1, 2, 3, 4, 5, 6, 7, 8].map((n) => SECTION.replaceAll("{n}", String(n))).join(""),
@@ -249,4 +298,109 @@ describe("a streaming reply renders as it does from nothing", () => {
 			() => 160,
 		);
 	});
+});
+
+// Pieces of Markdown that end blocks, continue them or change what the block before them is (a "2" that becomes an item of
+// the list before it, a setext underline, a table's delimiter row, lazy lines, unclosed fences), put together at random.
+const PIECES = [
+	"- item {w}\n",
+	"  - nested {w}\n",
+	"    1. deeper {w}\n",
+	"1. one {w}\n",
+	"2",
+	"2. two\n",
+	"3)\n",
+	"   lazy {w}\n",
+	"lazy {w}\n",
+	"Text {w} with **bold**, *it*, `code` and [a link](https://example.com/{w}).\n",
+	"A long line of text {w} that has to be wrapped at the narrower widths this test renders the reply at.\n",
+	"\n",
+	"\n\n",
+	"```ts\nconst {w} = 1;\nlet b = `x`;\n```\n",
+	"```\nunclosed {w}\n",
+	"``",
+	"~~~\ntilde {w}\n~~~\n",
+	"> quote {w}\n",
+	"> > deep {w}\n",
+	"| a | b |\n",
+	"|---|:-:|\n",
+	"| {w} | 2 |\n",
+	"# Heading {w}\n",
+	"### Small {w}\n",
+	"Setext {w}\n",
+	"===\n",
+	"---\n",
+	"***\n",
+	"    indented code {w}\n",
+	"<div>\nhtml {w}\n</div>\n",
+	"<!-- note {w} -->\n",
+	"$$\nx^{w}\n$$\n",
+	"\\[ y_{w} \\]\n",
+	"- [ ] task {w}\n",
+	"\t- tab {w}\n",
+	"1. a\n   ```\n   code {w}\n   ```\n",
+	"Term with trailing spaces  \n",
+	"[ref {w}]\n",
+	"  ---  \n",
+	"   =\n",
+	"\u00a0\n",
+	"  \t \n",
+	"under {w}\r\n--\r\n",
+	"a\u2028b {w}\n",
+];
+
+/** Streams `text` into a reply component in chunks of `sizes` characters and returns what it renders to after each. */
+function streamedRenders(text: string, sizes: number[], width: number): string[] {
+	// Nothing lexed for an earlier render is taken up: the sources kept (lexMarkdown()) are pushed out by others.
+	for (let i = 0; i < 16; i++)
+		new AssistantMessageComponent(assistantMessage(`flush ${i} ${Math.random()}`)).render(width);
+	const reply = new AssistantMessageComponent();
+	const renders: string[] = [];
+	let step = 0;
+	for (let length = 1; ; length = Math.min(text.length, length + sizes[step++ % sizes.length]!)) {
+		reply.updateContent(assistantMessage(text.slice(0, length)), true);
+		renders.push(JSON.stringify(reply.render(width)));
+		if (length >= text.length) break;
+	}
+	reply.updateContent(assistantMessage(text), false);
+	renders.push(JSON.stringify(reply.render(width)));
+	return renders;
+}
+
+describe("keeping the settled blocks of a streaming reply renders what lexing its last two blocks again renders", () => {
+	beforeAll(() => {
+		initTheme("dark");
+	});
+	afterEach(() => {
+		setMarkdownFastPathsForTest(true);
+	});
+
+	for (let seed = 1; seed <= 40; seed++) {
+		test(`random document ${seed}`, () => {
+			const next = random(seed * 7919);
+			for (let documentIndex = 0; documentIndex < 10; documentIndex++) {
+				let text = "";
+				const pieces = 8 + Math.floor(next() * 24);
+				for (let i = 0; i < pieces; i++) {
+					text += PIECES[Math.floor(next() * PIECES.length)]!.replaceAll("{w}", String(Math.floor(next() * 1000)));
+				}
+				const sizes = Array.from({ length: 64 }, () =>
+					next() < 0.3 ? 1 : 1 + Math.floor(next() * (next() < 0.5 ? 8 : 40)),
+				);
+				const width = [20, 47, 160][Math.floor(next() * 3)]!;
+				setMarkdownFastPathsForTest(false);
+				const before = streamedRenders(text, sizes, width);
+				setMarkdownFastPathsForTest(true);
+				const after = streamedRenders(text, sizes, width);
+				for (let i = 0; i < before.length; i++) {
+					if (after[i] !== before[i]) {
+						expect(JSON.parse(after[i]!), `${JSON.stringify(text)}, step ${i}, width ${width}`).toEqual(
+							JSON.parse(before[i]!),
+						);
+					}
+				}
+				expect(after.length).toBe(before.length);
+			}
+		});
+	}
 });

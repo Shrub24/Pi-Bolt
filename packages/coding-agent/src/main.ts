@@ -5,35 +5,20 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
-import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
-import { setCapabilityOverrides, ttiTrace } from "@earendil-works/pi-tui";
-import chalk from "chalk";
-import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
-import {
-	type AuthCheckResult,
-	checkProviderAuth,
-	createAuthCheckModelRuntime,
-	getProviderCredential,
-} from "./cli/auth-check.ts";
-import {
-	type AuthCommand,
-	AuthCommandError,
-	getAuthCommandName,
-	getAuthCommandUsage,
-	isAuthCommandHelp,
-	parseAuthCommand,
-	printAuthCommandHelp,
-	validateAuthCommandArgs,
-} from "./cli/auth-command.ts";
-import { resolveCredentialForPrint } from "./cli/credential-print.ts";
+import { setCapabilityOverrides, takeProgramResumeToken, ttiTrace } from "@earendil-works/pi-tui";
+import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
+import { type Args, type Mode, missingExtensionPaths, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
+import { loadAuthCommand, loadRpcMode, loadSessionPicker, loadStartupUi } from "./cli/command-modes.lazy.ts";
 import { loadDoctor } from "./cli/doctor.lazy.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
+import { shouldRunFirstTimeSetup } from "./cli/first-time-setup.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
+import { loadMobileUiCommand } from "./cli/mobile-ui.lazy.ts";
+import { getPiBoltPackageFlagError, isPackageManagementCommand, loadPackageCommands } from "./cli/package-commands.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
-import { selectSession } from "./cli/session-picker.ts";
-import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
+import { loadRemoteControlSettingCommand } from "./cli/remote-control-setting.lazy.ts";
 import { COMMAND_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
 import {
@@ -42,21 +27,22 @@ import {
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
-import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import { type CompiledExtension, setCompiledExtensions } from "./core/extensions/compiled.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
-import { ModelRuntime } from "./core/model-runtime.ts";
+import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
+import type { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
+import type { ProgressEvent } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
-import type { CreateAgentSessionOptions } from "./core/sdk.ts";
+import { setProgramResumeFlags } from "./core/resume-command.ts";
+import { type CreateAgentSessionOptions, enableCliStreamOptimization } from "./core/sdk.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdIssue,
+	getMissingSessionCwdOptions,
 	MissingSessionCwdError,
-	type SessionCwdIssue,
 } from "./core/session-cwd.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
@@ -65,55 +51,25 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { loadAcpMode } from "./extensions/acp/mode.lazy.ts";
 import { quietOtherHerdrReporters } from "./extensions/herdr/index.ts";
+import { startHerdrPi } from "./extensions/herdr/pi-name.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { loadMcpMode } from "./extensions/mcp-server/mode.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
-import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
+import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
+import { loadInteractiveMode } from "./modes/interactive/interactive-mode.lazy.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
-import {
-	cleanupManagedInstall,
-	getPiBoltPackageFlagError,
-	handleConfigCommand,
-	handlePackageCommand,
-} from "./package-manager-cli.ts";
+import { runPrintMode } from "./modes/print-mode.ts";
 import { PIBOLT } from "./pi-bolt.ts";
+import { loadRemoteControl } from "./remote-control/remote-control.lazy.ts";
+import { chalk } from "./utils/lazy-packages.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
+import { formatStdinIgnoredNotice, getStdinFirstDataTimeoutMs, readPipedStdin } from "./utils/piped-stdin.ts";
+import { createInterface } from "./utils/readline.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${COMMAND_NAME} -ne".`;
-
-/**
- * Read all content from piped stdin.
- * Returns undefined if stdin is a TTY (interactive terminal).
- */
-async function readPipedStdin(): Promise<string | undefined> {
-	// If stdin is a TTY, we're running interactively - don't read stdin
-	if (process.stdin.isTTY) {
-		return undefined;
-	}
-
-	return new Promise((resolve) => {
-		let data = "";
-		process.stdin.setEncoding("utf8");
-		process.stdin.on("data", (chunk) => {
-			data += chunk;
-		});
-		process.stdin.on("end", () => {
-			resolve(data.trim() || undefined);
-		});
-		process.stdin.resume();
-	});
-}
-
-function reportDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void {
-	for (const diagnostic of diagnostics) {
-		const color = diagnostic.type === "error" ? chalk.red : diagnostic.type === "warning" ? chalk.yellow : chalk.dim;
-		const prefix = diagnostic.type === "error" ? "Error: " : diagnostic.type === "warning" ? "Warning: " : "";
-		console.error(color(`${prefix}${diagnostic.message}`));
-	}
-}
 
 function isTruthyEnvFlag(value: string | undefined): boolean {
 	if (!value) return false;
@@ -140,84 +96,6 @@ function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc" | "acp" | "mcp
 
 function isPlainRuntimeMetadataCommand(parsed: Args): boolean {
 	return !parsed.print && parsed.mode === undefined && (parsed.help === true || parsed.listModels !== undefined);
-}
-
-async function runAuthCommand(args: string[]): Promise<boolean> {
-	if (isAuthCommandHelp(args)) {
-		printAuthCommandHelp();
-		return true;
-	}
-
-	let command: AuthCommand | undefined;
-	try {
-		command = parseAuthCommand(args);
-	} catch (error) {
-		const message = error instanceof AuthCommandError ? error.message : "Failed to parse auth command";
-		console.error(chalk.red(`Error: ${message}`));
-		process.exitCode = 1;
-		return true;
-	}
-	if (!command) return false;
-
-	const parsed = parseArgs(command.args);
-	if (parsed.unknownFlags.size > 0) {
-		const option = parsed.unknownFlags.keys().next().value;
-		console.error(chalk.red(`Unknown option --${option} for "${getAuthCommandName(command.kind)}".`));
-		console.error(chalk.dim(`Use "${COMMAND_NAME} --help" or "${getAuthCommandUsage(command.kind)}".`));
-		process.exitCode = 1;
-		return true;
-	}
-	try {
-		if (parsed.diagnostics.length > 0) {
-			throw new AuthCommandError(parsed.diagnostics.map((diagnostic) => diagnostic.message).join("\n"));
-		}
-		if (command.kind !== "check") {
-			const signal = AbortSignal.timeout(15_000);
-			const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal });
-			const credential = await resolveCredentialForPrint(
-				parsed,
-				modelRuntime,
-				command.kind,
-				command.minExpiryMs,
-				signal,
-			);
-			process.stdout.write(`${credential}\n`);
-			return true;
-		}
-
-		const requestedAuth = validateAuthCommandArgs(parsed, command.kind);
-		let result: AuthCheckResult;
-		let credential: string | undefined;
-		try {
-			const credentials = command.noRefresh ? new ReadOnlyAuthStorage() : AuthStorage.create();
-			const modelRuntime = await createAuthCheckModelRuntime(credentials);
-			result = await checkProviderAuth(parsed, modelRuntime, { refresh: !command.noRefresh });
-			if (command.credentials && result.status === "ready") {
-				credential = await getProviderCredential(result.provider, modelRuntime, credentials, {
-					refresh: !command.noRefresh,
-				});
-				if (!credential) {
-					result = { status: "not_ready", provider: result.provider, reason: "credential_not_available" };
-				}
-			}
-		} catch {
-			result = {
-				status: "invalid",
-				provider: requestedAuth.provider ?? requestedAuth.model!,
-				reason: "invalid_state",
-			};
-		}
-		const output = command.json
-			? JSON.stringify({ ...result, ...(credential ? { credentials: credential } : {}) })
-			: (credential ?? result.status);
-		process.stdout.write(`${output}\n`);
-		process.exitCode = result.status === "ready" ? 0 : result.status === "not_ready" ? 1 : 2;
-	} catch (error) {
-		const message = error instanceof AuthCommandError ? error.message : "Failed to resolve credential";
-		console.error(chalk.red(`Error: ${message}`));
-		process.exitCode = command.kind === "check" ? 2 : 1;
-	}
-	return true;
 }
 
 async function prepareInitialMessage(
@@ -267,24 +145,21 @@ async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: 
 		return { type: "path", path: resolvePath(sessionArg, cwd) };
 	}
 
-	// Exact IDs only require reading session headers. Fall back to the full
-	// metadata listing for prefix matches.
-	const exactLocalMatch = findLocalSessionByExactId(sessionArg, cwd, sessionDir);
-	if (exactLocalMatch) {
-		return exactLocalMatch;
+	// Exact local IDs take precedence. Ambiguous prefixes use the same activity ordering as the session picker.
+	const localPath = SessionManager.findById(cwd, sessionArg, sessionDir, "unique-prefix");
+	if (localPath) {
+		return { type: "local", path: localPath };
 	}
 
-	const localSessions = await SessionManager.list(cwd, sessionDir);
-	const localMatch = localSessions.find((s) => s.id.startsWith(sessionArg));
+	const [localMatch] = await SessionManager.list(cwd, sessionDir, undefined, undefined, sessionArg);
 
 	if (localMatch) {
 		return { type: "local", path: localMatch.path };
 	}
 
 	// Try global search across all projects
-	const allSessions = await SessionManager.listAll(sessionDir);
-	const globalMatch =
-		allSessions.find((s) => s.id === sessionArg) ?? allSessions.find((s) => s.id.startsWith(sessionArg));
+	const allSessions = await SessionManager.listAll(sessionDir, undefined, undefined, sessionArg);
+	const globalMatch = allSessions.find((s) => s.id === sessionArg) ?? allSessions[0];
 
 	if (globalMatch) {
 		return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
@@ -426,6 +301,7 @@ export async function createSessionManager(
 
 	if (parsed.resume) {
 		try {
+			const { selectSession } = await loadSessionPicker();
 			const selectedPath = await selectSession(
 				(onProgress, signal) => SessionManager.list(cwd, sessionDir, onProgress, signal),
 				(onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal),
@@ -569,23 +445,21 @@ function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | u
 	return paths?.map((value) => (isLocalPath(value) ? resolvePath(value, cwd) : value));
 }
 
-async function promptForMissingSessionCwd(
-	issue: SessionCwdIssue,
-	settingsManager: SettingsManager,
-): Promise<string | undefined> {
-	return showStartupSelector(settingsManager, formatMissingSessionCwdPrompt(issue), [
-		{ label: "Continue", value: issue.fallbackCwd },
-		{ label: "Cancel", value: undefined },
-	]);
-}
-
 export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 	/** Pi-Bolt: the extensions `pi-bolt compile` built into this executable (core/extensions/compiled.ts). */
 	compiledExtensions?: CompiledExtension[];
 }
 
-export async function main(args: string[], options?: MainOptions) {
+export async function main(cliArgs: string[], options?: MainOptions) {
+	// First, before anything reads the agent dir, and before subcommands are recognized so the flag works with them.
+	// Modules have already loaded at this point: a value they cached from getAgentDir() at load ignores the flag.
+	const agentDirArg = applyAgentDirArg(cliArgs);
+	if (agentDirArg.kind === "error") {
+		console.error(chalk.red(`Error: ${agentDirArg.message}`));
+		process.exit(1);
+	}
+	const args = agentDirArg.args;
 	const packageFlagError = getPiBoltPackageFlagError(args);
 	if (packageFlagError) {
 		console.error(chalk.red(packageFlagError));
@@ -596,6 +470,10 @@ export async function main(args: string[], options?: MainOptions) {
 	resetTimings();
 	// Pi-Bolt reports to Herdr itself (extensions/herdr); keep pi-herdr's report of the same pane out of its way.
 	if (PIBOLT) quietOtherHerdrReporters();
+	// Taken in every mode, before anything starts a child process: pi reports its own resume command, and
+	// shells, editors and extension processes it starts must not replace it or register commands that later
+	// run with the user's rights (OSC 7577).
+	const programResumeToken = takeProgramResumeToken();
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	setThemeJsonValidator(validateThemeJson);
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
@@ -606,22 +484,36 @@ export async function main(args: string[], options?: MainOptions) {
 		process.env.PI_SKIP_VERSION_CHECK = "1";
 	}
 
-	if (await runAuthCommand(args)) {
+	if (args[0] === "auth") {
+		const { runAuthCommand } = await loadAuthCommand();
+		await runAuthCommand(args);
 		return;
 	}
 
 	if (process.platform === "win32") {
 		cleanupWindowsSelfUpdateQuarantine(getPackageDir());
 	}
-	cleanupManagedInstall();
+	if (process.env.PI_MANAGED_INSTALL_ROOT?.trim()) (await loadPackageCommands()).cleanupManagedInstall();
 
-	const cwd = process.cwd();
+	let cwd: string;
+	try {
+		cwd = process.cwd();
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		console.error(
+			chalk.red(
+				"Error: The current working directory no longer exists. Change to an existing directory and try again.",
+			),
+		);
+		process.exit(1);
+	}
 	const agentDir = getAgentDir();
 	const bootstrapSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
+	applyHttpProxySettings(bootstrapSettingsManager.getGlobalHttpProxy());
 	configureHttpDispatcher();
 
-	if (await handlePackageCommand(args, { extensionFactories })) {
+	if (isPackageManagementCommand(args[0]) || (PIBOLT && args[0] === "compile")) {
+		await (await loadPackageCommands()).handlePackageCommand(args, { extensionFactories });
 		const exitCode = process.exitCode ?? 0;
 		if (process.platform === "win32" && exitCode === 0 && args[0] === "update") {
 			// We normally prefer process.exit(0) for package commands so bad extensions cannot keep
@@ -634,7 +526,8 @@ export async function main(args: string[], options?: MainOptions) {
 		return;
 	}
 
-	if (await handleConfigCommand(args, { extensionFactories })) {
+	if (args[0] === "config") {
+		await (await loadPackageCommands()).handleConfigCommand(args, { extensionFactories });
 		return;
 	}
 
@@ -644,13 +537,30 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(await runDoctor(args.slice(1), { cwd, agentDir, extensionFactories }));
 	}
 
+	if (args[0] === "mobile-ui") {
+		const { runMobileUiCommand } = await loadMobileUiCommand();
+		process.exit(await runMobileUiCommand(args.slice(1)));
+	}
+
 	if (args[0] === "mcp") {
 		const { runMcpCommand } = await loadMcpCommand();
 		process.exitCode = await runMcpCommand(args.slice(1), { cwd, agentDir });
 		return;
 	}
 
-	const parsed = parseArgs(args);
+	if (args[0] === "remote-control") {
+		const { runRemoteControlSettingCommand } = await loadRemoteControlSettingCommand();
+		process.exit(await runRemoteControlSettingCommand(args.slice(1), { agentDir, cwd }));
+	}
+
+	// `service run` is the background service itself (it needs the runtime factory below); the rest manage it.
+	const serviceHost = args[0] === "service" && args[1] === "run";
+	if (args[0] === "service" && !serviceHost) {
+		const { runServiceCommand } = await loadRemoteControl();
+		process.exit(await runServiceCommand(args.slice(1), { agentDir }));
+	}
+
+	const parsed = parseArgs(serviceHost ? args.slice(2) : args);
 	if (parsed.diagnostics.length > 0) {
 		for (const d of parsed.diagnostics) {
 			const color = d.type === "error" ? chalk.red : chalk.yellow;
@@ -664,6 +574,19 @@ export async function main(args: string[], options?: MainOptions) {
 	ttiTrace("args.parsed");
 
 	if (parsed.version) {
+		// `-e` is accepted in every mode, and `--version` returns before anything loads, so a path that does not exist
+		// would otherwise print a version and exit 0. Only local paths are checked here; a `builtin:` name or a package
+		// source is the loader's to reject. (Also with -ne: it turns off discovery, and explicit -e paths still load.)
+		const missing = missingExtensionPaths(parsed.extensions);
+		if (missing.length > 0) {
+			for (const path of missing) {
+				console.error(
+					chalk.red(`Error: Failed to load extension "${path}": Extension path does not exist: ${path}`),
+				);
+			}
+			console.error(chalk.yellow(EXTENSION_LOAD_FAILURE_HINT));
+			process.exit(1);
+		}
 		console.log(
 			PIBOLT
 				? `${VERSION} (Pi-Bolt ${PIBOLT.version}, ${process.platform}-${PIBOLT.variant}, JIT ${PIBOLT.jit ? "on" : "off"})`
@@ -686,7 +609,22 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(0);
 	}
 
-	let appMode = resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
+	// The resume commands (OSC 7577, Herdr) repeat the restriction and resource flags as typed.
+	setProgramResumeFlags(parsed.resumeFlags);
+	// The service runs headless as RPC does, whether or not it was started from a terminal.
+	let appMode: AppMode = serviceHost ? "rpc" : resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
+	// `pi-bolt --herdr-pi` reports as Herdr's official Pi integration, which needs the process to be named `pi`: an
+	// interactive run in a Herdr pane re-execs itself under that name here, before the TUI (and its session) starts.
+	if (PIBOLT && parsed.herdrPi) {
+		const herdrPi = startHerdrPi(args, appMode === "interactive");
+		if (herdrPi === "not-pi-exe") {
+			console.error(
+				chalk.yellow("Warning: --herdr-pi needs a pi.exe process on Windows; reporting as pi-bolt instead"),
+			);
+		} else if (herdrPi === "re-exec-failed") {
+			console.error(chalk.yellow("Warning: could not start --herdr-pi; reporting as pi-bolt"));
+		}
+	}
 	const shouldTakeOverStdout = appMode !== "interactive" && !isPlainRuntimeMetadataCommand(parsed);
 	if (shouldTakeOverStdout) {
 		takeOverStdout();
@@ -725,9 +663,10 @@ export async function main(args: string[], options?: MainOptions) {
 	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
 	ttiTrace("settings.loaded");
 
-	// Experimental first-time setup: theme choice and analytics opt-in.
+	// Experimental first-time setup: analytics opt-in.
 	// Runs before any runtime services are created so the chosen settings apply everywhere.
 	if (appMode === "interactive" && !parsed.help && parsed.listModels === undefined && shouldRunFirstTimeSetup()) {
+		const { showFirstTimeSetup } = await loadStartupUi();
 		await showFirstTimeSetup(startupSettingsManager);
 		time("firstTimeSetup");
 	}
@@ -750,11 +689,24 @@ export async function main(args: string[], options?: MainOptions) {
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
-			const selectedCwd = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
-			if (!selectedCwd) {
-				process.exit(0);
+			const sessionFile = missingSessionCwdIssue.sessionFile!;
+			const { showStartupSelector } = await loadStartupUi();
+			const choice = await showStartupSelector(
+				startupSettingsManager,
+				formatMissingSessionCwdPrompt(missingSessionCwdIssue),
+				getMissingSessionCwdOptions(missingSessionCwdIssue),
+			);
+			switch (choice) {
+				case "continue":
+					sessionManager = SessionManager.open(sessionFile, sessionDir, cwd);
+					break;
+				// Fork like `--session <id>` from another project, so the choice sticks without rewriting history (#11060).
+				case "fork":
+					sessionManager = forkSessionOrExit(sessionFile, cwd, sessionDir);
+					break;
+				case undefined:
+					process.exit(0);
 			}
-			sessionManager = SessionManager.open(missingSessionCwdIssue.sessionFile!, sessionDir, selectedCwd);
 		} else {
 			console.error(chalk.red(new MissingSessionCwdError(missingSessionCwdIssue).message));
 			process.exit(1);
@@ -799,7 +751,22 @@ export async function main(args: string[], options?: MainOptions) {
 	// Loaded only for `--acp` and `--mcp`: other modes never load their code.
 	const acp = parsed.mode === "acp" ? await loadAcpMode() : undefined;
 	const mcp = parsed.mode === "mcp" ? await loadMcpMode() : undefined;
+	const service = serviceHost ? await loadRemoteControl() : undefined;
 	const runtimeExtensionFactories = acp ? [...extensionFactories, acp.acpExtension] : extensionFactories;
+	// Only the runtime this process starts with uses the startup check. ACP and MCP create every runtime later, on the
+	// client's request, and without a session_start event; the directory may have changed by then (a pull, a branch switch),
+	// so each of their runtimes checks again.
+	let startupRuntimePending = !acp && !mcp && !service;
+	// Interactive mode installs and refreshes packages again on /reload, /new, /resume and /fork while the TUI
+	// draws on the terminal, where git and npm output would corrupt its screen (#11264). Their output is
+	// captured, and until the TUI starts each install is announced on stderr instead.
+	const packageCommandOutput = appMode === "interactive" ? "capture" : "inherit";
+	let announcePackageInstalls = packageCommandOutput === "capture";
+	const onPackageProgress = (event: ProgressEvent) => {
+		if (announcePackageInstalls && event.type === "start" && event.message) {
+			console.error(chalk.dim(event.message));
+		}
+	};
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -810,16 +777,16 @@ export async function main(args: string[], options?: MainOptions) {
 		const isInitialRuntime = sessionStartEvent === undefined;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 		const cachedProjectTrust = projectTrustByCwd.get(cwd);
-		const hasTrustRequiringResources = isInitialRuntime
+		const usesStartupCheck = isInitialRuntime && startupRuntimePending;
+		startupRuntimePending = false;
+		const hasTrustRequiringResources = usesStartupCheck
 			? hasTrustRequiringResourcesAtStartup(cwd)
 			: hasTrustRequiringProjectResources(cwd);
 		const shouldResolveProjectTrust =
 			parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustRequiringResources;
 		const projectTrusted = shouldResolveProjectTrust
 			? false
-			: (cachedProjectTrust ??
-				parsed.projectTrustOverride ??
-				(!hasTrustRequiringResources || trustStore.get(cwd) === true));
+			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 		const services = await createAgentSessionServices({
 			cwd,
@@ -852,6 +819,8 @@ export async function main(args: string[], options?: MainOptions) {
 					}
 				: undefined,
 			resourceLoaderOptions: {
+				packageCommandOutput,
+				onPackageProgress,
 				additionalExtensionPaths: resolvedExtensionPaths,
 				additionalSkillPaths: resolvedSkillPaths,
 				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
@@ -874,7 +843,8 @@ export async function main(args: string[], options?: MainOptions) {
 			...collectSettingsDiagnostics(settingsManager),
 			...resourceLoader.getExtensions().errors.map(({ path, error }) => ({
 				type: "error" as const,
-				message: `Failed to load extension "${path}": ${error}`,
+				// The loader already prefixes its own failures; repeating it reads as two separate problems.
+				message: `Failed to load extension "${path}": ${error.replace(/^Failed to load extension:\s*/, "")}`,
 			})),
 			...(resourceLoader.getExtensions().warnings ?? []).map(({ path, warning }) => ({
 				type: "warning" as const,
@@ -883,10 +853,15 @@ export async function main(args: string[], options?: MainOptions) {
 		];
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
-		const scopedModels =
+		const { scopedModels, diagnostics: modelScopeDiagnostics } =
 			modelPatterns && modelPatterns.length > 0
-				? await resolveModelScope(modelPatterns, modelRuntime, { signal: AbortSignal.timeout(15_000) })
-				: [];
+				? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
+						signal: AbortSignal.timeout(15_000),
+					})
+				: { scopedModels: [], diagnostics: [] };
+		// Returned as diagnostics instead of printed: this factory runs again on /new, /resume and /fork,
+		// while the interactive TUI draws on the terminal (#11264).
+		diagnostics.push(...modelScopeDiagnostics);
 		const {
 			options: sessionOptions,
 			cliThinkingFromModel,
@@ -894,7 +869,7 @@ export async function main(args: string[], options?: MainOptions) {
 		} = buildSessionOptions(
 			parsed,
 			scopedModels,
-			sessionManager.buildSessionContext().messages.length > 0,
+			sessionManager.peekSessionProjection().messages.length > 0,
 			modelRuntime,
 			settingsManager,
 		);
@@ -923,10 +898,23 @@ export async function main(args: string[], options?: MainOptions) {
 			noTools: sessionOptions.noTools,
 			customTools: sessionOptions.customTools,
 		});
+		if (
+			(appMode === "print" || appMode === "interactive") &&
+			!options?.extensionFactories?.length &&
+			!options?.compiledExtensions?.length
+		) {
+			enableCliStreamOptimization(created.session, appMode);
+		}
 		ttiTrace("session.created");
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
 		if (created.session.model && cliThinkingOverride) {
 			created.session.setThinkingLevel(created.session.thinkingLevel);
+		}
+		// "Could not restore model x/y. Using a/b." is set again on /resume and /fork. As a diagnostic, every
+		// mode reports it at startup and after each replacement. Without any model, the message is login
+		// guidance instead: interactive mode shows it at startup, the other modes exit with it below.
+		if (created.modelFallbackMessage && created.session.model) {
+			diagnostics.push({ type: "warning", message: created.modelFallbackMessage });
 		}
 
 		return {
@@ -937,6 +925,10 @@ export async function main(args: string[], options?: MainOptions) {
 	};
 	time("createRuntime");
 	if (acp) {
+		// ACP hands extensions a UI context whose `theme` is the shared live theme, and the terminal modes only
+		// set it later, after their own startup. Without this the first extension to draw in ACP throws
+		// "Theme not initialized" instead of rendering, which upstream pi-acp does not do.
+		initTheme(startupSettingsManager.getTheme());
 		// The editor chooses each session's directory, so ACP creates its runtimes itself, one per session.
 		await acp.runAcpMode({ createRuntime, agentDir, sessionDir: explicitSessionDir, offline: offlineMode });
 		return;
@@ -944,6 +936,11 @@ export async function main(args: string[], options?: MainOptions) {
 	if (mcp) {
 		// Each call names its session and directory, so MCP creates its runtimes itself, one per session.
 		await mcp.runMcpMode({ createRuntime, agentDir, sessionDir: explicitSessionDir, offline: offlineMode, cwd });
+		return;
+	}
+	if (service) {
+		// Phones choose the sessions and their projects, so the service creates its runtimes itself.
+		await service.runServiceHost({ createRuntime, agentDir, sessionDir: explicitSessionDir, offline: offlineMode });
 		return;
 	}
 	const runtime = await createAgentSessionRuntime(createRuntime, {
@@ -955,11 +952,18 @@ export async function main(args: string[], options?: MainOptions) {
 	const { services, session, modelFallbackMessage } = runtime;
 	const { settingsManager, modelRuntime, resourceLoader } = services;
 	setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
-	applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
+	applyHttpProxySettings(settingsManager.getGlobalHttpProxy());
 	configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 
+	// Taking them marks them reported, so the modes do not report them again after a session replacement.
+	const startupDiagnostics = deduplicateDiagnostics([
+		...startupSettingsDiagnostics,
+		...runtime.takeUnreportedDiagnostics(),
+	]);
+	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+
 	if (parsed.help) {
-		reportDiagnostics(startupSettingsDiagnostics);
+		writeDiagnosticsToStderr(startupDiagnostics);
 		const extensionFlags = resourceLoader
 			.getExtensions()
 			.extensions.flatMap((extension) => Array.from(extension.flags.values()));
@@ -968,7 +972,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	if (parsed.listModels !== undefined) {
-		reportDiagnostics(startupSettingsDiagnostics);
+		writeDiagnosticsToStderr(startupDiagnostics);
 		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
 		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
 		process.exit(0);
@@ -977,7 +981,13 @@ export async function main(args: string[], options?: MainOptions) {
 	// Read piped stdin content (if any) - skip for RPC mode which uses stdin for JSON-RPC
 	let stdinContent: string | undefined;
 	if (appMode !== "rpc") {
-		stdinContent = await readPipedStdin();
+		// With a prompt argument, an open pipe that never sends data must not block the run (upstream #10415).
+		const stdinTimeoutMs =
+			parsed.messages.length > 0 || parsed.fileArgs.length > 0 ? getStdinFirstDataTimeoutMs() : 0;
+		// On stderr, which print and JSON mode use for human-readable diagnostics; stdout stays clean.
+		stdinContent = await readPipedStdin(process.stdin, stdinTimeoutMs, () =>
+			console.error(chalk.yellow(`Warning: ${formatStdinIgnoredNotice(stdinTimeoutMs)}`)),
+		);
 		if (stdinContent !== undefined && appMode === "interactive") {
 			appMode = "print";
 		}
@@ -996,10 +1006,8 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	time("resolveModelScope");
-	const startupDiagnostics = deduplicateDiagnostics([...startupSettingsDiagnostics, ...runtime.diagnostics]);
-	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
 	if (appMode !== "interactive" || hasRuntimeErrors) {
-		reportDiagnostics(startupDiagnostics);
+		writeDiagnosticsToStderr(startupDiagnostics);
 	}
 	if (hasRuntimeErrors) {
 		if (runtime.diagnostics.some((diagnostic) => diagnostic.message.includes("Failed to load extension"))) {
@@ -1032,12 +1040,16 @@ export async function main(args: string[], options?: MainOptions) {
 
 	if (appMode === "rpc") {
 		printTimings();
+		const { runRpcMode } = await loadRpcMode();
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
+		announcePackageInstalls = false;
+		const { InteractiveMode } = await loadInteractiveMode();
 		const interactiveMode = new InteractiveMode(runtime, {
 			migratedProviders,
 			startupDiagnostics,
-			modelFallbackMessage,
+			// A fallback to another model is already in startupDiagnostics.
+			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
 			autoTrustOnReloadCwd,
 			initialMessage,
 			initialImages,
@@ -1045,6 +1057,8 @@ export async function main(args: string[], options?: MainOptions) {
 			verbose: parsed.verbose,
 			tuiMode: parsed.tuiMode,
 			initialThemeSetting: parsed.useTheme,
+			programResumeToken,
+			programResumeFlags: parsed.resumeFlags,
 		});
 		ttiTrace("interactive.created");
 		if (startupBenchmark) {
@@ -1054,6 +1068,7 @@ export async function main(args: string[], options?: MainOptions) {
 			// (Kitty keyboard protocol, device attributes, cell size) before restoring the terminal.
 			await new Promise((resolve) => setTimeout(resolve, 150));
 			interactiveMode.stop();
+			await runtime.dispose();
 			stopThemeWatcher();
 			printTimings();
 			if (process.stdout.writableLength > 0) {

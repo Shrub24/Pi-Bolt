@@ -6,25 +6,28 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { ModelsError } from "@earendil-works/pi-ai";
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
-import chalk from "chalk";
 import lockfile from "proper-lockfile";
-import { parseArgs } from "./cli/args.ts";
 import { selectConfig } from "./cli/config-selector.ts";
+import { getPiBoltPackageFlagError, isPackageManagementCommand } from "./cli/package-commands.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import {
 	APP_NAME,
 	COMMAND_NAME,
 	CONFIG_DIR_NAME,
+	detectInstallChange,
 	detectInstallMethod,
 	getAgentDir,
+	getConfiguredSelfUpdateArgv,
 	getPackageDir,
 	getSelfUpdateCommand,
 	getSelfUpdateUnavailableInstruction,
+	makeConfiguredSelfUpdateCommand,
 	PACKAGE_NAME,
 	PRODUCT_NAME,
 	type SelfUpdateCommand,
@@ -33,33 +36,53 @@ import {
 } from "./config.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
-import { DefaultPackageManager } from "./core/package-manager.ts";
+import { DefaultPackageManager, isOfflineModeEnabled } from "./core/package-manager.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
-import { DefaultResourceLoader, isBuiltinExtension } from "./core/resource-loader.ts";
+import { DefaultResourceLoader, formatPackageInstallWarning, isBuiltinExtension } from "./core/resource-loader.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import {
 	isPiBoltChannel,
 	PIBOLT,
 	PIBOLT_INSTALL_COMMAND,
+	PIBOLT_NPM_UPDATE_COMMAND,
 	type PiBoltChannel,
 	piBoltChannel,
 	piBoltExecutableIn,
-	piBoltInstallerProcess,
+	piBoltInstallDir,
 	piBoltInstallMethod,
+	piBoltPackageManager,
 	piBoltUpdateEnvironment,
 	setPiBoltChannel,
 } from "./pi-bolt.ts";
-import { piBoltCompileWanted, runPiBoltCompile } from "./pi-bolt-compile.ts";
+import {
+	AUTO_UPDATE_ARGUMENT,
+	AUTO_UPDATE_LOCK_STALE_MS,
+	type AutoUpdateResult,
+	autoUpdatePaths,
+	readAutoUpdateRecord,
+	setSkippedRelease,
+	skipsRelease,
+	startedRecently,
+	writeAutoUpdateRecord,
+} from "./pi-bolt-auto-update.ts";
+import { buildHasCompiledExtensions, runPiBoltCompile } from "./pi-bolt-compile.ts";
+import { fetchReleaseInstaller, type ReleaseInstaller, runReleaseInstaller } from "./pi-bolt-installer.ts";
 import { rollbackPiBolt } from "./pi-bolt-rollback.ts";
+import { isInProfile, updatePiBoltWindows } from "./pi-bolt-update-windows.ts";
+import { stripAnsi } from "./utils/ansi.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcess } from "./utils/child-process.ts";
+import { chalk } from "./utils/lazy-packages.ts";
 import { canonicalizePath, getCwdRelativePath } from "./utils/paths.ts";
 import { getPiUserAgent } from "./utils/pi-user-agent.ts";
+import { stripBom } from "./utils/text.ts";
 import { formatVersionCheckError, getLatestPiRelease, isNewerPackageVersion } from "./utils/version-check.ts";
 import {
 	cleanupWindowsSelfUpdateQuarantine,
 	quarantineWindowsNativeDependencies,
 } from "./utils/windows-self-update.ts";
+
+export { getPiBoltPackageFlagError } from "./cli/package-commands.ts";
 
 export type PackageCommand = "install" | "remove" | "update" | "list";
 
@@ -85,17 +108,27 @@ function getActiveManagedInstallRoot(): string | undefined {
 	if (getCwdRelativePath(canonicalizePath(getPackageDir()), releasesDir) === undefined) return undefined;
 
 	const markerPath = join(managedRoot, MANAGED_INSTALL_MARKER);
+	let marker: { kind?: unknown; layout?: unknown; schemaVersion?: unknown; entrypoint?: { path?: unknown } };
 	try {
-		const marker = JSON.parse(readFileSync(markerPath, "utf8")) as {
-			kind?: unknown;
-			layout?: unknown;
-			schemaVersion?: unknown;
-		};
+		marker = JSON.parse(stripBom(readFileSync(markerPath, "utf8")));
 		if (marker.kind !== "pi-managed-install" || marker.schemaVersion !== 1 || marker.layout !== "releases-v1") {
 			throw new Error();
 		}
 	} catch {
 		throw new Error(`Managed install marker is missing or invalid: ${markerPath}`);
+	}
+
+	// install.ps1 records a Windows entrypoint (C:\...\pi.cmd). WSL can run that install
+	// through its sh launcher on Linux Node, where an update would rebuild it with Linux npm.
+	const entrypointPath = marker.entrypoint?.path;
+	if (
+		process.platform !== "win32" &&
+		typeof entrypointPath === "string" &&
+		/^(?:[A-Za-z]:\\|\\\\)/.test(entrypointPath)
+	) {
+		throw new Error(
+			`This is the Windows installation of ${APP_NAME}, run from WSL. Running the Windows installation from WSL is unsupported, so it cannot update itself here. Update it from Windows, or install ${APP_NAME} in WSL.`,
+		);
 	}
 
 	return managedRoot;
@@ -110,10 +143,11 @@ async function fetchInstallerArtifact(url: string, label: string): Promise<strin
 }
 
 async function runManagedNpmCi(stageDir: string): Promise<void> {
+	// No age-gate override: the release lockfile pins every package, so npm never
+	// resolves versions and a configured min-release-age does not apply.
 	const args = [
 		"ci",
 		"--ignore-scripts",
-		"--min-release-age=0",
 		"--omit=dev",
 		"--include=optional",
 		"--no-fund",
@@ -123,6 +157,19 @@ async function runManagedNpmCi(stageDir: string): Promise<void> {
 	];
 	const code = await waitForChildProcess(spawnProcess("npm", args, { cwd: stageDir, stdio: "inherit" }));
 	if (code !== 0) throw new Error(`npm ${args.join(" ")} exited with code ${code ?? "unknown"}`);
+}
+
+/**
+ * Environment for the managed release smoke test, with the Node.js running this update
+ * first on PATH. On Windows the managed launcher runs Pi on the installer's standalone
+ * Node without changing PATH, so the release's `node_modules/.bin` shim may otherwise
+ * run an older system Node that cannot load the new release.
+ */
+function getManagedReleaseVerifyEnv(): NodeJS.ProcessEnv {
+	const nodeDir = dirname(process.execPath);
+	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const currentPath = process.env[pathKey] ?? "";
+	return { ...process.env, [pathKey]: [nodeDir, currentPath].filter(Boolean).join(delimiter) };
 }
 
 function verifyManagedRelease(releaseDir: string, expectedVersion: string): void {
@@ -135,6 +182,7 @@ function verifyManagedRelease(releaseDir: string, expectedVersion: string): void
 	const result = spawnProcessSync(binPath, ["--version"], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
+		env: getManagedReleaseVerifyEnv(),
 	});
 	if (result.error || result.status !== 0) {
 		const reason = result.error?.message || result.stderr.trim() || `exit code ${result.status ?? "unknown"}`;
@@ -281,27 +329,6 @@ const SELF_UPDATE_NOTE_MARKDOWN_THEME: MarkdownTheme = {
 	strikethrough: (text) => chalk.strikethrough(text),
 	underline: (text) => chalk.underline(text),
 };
-
-/** Checked before startup reads settings: even the historical safety migration is a write. */
-export function getPiBoltPackageFlagError(args: string[]): string | undefined {
-	if (!["install", "remove", "uninstall", "update", "list", "config"].includes(args[0])) {
-		// Startup options can consume dash-prefixed values, including a literal "--".
-		if (!parseArgs(args).unknownFlags.has("pi-bolt")) return undefined;
-		if (PIBOLT === undefined) return "--pi-bolt requires a Pi-Bolt build";
-		return "--pi-bolt is only supported by install, remove, and uninstall";
-	}
-
-	const endOfOptions = args.indexOf("--");
-	const flags = args
-		.slice(0, endOfOptions === -1 ? args.length : endOfOptions)
-		.filter((arg) => arg === "--pi-bolt" || arg.startsWith("--pi-bolt="));
-	if (flags.length === 0) return undefined;
-	if (PIBOLT === undefined) return "--pi-bolt requires a Pi-Bolt build";
-	if (flags.some((flag) => flag !== "--pi-bolt")) return "--pi-bolt does not take a value";
-	if (!["install", "remove", "uninstall"].includes(args[0]))
-		return "--pi-bolt is only supported by install, remove, and uninstall";
-	return undefined;
-}
 
 interface PackageCommandOptions {
 	command: PackageCommand;
@@ -450,15 +477,8 @@ Options:
 
 function parsePackageCommand(args: string[]): PackageCommandOptions | undefined {
 	const [rawCommand, ...rest] = args;
-	let command: PackageCommand | undefined;
-	if (rawCommand === "uninstall") {
-		command = "remove";
-	} else if (rawCommand === "install" || rawCommand === "remove" || rawCommand === "update" || rawCommand === "list") {
-		command = rawCommand;
-	}
-	if (!command) {
-		return undefined;
-	}
+	if (!isPackageManagementCommand(rawCommand)) return undefined;
+	const command: PackageCommand = rawCommand === "uninstall" ? "remove" : rawCommand;
 
 	let local = false;
 	let piBolt = false;
@@ -718,9 +738,21 @@ async function refreshModelCatalogs(agentDir: string): Promise<void> {
 		if (result.aborted) {
 			throw new Error("Model catalog refresh timed out.");
 		}
-		if (result.errors.size > 0) {
-			const details = Array.from(result.errors, ([provider, error]) => `${provider}: ${error.message}`).join("; ");
-			throw new Error(`Could not refresh model catalogs: ${details}`);
+		const failures: string[] = [];
+		for (const [provider, error] of result.errors) {
+			// A stale login only affects that provider's catalog; the others are still worth refreshing.
+			if (error instanceof ModelsError && error.code === "oauth") {
+				console.warn(
+					chalk.yellow(
+						`Warning: skipped model catalog for ${provider}: ${error.message}\nLog in again with \`${COMMAND_NAME} auth login ${provider}\` to refresh it.`,
+					),
+				);
+			} else {
+				failures.push(`${provider}: ${error.message}`);
+			}
+		}
+		if (failures.length > 0) {
+			throw new Error(`Could not refresh model catalogs: ${failures.join("; ")}`);
 		}
 	} finally {
 		clearTimeout(timeout);
@@ -734,6 +766,9 @@ function printSelfUpdateUnavailable(
 ): void {
 	console.error(`error: ${COMMAND_NAME} cannot self-update this installation.`);
 	console.error(getSelfUpdateUnavailableInstruction(PACKAGE_NAME, npmCommand, updatePackageTarget));
+	console.error(
+		`To make \`${APP_NAME} update\` run your own update command, set PI_SELF_UPDATE_COMMAND or the selfUpdateCommand setting.`,
+	);
 
 	const entrypoint = process.argv[1];
 	if (entrypoint) {
@@ -782,16 +817,25 @@ interface SelfUpdatePlan {
 async function getSelfUpdatePlan(force: boolean): Promise<SelfUpdatePlan> {
 	// (A Pi-Bolt build is versioned, and updated, as Pi-Bolt.)
 	const currentVersion = PIBOLT ? PIBOLT.version : VERSION;
+	// (Pi-Bolt: how to update without it, as the installation was installed.)
+	const method = PIBOLT ? piBoltInstallMethod() : undefined;
+	const fallback =
+		method === undefined
+			? ""
+			: ` You can update without it: ${method === "npm" ? PIBOLT_NPM_UPDATE_COMMAND : (piBoltPackageManager(method)?.update ?? PIBOLT_INSTALL_COMMAND)}`;
 	let latestRelease: Awaited<ReturnType<typeof getLatestPiRelease>>;
 	try {
 		latestRelease = await getLatestPiRelease(currentVersion, { retry: true });
 	} catch (error: unknown) {
-		throw new Error(`Could not determine latest ${COMMAND_NAME} version: ${formatVersionCheckError(error)}`, {
-			cause: error,
-		});
+		throw new Error(
+			// (The reasons may end with a period already: "The operation timed out.")
+			`Could not determine latest ${COMMAND_NAME} version: ${formatVersionCheckError(error).replace(/\.+$/, "")}.${fallback}`,
+			{ cause: error },
+		);
 	}
 	if (!latestRelease) {
-		throw new Error(`Could not determine latest ${COMMAND_NAME} version.`);
+		const offline = process.env.PI_OFFLINE ? " (PI_OFFLINE is set)" : "";
+		throw new Error(`Could not determine latest ${COMMAND_NAME} version${offline}.${fallback}`);
 	}
 
 	const packageName = latestRelease.packageName ?? PACKAGE_NAME;
@@ -815,31 +859,51 @@ async function getSelfUpdatePlan(force: boolean): Promise<SelfUpdatePlan> {
 
 /**
  * Updates a Pi-Bolt installation to the latest release: the installer, run again, replaces the executable in place (same
- * variant, same folder). One installed with the npm package is updated with the package manager instead.
+ * variant, same folder). One installed with the npm package, Homebrew, Scoop or mise is updated with the package manager
+ * instead.
  */
-async function runPiBoltSelfUpdate(
-	version: string,
-	options: { reinstall?: boolean; recompile?: boolean } = {},
-): Promise<boolean> {
-	if (piBoltInstallMethod() === "npm") {
+async function runPiBoltSelfUpdate(version: string, options: { reinstall?: boolean } = {}): Promise<boolean> {
+	const method = piBoltInstallMethod();
+	if (method === "npm") {
 		console.log(
-			`This Pi-Bolt was installed with the npm package. Update it with the package manager that installed it:`,
+			`Pi-Bolt ${version} is out. This Pi-Bolt was installed with the npm package: update it with the package manager that installed it:`,
 		);
-		console.log(`  npm install -g pi-bolt@latest      (or: bun add -g pi-bolt@latest)`);
+		console.log(`  ${PIBOLT_NPM_UPDATE_COMMAND}      (or: bun add -g --trust pi-bolt@latest)`);
 		return false;
 	}
-	console.log(chalk.dim(`Updating Pi-Bolt to ${version} with ${PIBOLT_INSTALL_COMMAND}...`));
-	const status = await new Promise<number | null>((resolve, reject) => {
-		const installer = piBoltInstallerProcess();
-		// (From the home folder: the installer has nothing to do with the folder the update was asked for in.)
-		const child = spawnProcess(installer.command, installer.args, {
-			cwd: homedir(),
-			stdio: "inherit",
-			env: piBoltUpdateEnvironment(version),
-		});
-		child.on("error", reject);
-		child.on("close", (code) => resolve(code));
-	}).catch((error: unknown) => {
+	// (Homebrew, Scoop and mise own the folder: the installer would replace files they keep track of.)
+	const manager = piBoltPackageManager(method);
+	if (manager) {
+		console.log(`This Pi-Bolt was installed with ${manager.name}. Update it with ${manager.name}:`);
+		console.log(`  ${manager.update}`);
+		return false;
+	}
+	// On Windows, without PowerShell (#82): a program that starts PowerShell to download a script and run it is what malware does,
+	// and antivirus stops it as such. Only the installation this executable runs from, under the profile: outside it, install.ps1
+	// manages the folder's permissions.
+	const runningFrom = piBoltInstallDir();
+	if (process.platform === "win32" && runningFrom && isInProfile(runningFrom)) {
+		return runPiBoltWindowsUpdate(version, runningFrom, options);
+	}
+	// The release's own installer, checked against its signed checksums before it runs (pi-bolt-installer.ts).
+	let installer: ReleaseInstaller;
+	try {
+		installer = await fetchReleaseInstaller(version);
+	} catch (error) {
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+		return false;
+	}
+	if (installer.script) {
+		console.log(chalk.dim(`Updating Pi-Bolt to ${version} with its ${installer.name} (signature verified)...`));
+	} else {
+		console.log(
+			chalk.yellow(
+				`Pi-Bolt ${version} does not list ${installer.name} in its signed SHA256SUMS (releases up to 1.0.1): the installer is not checked before it runs. The installer still checks the release's signature.`,
+			),
+		);
+		console.log(chalk.dim(`Updating Pi-Bolt to ${version} with ${PIBOLT_INSTALL_COMMAND}...`));
+	}
+	const status = await runReleaseInstaller(installer, piBoltUpdateEnvironment(version)).catch((error: unknown) => {
 		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
 		return 1;
 	});
@@ -856,6 +920,9 @@ async function runPiBoltSelfUpdate(
 		console.error(chalk.red(`You can run the installer yourself: ${PIBOLT_INSTALL_COMMAND}`));
 		return false;
 	}
+	// (An update to the latest release ends what a rollback kept automatic updates from installing; the reinstall of
+	// `pi-bolt compile --off` does not.)
+	if (!options.reinstall && runningFrom) setSkippedRelease(runningFrom, undefined);
 	console.log(
 		chalk.green(
 			options.reinstall
@@ -863,23 +930,126 @@ async function runPiBoltSelfUpdate(
 				: `Updated Pi-Bolt from ${PIBOLT?.version} to ${version}`,
 		),
 	);
-	// Extensions `pi-bolt compile` compiled in before are compiled into this release too, by the release itself.
-	const installDir = piBoltUpdateEnvironment(version).PIBOLT_INSTALL;
-	if (options.recompile !== false && installDir && piBoltCompileWanted(installDir)) {
-		console.log(chalk.dim(`Compiling the extensions compiled in before into Pi-Bolt ${version}...`));
-		const compiled = spawnProcessSync(installed, ["compile", "--after-update"], {
-			cwd: homedir(),
-			encoding: "utf8",
-			stdio: "inherit",
+	// (Extensions compiled into the build it replaced load from their files now: the installer said so, and how to compile
+	// them in again. An update compiles nothing.)
+	return true;
+}
+
+/**
+ * `pi-bolt update --background`, which a session starts (pi-bolt-auto-update.ts): with the lock, when no other runs, the
+ * update `pi-bolt update` makes, to the latest release of the installation's channel, its output going to the session's log
+ * file and how it ended to <install>/auto-update.json. Returns 0 when it ran (whatever it found), 1 when it could not.
+ */
+async function runPiBoltBackgroundUpdate(currentVersion: string): Promise<number> {
+	const installDir = piBoltInstallDir();
+	if (!installDir) return 1;
+	let release: () => Promise<void>;
+	try {
+		release = await lockfile.lock(autoUpdatePaths(installDir).lock, {
+			realpath: false,
+			stale: AUTO_UPDATE_LOCK_STALE_MS,
+			// (A lock it could not renew is taken over by the next update after AUTO_UPDATE_LOCK_STALE_MS: nothing to stop here.)
+			onCompromised: () => {},
 		});
-		if (compiled.status !== 0) {
-			console.error(
-				chalk.yellow(
-					`The extensions were not compiled into ${version}: they load from their files until \`pi-bolt compile\` compiles them in.`,
-				),
-			);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ELOCKED") {
+			console.log("Another Pi-Bolt is updating this installation.");
+			return 0;
 		}
+		throw error;
 	}
+	const checkedAt = Date.now();
+	// Another Pi-Bolt that started at the same moment may have run its update and let go of the lock before this one took it.
+	if (startedRecently(readAutoUpdateRecord(installDir), checkedAt)) {
+		await release();
+		console.log("Another Pi-Bolt updated this installation less than a day ago.");
+		return 0;
+	}
+	let result: AutoUpdateResult;
+	try {
+		// (The log is this update's from here; until now it was the last one's.)
+		truncateSync(autoUpdatePaths(installDir).log);
+	} catch {
+		// No log: run by hand, not by a session.
+	}
+	try {
+		writeAutoUpdateRecord(installDir, { checkedAt });
+		result = await backgroundUpdate(currentVersion, installDir);
+	} catch (error) {
+		result = { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
+	}
+	try {
+		writeAutoUpdateRecord(installDir, { checkedAt, result });
+	} finally {
+		await release();
+	}
+	return 0;
+}
+
+/** The background update's lookup and update, and how it ended: what runPiBoltSelfUpdate prints, kept for its reason. */
+async function backgroundUpdate(currentVersion: string, installDir: string): Promise<AutoUpdateResult> {
+	const latest = await getLatestPiRelease(currentVersion, { retry: true });
+	if (!latest) return { kind: "failed", reason: "the latest release could not be found" };
+	if (!isNewerPackageVersion(latest.version, currentVersion)) return { kind: "current", version: currentVersion };
+	// (The release `pi-bolt update --rollback` went back from stays rolled back: only a newer one is installed.)
+	if (skipsRelease(installDir, latest.version)) return { kind: "skipped", version: latest.version };
+	// (Extensions compiled into this build load from their files in the new one: an update compiles nothing.)
+	const compiledBefore =
+		buildHasCompiledExtensions(dirname(process.execPath)) && existsSync(join(installDir, "compile.json"));
+	const errors: string[] = [];
+	const error = console.error;
+	console.error = (...args: unknown[]) => {
+		errors.push(args.map(String).join(" "));
+		error(...args);
+	};
+	let installed: boolean;
+	try {
+		installed = await runPiBoltSelfUpdate(latest.version);
+	} finally {
+		console.error = error;
+	}
+	if (!installed) {
+		// (The first line runPiBoltSelfUpdate printed: "Error: <why>", without its colors.)
+		const reason = stripAnsi(errors[0] ?? "")
+			.replace(/^Error: /, "")
+			.replace(/\.$/, "");
+		return { kind: "failed", reason: reason || "the update did not finish", version: latest.version };
+	}
+	return { kind: "installed", version: latest.version, ...(compiledBefore ? { extensionsFromFiles: true } : {}) };
+}
+
+/** `pi-bolt update` on Windows for the installation in `installDir` (this executable's), without the installer. */
+async function runPiBoltWindowsUpdate(
+	version: string,
+	installDir: string,
+	options: { reinstall?: boolean },
+): Promise<boolean> {
+	console.log(chalk.dim(`Updating Pi-Bolt to ${version}...`));
+	try {
+		await updatePiBoltWindows(version, installDir, PIBOLT?.variant ?? "x64");
+	} catch (error) {
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+		console.error(
+			chalk.red(`The update did not finish. You can run the installer yourself: ${PIBOLT_INSTALL_COMMAND}`),
+		);
+		return false;
+	}
+	const installed = piBoltExecutableIn(installDir);
+	const check = spawnProcessSync(installed, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+	if (check.status !== 0 || !check.stdout.includes(`Pi-Bolt ${version},`)) {
+		console.error(chalk.red(`The update finished, but ${installed} is not Pi-Bolt ${version}.`));
+		console.error(chalk.red(`You can run the installer yourself: ${PIBOLT_INSTALL_COMMAND}`));
+		return false;
+	}
+	if (!options.reinstall) setSkippedRelease(installDir, undefined);
+	console.log(
+		chalk.green(
+			options.reinstall
+				? `Installed Pi-Bolt ${version} again`
+				: `Updated Pi-Bolt from ${PIBOLT?.version} to ${version}`,
+		),
+	);
+	// (Nothing is compiled: Windows builds have no extensions compiled in.)
 	return true;
 }
 
@@ -904,6 +1074,48 @@ async function runSelfUpdate(command: SelfUpdateCommand): Promise<void> {
 			});
 		});
 	}
+}
+
+/** Run the user-configured self-update command, then report the version installed on disk. */
+async function runConfiguredSelfUpdate(argv: string[], plan: SelfUpdatePlan): Promise<void> {
+	const command = makeConfiguredSelfUpdateCommand(argv, plan);
+	if (plan.note) {
+		printSelfUpdateNote(plan.note);
+	}
+	try {
+		await runSelfUpdate(command);
+	} catch (error: unknown) {
+		const message = error instanceof Error ? error.message : "Unknown self-update command error";
+		console.error(chalk.red(`Error: ${message}`));
+		process.exitCode = 1;
+		return;
+	}
+	// Exit code 0 does not prove an update. Wrappers such as mise or Nix install each version into a
+	// new directory and leave this installation untouched, so fall back to the pi on PATH.
+	const change = detectInstallChange();
+	const installedVersion =
+		change?.kind === "updated" && change.version === plan.version ? change.version : readVersionOnPath();
+	if (installedVersion === plan.version) {
+		console.log(chalk.green(`Updated ${APP_NAME} from ${VERSION} to ${plan.version}`));
+		return;
+	}
+	console.log(
+		chalk.yellow(
+			`Ran ${command.display}, but \`${APP_NAME} --version\` reports ${installedVersion ?? "no version"}, not ${plan.version}.`,
+		),
+	);
+}
+
+/** Version printed by `pi --version` as resolved from PATH, the pi the user runs next. */
+function readVersionOnPath(): string | undefined {
+	// PI_PACKAGE_DIR points at this installation and would make the new pi report the old version.
+	const { PI_PACKAGE_DIR: _, ...env } = process.env;
+	const result = spawnProcessSync(APP_NAME, ["--version"], {
+		encoding: "utf-8",
+		stdio: ["ignore", "pipe", "pipe"],
+		env,
+	});
+	return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
 function prepareWindowsNpmSelfUpdate(): void {
@@ -1054,6 +1266,14 @@ export async function handleConfigCommand(
 	const projectResolvedPaths = settingsManager.isProjectTrusted()
 		? await new DefaultPackageManager({ cwd, agentDir, settingsManager, builtinExtensions }).resolve()
 		: globalResolvedPaths;
+	const installWarnings = new Set(
+		[...(globalResolvedPaths.installFailures ?? []), ...(projectResolvedPaths.installFailures ?? [])].map(
+			formatPackageInstallWarning,
+		),
+	);
+	for (const warning of installWarnings) {
+		console.error(chalk.yellow(`Warning: ${warning}`));
+	}
 
 	await selectConfig({
 		resolvedPaths: { global: globalResolvedPaths, project: projectResolvedPaths },
@@ -1071,11 +1291,16 @@ export async function handlePackageCommand(
 	args: string[],
 	runtimeOptions: PackageCommandRuntimeOptions = {},
 ): Promise<boolean> {
+	// Pi-Bolt: the update a session started in the background (pi-bolt-auto-update.ts).
+	if (PIBOLT && args[0] === "update" && args[1] === AUTO_UPDATE_ARGUMENT && args.length === 2) {
+		process.exitCode = await runPiBoltBackgroundUpdate(PIBOLT.version);
+		return true;
+	}
 	// Pi-Bolt: `pi-bolt compile` (pi-bolt-compile.ts). In Pi, `compile` stays a message to the model.
 	if (PIBOLT && args[0] === "compile") {
 		const build = PIBOLT;
 		process.exitCode = await runPiBoltCompile(args.slice(1), () =>
-			runPiBoltSelfUpdate(build.version, { reinstall: true, recompile: false }),
+			runPiBoltSelfUpdate(build.version, { reinstall: true }),
 		);
 		return true;
 	}
@@ -1169,9 +1394,18 @@ export async function handlePackageCommand(
 
 	const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
 
+	// Update result events describe a changed package, e.g. "npm:foo 1.2.0 -> 1.3.0".
+	const updatedPackages: string[] = [];
+	// Progress messages are warnings, e.g. npm reinstalled the old version from stale registry metadata.
+	let warningCount = 0;
 	packageManager.setProgressCallback((event) => {
-		if (event.type === "start") {
+		if (event.type === "result" && event.action === "update" && event.message) {
+			updatedPackages.push(event.message);
+		} else if (event.type === "start") {
 			process.stdout.write(chalk.dim(`${event.message}\n`));
+		} else if (event.type === "progress" && event.message) {
+			warningCount++;
+			process.stdout.write(chalk.yellow(`${event.message}\n`));
 		}
 	});
 
@@ -1247,10 +1481,29 @@ export async function handlePackageCommand(
 				if (updateTargetIncludesExtensions(target)) {
 					const updateSource = target.type === "extensions" ? target.source : undefined;
 					await packageManager.update(updateSource);
-					if (updateSource) {
-						console.log(chalk.green(`Updated ${updateSource}`));
+					// Only claim "up to date" when the update actually checked and nothing warned.
+					if (isOfflineModeEnabled()) {
+						console.log(chalk.yellow("Skipped package updates (offline mode)"));
+					} else if (updatedPackages.length === 0 && warningCount > 0) {
+						console.log(
+							chalk.yellow(
+								updateSource
+									? `${updateSource} was not updated, see the warnings above`
+									: "No packages were updated, see the warnings above",
+							),
+						);
+					} else if (updatedPackages.length === 0) {
+						console.log(
+							chalk.green(
+								updateSource ? `${updateSource} is already up to date` : "Packages are already up to date",
+							),
+						);
 					} else {
-						console.log(chalk.green("Updated packages"));
+						const count = updatedPackages.length;
+						console.log(chalk.green(`Updated ${count} package${count === 1 ? "" : "s"}:`));
+						for (const message of updatedPackages) {
+							console.log(`  ${message}`);
+						}
 					}
 				}
 				if (options.channel) {
@@ -1264,7 +1517,11 @@ export async function handlePackageCommand(
 					console.log(chalk.dim(`Release channel: ${options.channel}`));
 				}
 				if (updateTargetIncludesSelf(target)) {
-					const managedInstallRoot = getActiveManagedInstallRoot();
+					const configuredSelfUpdateArgv = getConfiguredSelfUpdateArgv(
+						settingsManager.getGlobalSettings().selfUpdateCommand,
+					);
+					// A configured command is explicit user intent, so it replaces the managed install path too.
+					const managedInstallRoot = configuredSelfUpdateArgv ? undefined : getActiveManagedInstallRoot();
 					if (managedInstallRoot && options.force) {
 						console.error(
 							chalk.red(
@@ -1276,6 +1533,10 @@ export async function handlePackageCommand(
 					}
 					const selfUpdatePlan = await getSelfUpdatePlan(options.force);
 					if (!selfUpdatePlan.shouldRun) {
+						return true;
+					}
+					if (configuredSelfUpdateArgv) {
+						await runConfiguredSelfUpdate(configuredSelfUpdateArgv, selfUpdatePlan);
 						return true;
 					}
 					if (managedInstallRoot) {

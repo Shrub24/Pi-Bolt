@@ -89,8 +89,9 @@ for package in "$(dirname "$AGENT")"/*/; do
 	[ -z "$stale" ] || die "Pi's sources changed since it was built ($stale): build it again (scripts/prepare-pi.sh, or npm run build:offline in $(dirname "$(dirname "$AGENT")"))"
 done
 PIBOLT_VERSION="$(cat "$PIBOLT_ROOT/VERSION")"
-# (Named as the archives are: on ARM64, baseline is the build.)
-CPU_VARIANT=$PIBOLT_ARCH; [ "$CPU" = baseline ] && [ "$PIBOLT_ARCH" = x64 ] && CPU_VARIANT=$PIBOLT_ARCH-baseline; [ "$JIT" = on ] && CPU_VARIANT=$PIBOLT_ARCH-jit
+# (Named as the archives are: on ARM64, baseline is the build. With musl: x64-musl, x64-musl-baseline, x64-musl-jit.)
+ARCH_VARIANT=$PIBOLT_ARCH${PIBOLT_LIBC:+-$PIBOLT_LIBC}
+CPU_VARIANT=$ARCH_VARIANT; [ "$CPU" = baseline ] && [ "$PIBOLT_ARCH" = x64 ] && CPU_VARIANT=$ARCH_VARIANT-baseline; [ "$JIT" = on ] && CPU_VARIANT=$ARCH_VARIANT-jit
 OUT="$(abspath "${OUT:-$PIBOLT_ROOT/out/pi-bolt}")"
 PROFILE="$(abspath "${PROFILE:-$PIBOLT_ROOT/profiles/pi-$VERSION}")"
 
@@ -127,6 +128,11 @@ stage_assets() {
 	# Pi's documentation and example extensions: Pi points the model (its system prompt) and the user (the first run, /login) at
 	# them, next to the README.
 	cp -R "$AGENT/docs" "$AGENT/examples" "$dir/"
+	# Not the documentation's pictures (2.5 MB of PNG, about 4% of the download): the model reads the text, and a terminal
+	# shows none of them (the one the docs show has its alt text).
+	rm -rf "$dir/docs/images"
+	# With Pi-Bolt's own that `pi-bolt doctor` points at (#63).
+	cp "$PIBOLT_ROOT/docs/PLUGINS.md" "$PIBOLT_ROOT/docs/ACP.md" "$PIBOLT_ROOT/docs/TROUBLESHOOTING.md" "$dir/docs/"
 	mkdir -p "$dir/theme" "$dir/assets" "$dir/export-html/vendor" "$dir/native/$PIBOLT_OS/prebuilds"
 	cp "$AGENT"/src/modes/interactive/theme/*.json "$dir/theme/"
 	cp "$AGENT"/src/modes/interactive/assets/* "$dir/assets/"
@@ -135,6 +141,23 @@ stage_assets() {
 	cp "$AGENT"/src/core/export-html/vendor/*.js "$dir/export-html/vendor/" 2>/dev/null || true
 	cp "$root/node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm" "$dir/"
 	cp -R "$root/packages/tui/native/$PIBOLT_OS/prebuilds/$PIBOLT_PLATFORM" "$dir/native/$PIBOLT_OS/prebuilds/"
+	# The counter is optional for builders without development headers. Both the
+	# normal JavaScript fallback and the addon work with the JIT disabled.
+	local cc="${CC:-cc}" node_include
+	local -a addon_flags=(-shared -fPIC -O3 -DNAPI_VERSION=8)
+	[[ "$PIBOLT_OS" != darwin ]] || addon_flags+=(-arch "${PIBOLT_ARCH/x64/x86_64}" -mmacosx-version-min=13.0 -undefined dynamic_lookup)
+	if [[ "$PIBOLT_OS" == linux || "$PIBOLT_OS" == darwin ]] && command -v "$cc" >/dev/null && command -v node >/dev/null; then
+		node_include="$(node -p 'require("node:path").resolve(process.execPath, "../../include/node")')" || return 0
+		# A standalone Node executable may use the distribution's separately installed Node-API headers.
+		if [[ ! -f "$node_include/node_api.h" && "$PIBOLT_OS" == linux ]]; then
+			node_include=/usr/include/node
+		fi
+		[[ -f "$node_include/node_api.h" ]] || return 0
+		if ! "$cc" "${addon_flags[@]}" -I"$node_include" "$PIBOLT_ROOT/scripts/lib/count-lines.c" -o "$dir/native/count-lines.node"; then
+			rm -f "$dir/native/count-lines.node"
+			log "native line counter unavailable; using the JavaScript counter"
+		fi
+	fi
 }
 
 rm -rf "$OUT" && mkdir -p "$OUT"
@@ -188,8 +211,12 @@ BUILD_ENV+=("BUN_JSC_useImmutableIntrinsics=${BUN_JSC_useImmutableIntrinsics:-1}
 # in a large directory cost a millisecond or more at every start.
 # Extensions resolve their own packages as on Node, which needs their package.json files (the "exports" and "main" of
 # sharp, for one). Pi's own code still resolves nothing in the working directory (the runtime: tests/runtime, workdir).
+# --splitting: what Pi imports with import() (the rest of Pi after `pi --version`, the interactive mode, the providers' APIs) is a
+# chunk of its own, loaded when it is imported. One file is one module, and all of a module's function declarations are created
+# before any of it runs: `pi --version` made every function of Pi (87 -> 73 M instructions on the M5 without them), `pi -p` every
+# function of the interactive mode (-4 M; -12 M with the JIT on).
 BUILD_ARGS=(build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --compile-autoload-package-json
-	--target="bun-$PIBOLT_PLATFORM" --bytecode --format=esm "${ORDER_ARGS[@]}" --compile-exec-argv=--smol)
+	--target="bun-$PIBOLT_PLATFORM" --bytecode --format=esm --splitting "${ORDER_ARGS[@]}" --compile-exec-argv=--smol)
 if ! (
 	cd "$AGENT" || exit 1
 	# What `pi --version` and `pi update` know themselves by (packages/coding-agent/src/pi-bolt.ts).
@@ -209,6 +236,9 @@ if [ "$PIBOLT_OS" = darwin ]; then
 	CLANG=(xcrun clang -O2 -Wall -arch arm64 -mmacosx-version-min=13.0 -I"$PIBOLT_ROOT/scripts/lib")
 	"${CLANG[@]}" -o "$OUT/pi" "$PIBOLT_ROOT/scripts/lib/darwin-launcher.c" "$PIBOLT_ROOT/scripts/lib/darwin-spawn-helper.c"
 	"${CLANG[@]}" -o "$OUT/pi-spawn" "$PIBOLT_ROOT/scripts/lib/darwin-spawn-proxy.c"
+	# A libSystem through which dyld binds pi-bin's imports in a fifth of the time (scripts/lib/darwin_libsystem.py). Only
+	# for speed: without it pi-bin binds through /usr/lib/libSystem.B.dylib as before.
+	python3 "$PIBOLT_ROOT/scripts/lib/darwin_libsystem.py" "$OUT"
 fi
 stage_assets "$OUT"
 printf 'Pi-Bolt %s (Pi %s), %s-%s, JIT %s, built %s\n' "$PIBOLT_VERSION" "$VERSION" "$PIBOLT_OS" "$CPU_VARIANT" "$JIT" "$(date -u +%Y-%m-%d)" >"$OUT/pi-bolt.txt"
@@ -220,6 +250,18 @@ executable="$OUT/pi"; [ -f "$OUT/pi-bin" ] && executable="$OUT/pi-bin"
 # restart or an update: 65 ms rather than 180). Only advice: without it Pi starts as before.
 if [ "$PIBOLT_OS" = darwin ]; then
 	python3 "$PIBOLT_ROOT/scripts/lib/darwin_hot_pages.py" "$OUT" || { rm -f "$OUT/pi-bin.hot"; log "no pi-bin.hot (see above)"; }
+fi
+# Keep pi usable as a standalone executable. The npm launcher uses the optional
+# companion to overlap Linux executable reads with startup on a cold page cache.
+if [[ "$PIBOLT_RELEASE_PLATFORM" = linux-x64 && "$CPU" = native && "$JIT" = off && -z "$PLUGINS" ]]; then
+	hot_dir="$(mktemp -d "${TEMP_DIR%/}/pibolt-pages.XXXXXX")"
+	if python3 "$PIBOLT_ROOT/scripts/lib/linux_hot_pages.py" "$OUT/pi" >"$hot_dir/linux-hot-pages.h" &&
+		"${CC:-cc}" -static -Os -s -Wall -Wextra -I"$hot_dir" "$PIBOLT_ROOT/scripts/lib/linux-launcher.c" -o "$hot_dir/pi-start"; then
+		mv "$hot_dir/pi-start" "$OUT/pi-start"
+	else
+		log "Linux startup profile unavailable; using pi directly"
+	fi
+	rm -rf "$hot_dir"
 fi
 log "done: $OUT/pi ($(du -h "$executable" | cut -f1), Pi $(tail -1 <<<"$check"))"
 
@@ -233,6 +275,6 @@ n = int(argv[0]); args = argv[1:1 + n]; entries = argv[1 + n:]
 json.dump({"env": dict(e.split("=", 1) for e in env), "args": args, "entries": entries}, open(sys.argv[1], "w"), indent=1)' \
 		"$record" "${#BUILD_ENV[@]}" "${BUILD_ENV[@]}" "${#BUILD_ARGS[@]}" "${BUILD_ARGS[@]}" "${ENTRIES[@]}"
 	"$BUN" "$PIBOLT_ROOT/scripts/make-kit.mjs" --bun "$BUN" --pi "$(realpath "$PI_DIR")" --agent "$AGENT" --record "$record" \
-		--profile "$PROFILE" --platform "$PIBOLT_PLATFORM" --version "$PIBOLT_VERSION" --out "$(abspath "$KIT")"
+		--profile "$PROFILE" --platform "$PIBOLT_RELEASE_PLATFORM" --version "$PIBOLT_VERSION" --out "$(abspath "$KIT")"
 	rm -f "$record"
 fi

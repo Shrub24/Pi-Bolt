@@ -6,15 +6,16 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#050505">
 <title>Installation · Pi-Bolt documentation</title>
-<meta name="description" content="Install Pi-Bolt on macOS, Linux or Windows with the installer or npm, choose a build, verify it, update and uninstall.">
+<meta name="description" content="Install Pi-Bolt on Linux, macOS, Windows or Android with the installer, Homebrew, Scoop, mise or npm, choose a build, verify it, update and uninstall.">
 <meta property="og:title" content="Installation · Pi-Bolt documentation">
-<meta property="og:description" content="Install Pi-Bolt on macOS, Linux or Windows with the installer or npm, choose a build, verify it, update and uninstall.">
+<meta property="og:description" content="Install Pi-Bolt on Linux, macOS, Windows or Android with the installer, Homebrew, Scoop, mise or npm, choose a build, verify it, update and uninstall.">
 <meta property="og:url" content="https://pi-bolt.opensec.in/docs/installation.html">
 <link rel="canonical" href="https://pi-bolt.opensec.in/docs/installation.html">
 <link rel="icon" href="../logo.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>@font-face { font-family: "Departure Mono"; src: url("../departure-mono.woff2") format("woff2"); font-weight: 400; font-display: swap; }</style>
 <link rel="stylesheet" href="docs.css">
 </head>
 <body>
@@ -24,7 +25,7 @@
     <button class="menu" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Open the documentation menu">
       <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
     </button>
-    <a class="brand" href="../"><img src="../logo.svg" alt="">Pi-Bolt</a>
+    <a class="brand" href="../"><img src="../logo.svg" alt=""><span>Pi-<b>Bolt</b></span></a>
     <a class="section-name" href="./">Docs</a>
     <button class="search-open" type="button" aria-haspopup="dialog">
       <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.6"/></svg>
@@ -33,7 +34,7 @@
     <nav class="top" aria-label="Main">
       <a href="../#benchmarks">Benchmarks</a>
       <a href="https://github.com/opensec-git/Pi-Bolt/releases/latest">Releases</a>
-      <a class="gh" href="https://github.com/opensec-git/Pi-Bolt">GitHub</a>
+      <a class="gh" href="https://github.com/opensec-git/Pi-Bolt"><span>GitHub</span><i aria-hidden="true">↗</i></a>
     </nav>
   </div>
 </header>
@@ -72,9 +73,13 @@
 
 <h2 id="requirements">Requirements<a class="anchor" href="#requirements" aria-label="Link to this section">#</a></h2>
 <ul>
+  <li><strong>Linux</strong> on x86-64 or ARM64 with glibc 2.17 or later (Raspberry Pi 3 and later, AWS Graviton and Ampere
+    included), or on x86-64 with musl (Alpine 3.23 or later, with <code>apk add libstdc++</code>): the installer picks the musl
+    builds there by itself.</li>
   <li><strong>macOS</strong> 13 or later on Apple silicon. There is no build for Intel Macs.</li>
-  <li><strong>Linux</strong> on x86-64 with glibc 2.17 or later. musl distributions such as Alpine are not supported.</li>
-  <li><strong>Windows</strong> 10 (1809) or later, or Windows 11, on x64.</li>
+  <li><strong>Windows</strong> 10 (1809) or later, or Windows 11, on x64. Windows on ARM64 runs the x64 build, in Windows 11's
+    x64 emulation.</li>
+  <li><strong>Android</strong> 7 or later on 64-bit ARM, in Termux. See <a href="#android-termux">Android (Termux)</a>.</li>
 </ul>
 <p>Pi-Bolt does not need Node.js, Bun or Pi. npm is only needed if you install with npm.</p>
 
@@ -98,6 +103,34 @@ irm https://pi-bolt.opensec.in/install.ps1 | iex</pre>
     <p><code>--allow-scripts=pi-bolt</code> lets npm run the package's install script, which puts the Windows executable in place.
       On macOS and Linux, the first run of <code>pi-bolt</code> downloads the release that matches the package's version.</p>
   </div>
+  <div data-tab="homebrew" data-title="Homebrew">
+<pre data-label="Terminal"><span class="p">$ </span>brew install opensec-git/tap/pi-bolt</pre>
+    <p>On macOS on Apple silicon and on Linux (x86-64 with AVX2, and ARM64). The formula installs the default build of the latest
+      release, checked against its <code>SHA256SUMS</code>, and links <code>pi-bolt</code> into Homebrew's <code>bin</code>. For
+      the JIT build or the x86-64 build for CPUs without AVX2, use the installer.</p>
+  </div>
+  <div data-tab="scoop" data-title="Scoop">
+<pre data-label="PowerShell">scoop bucket add opensec-git https://github.com/opensec-git/scoop-bucket
+scoop install opensec-git/pi-bolt</pre>
+    <p>On Windows x64. The manifest in <a href="https://github.com/opensec-git/scoop-bucket">opensec-git/scoop-bucket</a>
+      installs the default build of the latest release, checked against the checksum in its <code>SHA256SUMS</code>, and puts
+      <code>pi-bolt</code> on your PATH with a Scoop shim. For the JIT build, use the installer.</p>
+  </div>
+  <div data-tab="mise" data-title="mise">
+<pre data-label="~/.config/mise/config.toml">[tools."github:opensec-git/Pi-Bolt"]
+version = "latest"
+version_prefix = "bolt-v"
+asset_pattern = 'pi-bolt-{{ os(macos="darwin", windows="win32") }}-{{ arch() }}.tar.gz'
+platforms.windows-x64 = { asset_pattern = "pi-bolt-win32-x64.zip" }
+platforms.macos-arm64 = { rename_exe = { pi = "pi-bolt" }, filter_bins = "pi-bolt" }
+platforms.linux-x64 = { rename_exe = { pi = "pi-bolt" }, filter_bins = "pi-bolt" }
+platforms.linux-arm64 = { rename_exe = { pi = "pi-bolt" }, filter_bins = "pi-bolt" }</pre>
+<pre data-label="Terminal"><span class="p">$ </span>mise install</pre>
+    <p>On macOS on Apple silicon, Linux (x86-64 with AVX2, and ARM64) and Windows x64, with mise's <code>github</code> backend.
+      It installs the default build of the latest release, checked against the digest GitHub reports for it, renames the
+      launcher <code>pi</code> to <code>pi-bolt</code>, and puts only <code>pi-bolt</code> on your PATH. For the JIT build, use
+      the installer.</p>
+  </div>
 </div>
 
 <p>The installer:</p>
@@ -105,14 +138,27 @@ irm https://pi-bolt.opensec.in/install.ps1 | iex</pre>
   <li>Downloads the release for your platform and CPU, from the npm registry's CDN with GitHub as a fallback.</li>
   <li>Checks it against the release's <code>SHA256SUMS</code>, and checks the Ed25519 signature of <code>SHA256SUMS</code>
     against Pi-Bolt's release key. A download that does not verify is not installed. (On macOS and Linux, the signature check
-    needs OpenSSL 3 or an earlier Pi-Bolt; without either, the installer checks the checksums only and says so.)</li>
+    needs OpenSSL 3, as <code>openssl</code> or <code>openssl3</code>, OpenSSH 8.1 or later, or an earlier Pi-Bolt; with none
+    of them, it installs nothing unless you confirm the checksums yourself, and says how.)</li>
   <li>Installs it to <code>~/.pi-bolt</code> and links <code>pi-bolt</code> into <code>~/.local/bin</code>. On Windows, it
     installs to <code>%USERPROFILE%\.pi-bolt</code> and asks before adding it to your PATH. It needs no administrator
     rights.</li>
-  <li>Offers two optional extensions by OpenSec, and installs them only if you say yes. See
+  <li>Offers three optional extensions by OpenSec (subagents, a todo list and fast file search), and installs them only if you
+    say yes. See
     <a href="extensions.html#opensec-extensions">OpenSec extensions</a>.</li>
 </ol>
 <p>Then run <code>pi-bolt</code> in a project. Continue with the <a href="quickstart.html">Quickstart</a>.</p>
+
+<h2 id="android-termux">Android (Termux)<a class="anchor" href="#android-termux" aria-label="Link to this section">#</a></h2>
+<p>In <a href="https://termux.dev">Termux</a> from F-Droid or GitHub (the Google Play version has no glibc packages), run the same
+  command as on Linux:</p>
+<pre data-label="Termux"><span class="p">$ </span>curl -fsSL https://pi-bolt.opensec.in/install.sh | sh</pre>
+<p>Pi-Bolt is a glibc program and Android's libc is not glibc, so the installer first installs Termux's glibc
+  (<code>pkg install glibc-repo &amp;&amp; pkg install glibc</code>, after asking), sets it as the executable's loader, and links
+  <code>pi-bolt</code> into <code>$PREFIX/bin</code>. <code>pi-bolt</code> is a small launcher that starts Pi-Bolt in Android's time
+  zone and without Termux's <code>LD_PRELOAD</code>, which glibc cannot load; the programs Pi-Bolt starts get it back. The installer
+  also copies Termux's <code>resolv.conf</code> and <code>hosts</code> to <code>$PREFIX/glibc/etc</code>, where Termux's glibc reads
+  them.</p>
 
 <div class="callout">
   <span class="title"><code>pi-bolt: command not found</code>?</span>
@@ -126,11 +172,13 @@ irm https://pi-bolt.opensec.in/install.ps1 | iex</pre>
 <div class="table"><table>
   <thead><tr><th>Platform</th><th><code>PIBOLT_VARIANT</code></th><th>Build</th></tr></thead>
   <tbody>
+    <tr><td>Linux x86-64</td><td><code>x64</code></td><td>Default, for CPUs with AVX2 (Intel Haswell, AMD Zen and later)</td></tr>
+    <tr><td>Linux x86-64</td><td><code>x64-baseline</code></td><td>Any x86-64 CPU. Picked automatically when the CPU has no AVX2.</td></tr>
+    <tr><td>Linux x86-64</td><td><code>x64-jit</code></td><td>JIT on</td></tr>
+    <tr><td>Linux ARM64, Termux</td><td><code>arm64</code></td><td>Default, any 64-bit ARM CPU</td></tr>
+    <tr><td>Linux ARM64, Termux</td><td><code>arm64-jit</code></td><td>JIT on</td></tr>
     <tr><td>macOS</td><td><code>arm64</code></td><td>Default</td></tr>
     <tr><td>macOS</td><td><code>arm64-jit</code></td><td>JIT on, for heavy run-time extensions</td></tr>
-    <tr><td>Linux</td><td><code>x64</code></td><td>Default, for CPUs with AVX2 (Intel Haswell, AMD Zen and later)</td></tr>
-    <tr><td>Linux</td><td><code>x64-baseline</code></td><td>Any x86-64 CPU. Picked automatically when the CPU has no AVX2.</td></tr>
-    <tr><td>Linux</td><td><code>x64-jit</code></td><td>JIT on</td></tr>
     <tr><td>Windows</td><td><code>x64</code></td><td>Default. Runs compiled code on CPUs with AVX2, and bytecode on others.</td></tr>
     <tr><td>Windows</td><td><code>x64-jit</code></td><td>JIT on</td></tr>
   </tbody>
@@ -140,14 +188,15 @@ irm https://pi-bolt.opensec.in/install.ps1 | iex</pre>
 <pre data-label="Terminal"><span class="p">$ </span>curl -fsSL https://pi-bolt.opensec.in/install.sh | PIBOLT_VARIANT=arm64-jit sh</pre>
   </div>
   <div data-tab="linux" data-title="Linux">
-<pre data-label="Terminal"><span class="p">$ </span>curl -fsSL https://pi-bolt.opensec.in/install.sh | PIBOLT_VARIANT=x64-jit sh</pre>
+<pre data-label="Terminal"><span class="p">$ </span>curl -fsSL https://pi-bolt.opensec.in/install.sh | PIBOLT_VARIANT=x64-jit sh     <span class="c"># x86-64</span>
+<span class="p">$ </span>curl -fsSL https://pi-bolt.opensec.in/install.sh | PIBOLT_VARIANT=arm64-jit sh   <span class="c"># ARM64 and Termux</span></pre>
   </div>
   <div data-tab="windows" data-title="Windows">
 <pre data-label="PowerShell">$env:PIBOLT_VARIANT = "x64-jit"
 powershell -c "irm https://pi-bolt.opensec.in/install.ps1 | iex"</pre>
   </div>
   <div data-tab="npm" data-title="npm">
-<pre data-label="Shell profile"><span class="c"># ~/.zshrc or ~/.bashrc; use x64-jit on Linux</span>
+<pre data-label="Shell profile"><span class="c"># ~/.zshrc or ~/.bashrc; use x64-jit on Linux x86-64</span>
 export PIBOLT_VARIANT=arm64-jit</pre>
     <p>On macOS and Linux, the npm package reads <code>PIBOLT_VARIANT</code> every time it runs, so keep it set in your shell
       profile. If it is unset later, the next run switches back to the default build.</p>
@@ -161,7 +210,7 @@ npm install -g --allow-scripts=pi-bolt pi-bolt</pre>
 
 <h2 id="verify-the-installation">Verify the installation<a class="anchor" href="#verify-the-installation" aria-label="Link to this section">#</a></h2>
 <pre data-label="Terminal"><span class="p">$ </span>pi-bolt --version
-1.1.0 (Pi-Bolt 0.8.0, darwin-arm64, JIT off)</pre>
+1.4.0 (Pi-Bolt 1.0.0, darwin-arm64, JIT off)</pre>
 <p>The first number is the Pi release this build is made from. The rest is the Pi-Bolt release, the platform, and whether the JIT
   is on. To check that Pi runs its compiled code, see
   <a href="troubleshooting.html#check-the-compiled-code">Check the compiled code</a>.</p>
@@ -172,13 +221,38 @@ npm install -g --allow-scripts=pi-bolt pi-bolt</pre>
 <span class="p">$ </span>pi-bolt update --rollback       <span class="c"># back to the build the last update replaced</span>
 <span class="p">$ </span>pi-bolt update --channel beta   <span class="c"># take pre-releases too (stable: the latest release only)</span></pre>
 <p>An update keeps the build it replaces; <code>pi-bolt update --rollback</code> puts it back without downloading anything, and
-  running it again goes forward again. The channel is kept for the installation. With npm, run <code>npm update -g pi-bolt</code>;
-  the next run downloads the new release. Running the installer again also updates.</p>
+  running it again goes forward again. The channel is kept for the installation. With Homebrew, run <code>brew upgrade pi-bolt</code>; <code>pi-bolt update</code>
+  says so and changes nothing, and <code>--rollback</code> is not available. With Scoop, run <code>scoop update pi-bolt</code>,
+  and <code>scoop reset pi-bolt@&lt;version&gt;</code> to go back to a version Scoop still keeps. With mise, run
+  <code>mise upgrade --bump github:opensec-git/Pi-Bolt</code>, and <code>mise use -g github:opensec-git/Pi-Bolt@&lt;version&gt;</code>
+  for another version. <code>pi-bolt update</code> and <code>--rollback</code> give these commands for a Pi-Bolt that Scoop or
+  mise installed, and change nothing. Running the installer again also updates.</p>
+<p>Automatic updates are off unless you turn them on, in <code>/settings</code> (<strong>Automatic updates</strong>) or with
+  <code>"piBolt": { "autoUpdate": true }</code> in <code>~/.pi/agent/settings.json</code>; a project's settings cannot turn them
+  on. An interactive session of an installation the installer made then looks for a new release on its channel after it has
+  started, at most once a day, and installs it in the background with the same checks as <code>pi-bolt update</code>. Like
+  <code>pi-bolt update</code>, it compiles nothing: extensions <code>pi-bolt compile</code> compiled in load from their files
+  until it compiles them in again. After <code>pi-bolt update --rollback</code> it leaves the release you went back from alone
+  and installs only a newer one; <code>pi-bolt update</code> installs the latest and ends that. The session goes on; the new
+  release starts next time,
+  and the session shows one line when it is installed, or the reason when it could not be (the output is in
+  <code>~/.pi-bolt/auto-update.log</code>). <code>pi-bolt -p</code>, RPC and ACP never update, nor does an installation that npm,
+  Homebrew, Scoop or mise manage. <code>PIBOLT_NO_AUTO_UPDATE=1</code> turns automatic updates off whatever the setting says, as
+  do <code>PI_SKIP_VERSION_CHECK</code> and <code>PI_OFFLINE</code>.</p>
+<p>An npm install is updated with npm: <code>npm install -g --allow-scripts=pi-bolt pi-bolt@latest</code> (with Bun,
+  <code>bun add -g --trust pi-bolt@latest</code>). For it, <code>pi-bolt update</code> asks the npm registry for the version of
+  <code>pi-bolt@latest</code> (GitHub when the registry does not answer), says whether a newer one is out, and prints that
+  command; it installs nothing. To go back to an earlier version, install it the same way,
+  <code>npm install -g --allow-scripts=pi-bolt pi-bolt@&lt;version&gt;</code> (<code>npm view pi-bolt versions</code> lists
+  them); <code>pi-bolt update --rollback</code> says so and changes nothing. On macOS and Linux, the first run of a new version
+  downloads its release into <code>~/.pi-bolt/npm/&lt;version&gt;</code> and deletes the folders of the versions before it,
+  except one that a running session still uses: delete that one yourself once the session has ended.</p>
 
 <h2 id="uninstall">Uninstall<a class="anchor" href="#uninstall" aria-label="Link to this section">#</a></h2>
 <p>Run the installer again and choose <strong>uninstall</strong>. It removes the Pi-Bolt builds from <code>~/.pi-bolt</code>, the
   one kept for a rollback among them, and the <code>pi-bolt</code> link. With npm, run <code>npm uninstall -g pi-bolt</code>, then delete <code>~/.pi-bolt/npm</code>,
-  where the npm package keeps the release it downloaded.</p>
+  where the npm package keeps the release it downloaded. With Homebrew, run <code>brew uninstall pi-bolt</code>; with Scoop,
+  <code>scoop uninstall pi-bolt</code>; with mise, <code>mise unuse -g github:opensec-git/Pi-Bolt</code>.</p>
 <p>Your Pi configuration in <code>~/.pi/agent</code> belongs to Pi and is not removed.</p>
 
 <h2 id="manual-download">Manual download<a class="anchor" href="#manual-download" aria-label="Link to this section">#</a></h2>
@@ -189,14 +263,15 @@ npm install -g --allow-scripts=pi-bolt pi-bolt</pre>
 <div class="table"><table>
   <thead><tr><th>Download</th><th>For</th></tr></thead>
   <tbody>
-    <tr><td><code>pi-bolt-darwin-arm64.tar.xz</code></td><td>macOS on Apple silicon</td></tr>
     <tr><td><code>pi-bolt-linux-x64.tar.xz</code></td><td>Linux, CPUs with AVX2</td></tr>
     <tr><td><code>pi-bolt-linux-x64-baseline.tar.xz</code></td><td>Linux, any x86-64 CPU</td></tr>
+    <tr><td><code>pi-bolt-linux-arm64.tar.xz</code></td><td>Linux ARM64, any 64-bit ARM CPU (in Termux, use the installer)</td></tr>
+    <tr><td><code>pi-bolt-darwin-arm64.tar.xz</code></td><td>macOS on Apple silicon</td></tr>
     <tr><td><code>pi-bolt-win32-x64.zip</code></td><td>Windows x64</td></tr>
   </tbody>
 </table></div>
-<p>The JIT builds are <code>pi-bolt-darwin-arm64-jit.tar.xz</code>, <code>pi-bolt-linux-x64-jit.tar.xz</code> and
-  <code>pi-bolt-win32-x64-jit.zip</code>. To check a download:</p>
+<p>The JIT builds are <code>pi-bolt-linux-x64-jit.tar.xz</code>, <code>pi-bolt-linux-arm64-jit.tar.xz</code>,
+  <code>pi-bolt-darwin-arm64-jit.tar.xz</code> and <code>pi-bolt-win32-x64-jit.zip</code>. To check a download:</p>
 <pre data-label="Terminal"><span class="p">$ </span>sha256sum -c --ignore-missing SHA256SUMS</pre>
 <div class="callout warn">
   <span class="title">macOS: downloaded with a browser</span>
@@ -212,13 +287,14 @@ npm install -g --allow-scripts=pi-bolt pi-bolt</pre>
   <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>PIBOLT_VARIANT</code></td><td>The build to install (see <a href="#builds">Builds</a>).</td></tr>
-    <tr><td><code>PIBOLT_VERSION</code></td><td>A release tag such as <code>bolt-v0.8.0</code>. Default: the latest release.</td></tr>
+    <tr><td><code>PIBOLT_VERSION</code></td><td>A release tag such as <code>bolt-v1.0.0</code>. Default: the latest release.</td></tr>
     <tr><td><code>PIBOLT_CHANNEL</code></td><td><code>stable</code> (the latest release; the default) or <code>beta</code> (the newest release, pre-releases included), for this installation and its updates.</td></tr>
     <tr><td><code>PIBOLT_INSTALL</code></td><td>Where to install. Default: <code>~/.pi-bolt</code> (Windows: <code>%USERPROFILE%\.pi-bolt</code>).</td></tr>
     <tr><td><code>PIBOLT_BIN_DIR</code></td><td>macOS and Linux: where to link <code>pi-bolt</code>. Default: <code>~/.local/bin</code>.</td></tr>
     <tr><td><code>PIBOLT_NO_PATH=1</code></td><td>Windows: do not add Pi-Bolt to your PATH.</td></tr>
-    <tr><td><code>PIBOLT_YES=1</code></td><td>Do not ask: take the default action, install no extensions, and do not offer to start Pi-Bolt.</td></tr>
+    <tr><td><code>PIBOLT_YES=1</code></td><td>Do not ask: take the default action, install no extensions and add nothing to Paseo (unless <code>PIBOLT_EXTENSIONS</code> or <code>PIBOLT_PASEO</code> is <code>yes</code>), and do not offer to start Pi-Bolt.</td></tr>
     <tr><td><code>PIBOLT_EXTENSIONS</code></td><td><code>yes</code> or <code>no</code>: whether to install OpenSec's optional extensions without asking.</td></tr>
+    <tr><td><code>PIBOLT_PASEO</code></td><td>macOS and Linux: <code>yes</code> or <code>no</code>: whether to add Pi-Bolt as a <a href="integrations.html#paseo">Paseo</a> provider without asking, where Paseo is installed.</td></tr>
     <tr><td><code>PIBOLT_SOURCE</code></td><td>Where to download the executable from: <code>auto</code> (npm, then GitHub; the default), <code>npm</code> or <code>github</code>. Checksums and signatures always come from the GitHub release.</td></tr>
     <tr><td><code>PIBOLT_NPM_REGISTRY</code></td><td>An npm registry or mirror. Default: <code>https://registry.npmjs.org</code>.</td></tr>
     <tr><td><code>PIBOLT_CONNECTIONS</code></td><td>macOS and Linux: connections to download over at once. Default: 4.</td></tr>
@@ -233,15 +309,15 @@ npm install -g --allow-scripts=pi-bolt pi-bolt</pre>
   </main>
 
   <aside class="toc-col">
-    <nav class="toc" aria-label="On this page"><h2>On this page</h2><ul><li class="l2"><a href="#requirements">Requirements</a></li><li class="l2"><a href="#install">Install</a></li><li class="l2"><a href="#builds">Builds</a></li><li class="l2"><a href="#verify-the-installation">Verify the installation</a></li><li class="l2"><a href="#update">Update</a></li><li class="l2"><a href="#uninstall">Uninstall</a></li><li class="l2"><a href="#manual-download">Manual download</a></li><li class="l2"><a href="#installer-options">Installer options</a></li></ul></nav>
+    <nav class="toc" aria-label="On this page"><h2>On this page</h2><ul><li class="l2"><a href="#requirements">Requirements</a></li><li class="l2"><a href="#install">Install</a></li><li class="l2"><a href="#android-termux">Android (Termux)</a></li><li class="l2"><a href="#builds">Builds</a></li><li class="l2"><a href="#verify-the-installation">Verify the installation</a></li><li class="l2"><a href="#update">Update</a></li><li class="l2"><a href="#uninstall">Uninstall</a></li><li class="l2"><a href="#manual-download">Manual download</a></li><li class="l2"><a href="#installer-options">Installer options</a></li></ul></nav>
   </aside>
 </div>
 
 <footer>
   <div class="foot">
-    <p><strong>Pi-Bolt</strong> is an independent fork of <a href="https://github.com/earendil-works/pi">Pi</a>, not affiliated with
-      Pi's authors or with Oven. MIT licensed.</p>
-    <p><a href="../">Home</a> · <a href="https://github.com/opensec-git/Pi-Bolt">GitHub</a> ·
+    <p>© 2026 OpenSec · <strong>Pi-Bolt</strong> is an independent fork of <a href="https://github.com/earendil-works/pi">Pi</a>, not
+      affiliated with Pi's authors or with Oven. MIT licensed.</p>
+    <p class="micro"><a href="../">Home</a> · <a href="https://github.com/opensec-git/Pi-Bolt">GitHub</a> ·
       <a href="https://www.npmjs.com/package/pi-bolt">npm</a> · <a href="https://pi.dev/docs/latest">Pi documentation</a></p>
   </div>
 </footer>

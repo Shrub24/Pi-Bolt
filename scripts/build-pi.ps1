@@ -119,7 +119,14 @@ function Stage-Plugins($manifest) {
 		'import "../dist/bun/runtime-setup.js";'
 		'import { setupCli } from "../dist/cli/setup.js";'
 		'import { main } from "../dist/main.js";'
-		"import plugins from `"./src/$(Split-Path $manifest -Leaf)`";"
+		''
+		'// Loaded with import(), as pi-bolt-compile.ts''s ENTRY explains: imported with this module, the plugins'' top-level code'
+		'// would join Pi''s in one function, which the compiler refuses past 256 KB of bytecode (#129); required, a plugin with an'
+		'// `await` at its top level would stop the bundler (#142). Split (--splitting), the manifest and the modules only it'
+		'// imports are a file of their own. They still run in the order the manifest imports them, at the same point of the start.'
+		'// (Not split, as with -Stable: each module is a function of its own, and a plugin that waits at its top level runs after'
+		'// the plugins beside it that do not.)'
+		"const { default: plugins } = await import(`"./src/$(Split-Path $manifest -Leaf)`");"
 		''
 		'// A named plugin is a built-in extension (`builtin:<name>`): it can be turned off (`-builtin:<name>` in the `extensions` setting,'
 		'// or the config screen), and an extension of the same tools loaded at run time replaces it (replaceable) instead of conflicting.'
@@ -192,6 +199,10 @@ function Stage-Assets($dir) {
 	# Pi's documentation and example extensions: Pi points the model (its system prompt) and the user (the first run, /login) at
 	# them, next to the README.
 	Copy-Item -Recurse -Force (Join-Path $Agent 'docs'), (Join-Path $Agent 'examples') $dir
+	# Not the documentation's pictures (2.5 MB of PNG): the model reads the text, and a terminal shows none of them.
+	Remove-Item -Recurse -Force (Join-Path $dir 'docs\images') -ErrorAction SilentlyContinue
+	# With Pi-Bolt's own that `pi-bolt doctor` points at (#63).
+	Copy-Item (Join-Path $Root 'docs\PLUGINS.md'), (Join-Path $Root 'docs\ACP.md'), (Join-Path $Root 'docs\TROUBLESHOOTING.md') (Join-Path $dir 'docs')
 	New-Item -ItemType Directory -Force "$dir\theme", "$dir\assets", "$dir\export-html\vendor", "$dir\native\win32\prebuilds" | Out-Null
 	Copy-Item "$Agent\src\modes\interactive\theme\*.json" "$dir\theme"
 	Copy-Item "$Agent\src\modes\interactive\assets\*" "$dir\assets"
@@ -289,7 +300,10 @@ function Build-Pi($runtime, $outfile, $log) {
 	$ErrorActionPreference = 'Continue'
 	# Extensions resolve their own packages as on Node, through their package.json files; Pi's own code resolves nothing in the
 	# working directory (scripts/build-pi.sh, tests/runtime: workdir).
-	& $runtime @CommonArgs '--compile-autoload-package-json' @OrderArgs --define "PIBOLT_BUILD=\`"$build\`"" '--compile-exec-argv=--smol' @Entries --outfile $outfile *> $log
+	# --splitting, as scripts/build-pi.sh: what Pi imports with import() (the rest of Pi after `pi --version`, the interactive
+	# mode, the providers' APIs) is a chunk of its own, loaded when it is imported, so a start creates only the functions it loads
+	# (windows-2025: `pi --version` 17 -> 13 ms CPU and a fifth fewer page faults, `pi -p` 71 -> 66 ms).
+	& $runtime @CommonArgs '--compile-autoload-package-json' '--splitting' @OrderArgs --define "PIBOLT_BUILD=\`"$build\`"" '--compile-exec-argv=--smol' @Entries --outfile $outfile *> $log
 	$status = $LASTEXITCODE
 	$ErrorActionPreference = 'Stop'
 	# (The writer's notes and warnings about the prebuilt heap are shown wherever they are in the log: a release build's log keeps

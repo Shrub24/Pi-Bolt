@@ -27,7 +27,7 @@ export interface TruncationResult {
 	outputLines: number;
 	/** Number of bytes in the truncated output */
 	outputBytes: number;
-	/** Whether the last line was partially truncated (only for tail truncation edge case) */
+	/** Whether the first output line was partially truncated: an over-long line at the end, possibly followed by blank lines (only for tail truncation) */
 	lastLinePartial: boolean;
 	/** Whether the first line exceeded the byte limit (for head truncation) */
 	firstLineExceedsLimit: boolean;
@@ -69,8 +69,6 @@ function countLines(content: string): number {
 }
 
 const NON_ASCII = /[\u0080-\uffff]/g;
-const SURROGATE = /[\ud800-\udfff]/;
-const SURROGATE_PAIRS = /[\ud800-\udbff][\udc00-\udfff]/g;
 
 /** Index of the first non-ASCII character of `content` at or after `from`, or its length if there is none. */
 function findNonAscii(content: string, from: number): number {
@@ -84,6 +82,10 @@ function findNonAscii(content: string, from: number): number {
  */
 function copyString(text: string): string {
 	return Buffer.from(text, "utf16le").toString("utf16le");
+}
+
+function isBlankLine(line: string): boolean {
+	return line.trim().length === 0;
 }
 
 /**
@@ -107,6 +109,13 @@ export function formatSize(bytes: number): string {
  * returns empty content with firstLineExceedsLimit=true.
  */
 export function truncateHead(content: string, options: TruncationOptions = {}): TruncationResult {
+	const result = truncateHeadView(content, options);
+	if (result.truncated && result.content.length > 0) result.content = copyString(result.content);
+	return result;
+}
+
+/** Same head and metadata as truncateHead. The caller must detach the returned slice before retaining it. */
+export function truncateHeadView(content: string, options: TruncationOptions = {}): TruncationResult {
 	const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
 
@@ -190,7 +199,7 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
 	}
 
 	return {
-		content: copyString(content.slice(0, outputEnd)),
+		content: content.slice(0, outputEnd),
 		truncated: true,
 		truncatedBy,
 		totalLines,
@@ -243,6 +252,10 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 	let outputBytesCount = 0;
 	let outputStart = contentEnd;
 	let partialLine: string | undefined;
+	/** How many kept lines come after the partial line. */
+	let partialLineFollowedBy = 0;
+	/** Whether every line kept so far is blank (checked only until one is not). */
+	let keptOnlyBlankLines = true;
 	let truncatedBy: "lines" | "bytes" = "lines";
 
 	let end = contentEnd;
@@ -253,16 +266,22 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 
 		if (outputBytesCount + lineBytes > maxBytes) {
 			truncatedBy = "bytes";
-			// Edge case: if we haven't added ANY lines yet and this line exceeds maxBytes,
-			// take the end of the line (partial)
-			if (outputLines === 0) {
-				partialLine = truncateStringToBytesFromEnd(content.slice(start, end), maxBytes);
-				outputLines = 1;
-				outputBytesCount = Buffer.byteLength(partialLine, "utf-8");
+			// Edge case: if this line exceeds the limit and nothing or only blank lines come after it,
+			// take the end of the line (partial) so the output is not just the blank lines
+			const remainingBytes = maxBytes - outputBytesCount - (outputLines > 0 ? 1 : 0);
+			if (
+				outputLines === 0 ||
+				(keptOnlyBlankLines && remainingBytes > 0 && !isBlankLine(content.slice(start, end)))
+			) {
+				partialLine = truncateStringToBytesFromEnd(content.slice(start, end), remainingBytes);
+				partialLineFollowedBy = outputLines;
+				outputBytesCount += (outputLines > 0 ? 1 : 0) + Buffer.byteLength(partialLine, "utf-8");
+				outputLines++;
 			}
 			break;
 		}
 
+		keptOnlyBlankLines &&= isBlankLine(content.slice(start, end));
 		outputLines++;
 		outputBytesCount += lineBytes;
 		outputStart = start;
@@ -275,7 +294,12 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 	}
 
 	return {
-		content: partialLine ?? copyString(content.slice(outputStart, contentEnd)),
+		content:
+			partialLine === undefined
+				? copyString(content.slice(outputStart, contentEnd))
+				: partialLineFollowedBy === 0
+					? partialLine
+					: `${partialLine}\n${content.slice(outputStart, contentEnd)}`,
 		truncated: true,
 		truncatedBy,
 		totalLines,
@@ -322,47 +346,31 @@ export function truncateLine(
 	if (line.length <= maxChars) {
 		return { text: line, wasTruncated: false };
 	}
-	return { text: `${line.slice(0, maxChars)}... [truncated]`, wasTruncated: true };
+	return { text: `${sliceHead(line, maxChars)}... [truncated]`, wasTruncated: true };
 }
 
-export interface MiddleTruncationResult {
-	/** The start and end of the content with a `…N chars truncated…` marker between them. */
-	content: string;
-	truncated: boolean;
-	/** Characters left out. */
-	removedChars: number;
-	totalBytes: number;
-	totalLines: number;
+/** Returns at most the first `maxUnits` UTF-16 code units of `text`, without splitting a surrogate pair. */
+export function sliceHead(text: string, maxUnits: number): string {
+	const end = Math.max(0, maxUnits);
+	// A lone high surrogate before the cut would be invalid UTF-16; keep the whole character out instead.
+	return isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))
+		? text.slice(0, end - 1)
+		: text.slice(0, end);
 }
 
-/**
- * Keep the start and the end of `content`, half of `maxBytes` each, and replace the middle with a
- * `…N chars truncated…` marker, like Codex does for tool output. Cuts only at character boundaries.
- */
-export function truncateMiddle(content: string, maxBytes: number): MiddleTruncationResult {
-	const buf = Buffer.from(content, "utf-8");
-	const totalLines = countLines(content);
-	if (buf.length <= maxBytes) {
-		return { content, truncated: false, removedChars: 0, totalBytes: buf.length, totalLines };
-	}
-	// Continuation bytes (10xxxxxx) are not character starts.
-	const isBoundary = (index: number) => index >= buf.length || (buf[index] & 0xc0) !== 0x80;
-	let headEnd = Math.floor(maxBytes / 2);
-	while (headEnd > 0 && !isBoundary(headEnd)) headEnd--;
-	let tailStart = buf.length - (maxBytes - Math.floor(maxBytes / 2));
-	while (tailStart < buf.length && !isBoundary(tailStart)) tailStart++;
-	const head = buf.subarray(0, headEnd).toString("utf-8");
-	const tail = buf.subarray(tailStart).toString("utf-8");
-	// Characters are code points: UTF-16 units less one per surrogate pair. Counted with native string searches
-	// instead of building an array of every removed character, which can be megabytes of them.
-	const removed = buf.subarray(headEnd, tailStart).toString("utf-8");
-	let removedChars = removed.length;
-	if (SURROGATE.test(removed)) removedChars -= removed.match(SURROGATE_PAIRS)?.length ?? 0;
-	return {
-		content: `${head}…${removedChars} chars truncated…${tail}`,
-		truncated: true,
-		removedChars,
-		totalBytes: buf.length,
-		totalLines,
-	};
+/** Returns at most the last `maxUnits` UTF-16 code units of `text`, without splitting a surrogate pair. */
+export function sliceTail(text: string, maxUnits: number): string {
+	if (maxUnits <= 0) return "";
+	const start = Math.max(0, text.length - maxUnits);
+	return isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))
+		? text.slice(start + 1)
+		: text.slice(start);
+}
+
+function isHighSurrogate(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
 }

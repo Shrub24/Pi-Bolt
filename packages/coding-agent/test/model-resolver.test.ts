@@ -14,13 +14,17 @@ import {
 	type ModelReferenceRequest,
 	resolveCliModel,
 	resolveModelReference,
-	resolveModelScope,
 	resolveModelScopeWithDiagnostics,
 } from "../src/core/model-resolver.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
+
+/** ModelRuntime.getModelChoices() of a runtime whose models are all built. */
+function modelChoices(models: Model<Api>[]) {
+	return { models, model: (model: Model<Api>) => model };
+}
 
 // Mock models for testing
 const mockModels: Model<"anthropic-messages">[] = [
@@ -80,8 +84,9 @@ const mockOpenRouterModels: Model<"anthropic-messages">[] = [
 
 const allModels = [...mockModels, ...mockOpenRouterModels];
 
-function referenceModel(provider: string, id: string): Model<Api> {
+function referenceModel(provider: string, id: string, rank?: number): Model<Api> {
 	return {
+		rank,
 		id,
 		name: id,
 		api: "openai-completions",
@@ -115,6 +120,12 @@ const referenceCatalog = [
 	referenceModel("gw-b", "claude-opus-4-8"),
 	referenceModel("gw-b", "gw-b/free"),
 	referenceModel("gw-b", "zz:free"),
+	// URL-derived provider id containing "/" (#11394)
+	referenceModel("llama=http://host:10800", "unsloth/qwen-gguf:BF16"),
+	// llama.cpp's entries for one preset: the preset, its model file from the cache, and its draft.
+	referenceModel("llama.cpp", "qwen3.8-27b"),
+	referenceModel("llama.cpp", "unsloth/Qwen3.8-27B-GGUF:Q4_K_M", 2),
+	referenceModel("llama.cpp", "z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M", 3),
 ];
 
 type ReferenceExpected =
@@ -151,6 +162,16 @@ const referenceCases: ReferenceCase[] = [
 		name: "provider prefix, colon id, and thinking suffix",
 		text: "openrouter/qwen/qwen3-coder:exacto:high",
 		expected: { model: "openrouter/qwen/qwen3-coder:exacto", thinkingLevel: "high" },
+	},
+	{
+		name: "provider id containing a slash",
+		text: "llama=http://host:10800/unsloth/qwen-gguf:BF16",
+		expected: { model: "llama=http://host:10800/unsloth/qwen-gguf:BF16" },
+	},
+	{
+		name: "provider id containing a slash, with thinking suffix",
+		text: "llama=http://host:10800/unsloth/qwen-gguf:BF16:high",
+		expected: { model: "llama=http://host:10800/unsloth/qwen-gguf:BF16", thinkingLevel: "high" },
 	},
 	{
 		name: "raw id wins when the provider prefix names no matching model",
@@ -297,6 +318,13 @@ const referenceCases: ReferenceCase[] = [
 		expected: { model: "openai/gpt-4o" },
 	},
 	{ name: "explicit provider never leaves the provider", text: "gpt-4o", provider: "gw-a", expected: "not-found" },
+	// Reverse ID order alone would pick the draft (z-lab/...).
+	{ name: "fuzzy matches prefer the lowest rank", text: "qwen3.8", expected: { model: "llama.cpp/qwen3.8-27b" } },
+	{
+		name: "rank orders fuzzy matches inside an explicit provider",
+		text: "llama.cpp/27b",
+		expected: { model: "llama.cpp/qwen3.8-27b" },
+	},
 ];
 
 function modelRef(m: Model<Api>): string {
@@ -363,23 +391,6 @@ describe("resolveModelScopeWithDiagnostics", () => {
 				},
 			]);
 			expect(warn).not.toHaveBeenCalled();
-		} finally {
-			warn.mockRestore();
-		}
-	});
-
-	test("resolveModelScope preserves CLI warning output", async () => {
-		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-		try {
-			const registry = {
-				getAvailable: () => allModels,
-			} as unknown as Parameters<typeof resolveModelScope>[1];
-
-			const scopedModels = await resolveModelScope(["missing"], registry);
-
-			expect(scopedModels).toEqual([]);
-			expect(warn).toHaveBeenCalledOnce();
-			expect(warn.mock.calls[0][0]).toContain('Warning: No models match pattern "missing"');
 		} finally {
 			warn.mockRestore();
 		}
@@ -469,9 +480,22 @@ describe("resolveModelScopeWithDiagnostics", () => {
 });
 
 describe("resolveCliModel", () => {
+	test("materializes only the provider default for a custom model id", () => {
+		const first = mockModels[0];
+		const preferred = { ...first, id: defaultModelPerProvider.anthropic ?? first.id, contextWindow: 9000 };
+		const materialize = vi.fn((model: Model<Api>) => ({ ...model, maxTokens: 2048 }));
+		const registry = {
+			getModelChoices: () => ({ models: [first, preferred], model: materialize }),
+		} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
+		const result = resolveCliModel({ cliModel: "anthropic/local-test", modelRuntime: registry });
+		expect(materialize.mock.calls).toEqual([[preferred]]);
+		expect(result.model).toEqual({ ...preferred, maxTokens: 2048, id: "local-test", name: "local-test" });
+	});
+
 	test("does not strip invalid :suffix as thinking level in --model (treat as raw id)", () => {
 		const registry = {
 			getModels: () => allModels,
+			getModelChoices: () => modelChoices(allModels),
 		} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 		const result = resolveCliModel({
@@ -488,6 +512,7 @@ describe("resolveCliModel", () => {
 	test("allows custom model ids for explicit providers without double prefixing", () => {
 		const registry = {
 			getModels: () => allModels,
+			getModelChoices: () => modelChoices(allModels),
 		} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 		const result = resolveCliModel({
@@ -504,6 +529,7 @@ describe("resolveCliModel", () => {
 	test("returns a clear error when there are no models", () => {
 		const registry = {
 			getModels: () => [],
+			getModelChoices: () => modelChoices([]),
 		} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 		const result = resolveCliModel({
@@ -523,6 +549,7 @@ describe("resolveCliModel", () => {
 		const registry = (configured: string[]) =>
 			({
 				getModels: () => [direct, openrouter, vercel],
+				getModelChoices: () => modelChoices([direct, openrouter, vercel]),
 				hasConfiguredAuth: (provider: string) => configured.includes(provider),
 			}) as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
@@ -582,6 +609,7 @@ describe("resolveCliModel", () => {
 		test("strips :thinking suffix from custom model id in fallback path", () => {
 			const registry = {
 				getModels: () => modelsWithNeuralwatt,
+				getModelChoices: () => modelChoices(modelsWithNeuralwatt),
 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 			const result = resolveCliModel({
@@ -600,6 +628,7 @@ describe("resolveCliModel", () => {
 		test("custom model without thinking suffix works normally in fallback path", () => {
 			const registry = {
 				getModels: () => modelsWithNeuralwatt,
+				getModelChoices: () => modelChoices(modelsWithNeuralwatt),
 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 			const result = resolveCliModel({
@@ -616,6 +645,7 @@ describe("resolveCliModel", () => {
 		test("all valid thinking levels work in fallback path", () => {
 			const registry = {
 				getModels: () => modelsWithNeuralwatt,
+				getModelChoices: () => modelChoices(modelsWithNeuralwatt),
 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 			for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
@@ -633,6 +663,7 @@ describe("resolveCliModel", () => {
 		test("invalid thinking suffix on custom model is treated as part of model id", () => {
 			const registry = {
 				getModels: () => modelsWithNeuralwatt,
+				getModelChoices: () => modelChoices(modelsWithNeuralwatt),
 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 			const result = resolveCliModel({
@@ -650,6 +681,7 @@ describe("resolveCliModel", () => {
 		test("explicit --provider with custom model:thinking strips suffix correctly", () => {
 			const registry = {
 				getModels: () => modelsWithNeuralwatt,
+				getModelChoices: () => modelChoices(modelsWithNeuralwatt),
 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 			const result = resolveCliModel({
@@ -667,6 +699,7 @@ describe("resolveCliModel", () => {
 		test("with explicit --thinking, :suffix is kept as part of model id", () => {
 			const registry = {
 				getModels: () => modelsWithNeuralwatt,
+				getModelChoices: () => modelChoices(modelsWithNeuralwatt),
 			} as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
 
 			const result = resolveCliModel({
@@ -686,17 +719,17 @@ describe("resolveCliModel", () => {
 
 describe("default model selection", () => {
 	test("openai defaults track current models", () => {
-		expect(defaultModelPerProvider.openai).toBe("gpt-5.5");
-		expect(defaultModelPerProvider["openai-codex"]).toBe("gpt-6.1-sol");
+		expect(defaultModelPerProvider.openai).toBe("gpt-6.2-sol");
+		expect(defaultModelPerProvider["openai-codex"]).toBe("gpt-6.2-sol");
 	});
 
 	test("zai, minimax, cerebras, and ant-ling defaults track current models", () => {
 		expect(defaultModelPerProvider.zai).toBe("glm-5.3");
 		expect(defaultModelPerProvider["zai-coding-cn"]).toBe("glm-5.3");
-		expect(defaultModelPerProvider.minimax).toBe("MiniMax-M2.7");
-		expect(defaultModelPerProvider["minimax-cn"]).toBe("MiniMax-M2.7");
+		expect(defaultModelPerProvider.minimax).toBe("MiniMax-M3");
+		expect(defaultModelPerProvider["minimax-cn"]).toBe("MiniMax-M3");
 		expect(defaultModelPerProvider.cerebras).toBe("gpt-oss-120b");
-		expect(defaultModelPerProvider["ant-ling"]).toBe("Ring-2.6-1T");
+		expect(defaultModelPerProvider["ant-ling"]).toBe("Ling-3.1-flash");
 	});
 
 	test("built-in chat providers have defaults in their generated catalogs", () => {
@@ -715,7 +748,11 @@ describe("default model selection", () => {
 	});
 
 	test("ai-gateway default tracks current model", () => {
-		expect(defaultModelPerProvider["vercel-ai-gateway"]).toBe("zai/glm-5.1");
+		expect(defaultModelPerProvider["vercel-ai-gateway"]).toBe("zai/glm-5.3");
+	});
+
+	test("anthropic default tracks current model", () => {
+		expect(defaultModelPerProvider.anthropic).toBe("claude-opus-5-5");
 	});
 
 	test("xai default tracks current model", () => {
@@ -724,6 +761,7 @@ describe("default model selection", () => {
 
 	test("qwen token plan individual default tracks current model", () => {
 		expect(defaultModelPerProvider["qwen-token-plan-individual"]).toBe("qwen3.8-max");
+		expect(defaultModelPerProvider["qwen-token-plan-individual-cn"]).toBe("qwen3.8-max");
 	});
 
 	test("findInitialModel selects ai-gateway default when available", async () => {
@@ -795,7 +833,7 @@ describe("default model selection", () => {
 
 	describe("persisted default model scoping", () => {
 		const tempDirs: string[] = [];
-		const sonnet = getModel("anthropic", "claude-sonnet-4-5")!;
+		const sonnet = getModel("anthropic", "claude-sonnet-4-6")!;
 		const opus = getModel("anthropic", "claude-opus-4-8")!;
 
 		afterEach(() => {

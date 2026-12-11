@@ -17,6 +17,7 @@ vi.mock("../src/utils/output-files.ts", async (importOriginal) => {
 });
 
 import { OutputAccumulator } from "../src/core/tools/output-accumulator.ts";
+import { truncateTail } from "../src/core/tools/truncate.ts";
 
 describe("OutputAccumulator.readFullOutput", () => {
 	afterEach(() => {
@@ -40,5 +41,113 @@ describe("OutputAccumulator.readFullOutput", () => {
 		expect(full.content).not.toContain("was not saved");
 		// Of all the output, not of the file.
 		expect(Number(omitted)).toBe(11 + 30 * 100 + 16 - head.length - tail.length);
+	});
+});
+
+describe("OutputAccumulator.snapshot", () => {
+	afterEach(() => {
+		rmSync(scratch, { recursive: true, force: true });
+	});
+
+	/** A deterministic pseudo-random sequence (mulberry32), so a failure can be reproduced. */
+	function random(seed: number): () => number {
+		let a = seed;
+		return () => {
+			a = (a + 0x6d2b79f5) | 0;
+			let t = Math.imul(a ^ (a >>> 15), 1 | a);
+			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+
+	function lines(count: number, width: number, extra = ""): string {
+		let text = "";
+		for (let i = 0; i < count; i++) text += `line ${i} ${"x".repeat(width)}${i % 97 === 0 ? extra : ""}\n`;
+		return text;
+	}
+
+	/** The output in pieces: one, of 256 KB (a pipe's reads), or of random sizes cut anywhere, inside characters too. */
+	function chunkings(bytes: Buffer): Buffer[][] {
+		const fixed: Buffer[] = [];
+		for (let at = 0; at < bytes.length; at += 256 * 1024) fixed.push(bytes.subarray(at, at + 256 * 1024));
+		const next = random(bytes.length);
+		const varied: Buffer[] = [];
+		for (let at = 0; at < bytes.length; ) {
+			const size = next() < 0.3 ? Math.floor(next() * 64) + 1 : Math.floor(next() * 300 * 1024) + 1;
+			varied.push(bytes.subarray(at, at + size));
+			at += size;
+		}
+		return [[bytes], fixed, varied];
+	}
+
+	// The tail kept for a command's output is the same however the output arrives, and what truncating all of it keeps.
+	it.each([
+		["ASCII, cut by bytes", lines(40_000, 70)],
+		["ASCII, cut by lines", lines(40_000, 5)],
+		["non-ASCII now and then", lines(40_000, 70, "é😀")],
+		["ASCII, then a non-ASCII end", `${lines(20_000, 70)}${lines(10, 70, "日本語")}`],
+		["ASCII without a final newline", `${lines(20_000, 70)}no newline at the end`],
+		["one long last line", `${lines(5_000, 70)}${"z".repeat(300 * 1024)}`],
+	])("%s", (_name, text) => {
+		const bytes = Buffer.from(text, "utf-8");
+		const expected = truncateTail(text);
+		for (const chunks of chunkings(bytes)) {
+			const output = new OutputAccumulator();
+			for (const chunk of chunks) output.append(chunk);
+			output.finish();
+			const { content, truncation } = output.snapshot();
+			output.closeTempFile();
+			if (!expected.lastLinePartial) expect(content).toBe(expected.content);
+			expect(truncation.totalLines).toBe(expected.totalLines);
+			expect(truncation.totalBytes).toBe(expected.totalBytes);
+			expect(truncation.truncated).toBe(expected.truncated);
+		}
+	});
+
+	it("preserves streamed UTF-8, interior BOMs, and malformed sequences across large chunks", () => {
+		const budget = { maxBytes: 500, maxLines: 1000 };
+		const output = new OutputAccumulator(budget);
+		const reference = new TextDecoder();
+		let text = "";
+		try {
+			const body = Buffer.from("é日本😀\n".repeat(1200));
+			const parts = [
+				Buffer.from([0xef]),
+				Buffer.concat([Buffer.from([0xbb, 0xbf]), body, Buffer.from([0xf0, 0x9f])]),
+				Buffer.concat([Buffer.from([0x98, 0x80, 0x0a]), body, Buffer.from("\ufeffinside\n")]),
+				Buffer.concat([body, Buffer.from([0x80, 0x0a, 0xff, 0xf0])]),
+				Buffer.from([0x9f]),
+			];
+			for (const part of parts) {
+				output.append(part);
+				text += reference.decode(part, { stream: true });
+				expect(output.snapshot().truncation).toEqual(truncateTail(text, budget));
+				expect(output.getLastLineBytes()).toBe(Buffer.byteLength(text.slice(text.lastIndexOf("\n") + 1)));
+			}
+			output.finish();
+			text += reference.decode();
+			expect(output.snapshot().truncation).toEqual(truncateTail(text, budget));
+			expect(output.getLastLineBytes()).toBe(Buffer.byteLength(text.slice(text.lastIndexOf("\n") + 1)));
+		} finally {
+			output.closeTempFile();
+		}
+	});
+
+	it("keeps the same tail with ASCII chunks larger than the rolling window as with small ones", () => {
+		const text = lines(30_000, 70);
+		const bytes = Buffer.from(text, "utf-8");
+		const results = chunkings(bytes).map((chunks) => {
+			const output = new OutputAccumulator();
+			for (const chunk of chunks) output.append(chunk);
+			output.finish();
+			const snapshot = output.snapshot();
+			output.closeTempFile();
+			// (The file's result names its own path; whether it was saved is what has to agree.)
+			return {
+				snapshot: { ...snapshot, fullOutputFile: snapshot.fullOutputFile?.kind },
+				lastLineBytes: output.getLastLineBytes(),
+			};
+		});
+		for (const result of results.slice(1)) expect(result).toEqual(results[0]);
 	});
 });

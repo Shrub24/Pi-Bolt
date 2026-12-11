@@ -1,17 +1,25 @@
-import { readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
-import { createInterface } from "node:readline";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { stat as fsStat, open } from "node:fs/promises";
 import { spawn } from "child_process";
 import path from "path";
-import { type Static, Type } from "typebox";
+import type { Static } from "typebox";
 import { PIBOLT } from "../../pi-bolt.ts";
+import { createInterface } from "../../utils/readline.ts";
 import { detachString } from "../../utils/text.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { nativeGrep } from "./native-search.ts";
+import {
+	NAMED_FILE_NULS,
+	type NativeGrepMatch,
+	type NativeGrepResult,
+	nativeGrep,
+	nulsToLineBreaks,
+	ripgrepOnlySyntax,
+	withoutByteOrderMark,
+} from "./native-search.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { grepRenderers } from "./renderers/grep.ts";
-import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { grepSchema } from "./tool-schemas.generated.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	formatSize,
@@ -21,20 +29,6 @@ import {
 	truncateLine,
 	truncationDetails,
 } from "./truncate.ts";
-
-const grepSchema = Type.Object({
-	pattern: Type.String({ description: "Search pattern (regex or literal string)" }),
-	path: Type.Optional(Type.String({ description: "Directory or file to search (default: current directory)" })),
-	glob: Type.Optional(Type.String({ description: "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'" })),
-	ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search (default: false)" })),
-	literal: Type.Optional(
-		Type.Boolean({ description: "Treat pattern as literal string instead of regex (default: false)" }),
-	),
-	context: Type.Optional(
-		Type.Number({ description: "Number of lines to show before and after each match (default: 0)" }),
-	),
-	limit: Type.Optional(Type.Number({ description: "Maximum number of matches to return (default: 100)" })),
-});
 
 export const grepToolSystemPromptContribution = {
 	snippet: "Search file contents for patterns (respects .gitignore)",
@@ -56,19 +50,27 @@ export interface GrepToolDetails {
 
 /**
  * Pluggable operations for the grep tool.
- * Override these to delegate search to remote systems (for example SSH).
+ * The search itself always runs the local ripgrep; to search a remote system, override the tool's execute().
  */
 export interface GrepOperations {
 	/** Check if path is a directory. Throws if path does not exist. */
 	isDirectory: (absolutePath: string) => Promise<boolean> | boolean;
-	/** Read file contents for context lines */
-	readFile: (absolutePath: string) => Promise<string> | string;
+	/**
+	 * @deprecated Ignored. Context lines come directly from ripgrep. Override the tool's execute() for remote search.
+	 */
+	readFile?: (absolutePath: string) => Promise<string> | string;
 }
 
 const defaultGrepOperations: GrepOperations = {
 	isDirectory: async (p) => (await fsStat(p)).isDirectory(),
-	readFile: (p) => fsReadFile(p, "utf-8"),
 };
+
+/** Decode a ripgrep JSON text field (path or line). Non-UTF-8 data arrives base64-encoded in `bytes`. */
+function decodeRgText(data: { text?: string; bytes?: string } | undefined): string {
+	if (typeof data?.text === "string") return data.text;
+	if (typeof data?.bytes === "string") return Buffer.from(data.bytes, "base64").toString("utf-8");
+	return "";
+}
 
 export interface GrepToolOptions {
 	/** Custom operations for grep. Default: local filesystem plus ripgrep */
@@ -77,63 +79,39 @@ export interface GrepToolOptions {
 	native?: boolean;
 }
 
-interface GrepMatch {
-	filePath: string;
-	lineNumber: number;
-	lineText?: string;
+/** One output line: `path:N: text` for a match, `path-N- text` for a context line. */
+function formatGrepLine(
+	relativePath: string,
+	lineNumber: number,
+	text: string,
+	isMatch: boolean,
+	wasTruncated: boolean,
+): string {
+	const line = isMatch ? `${relativePath}:${lineNumber}: ${text}` : `${relativePath}-${lineNumber}- ${text}`;
+	return wasTruncated ? detachString(line) : line;
 }
 
-/** The tool's result for the matches found (by ripgrep, or in-process): their lines, cut to size, with notices. */
-async function formatGrepMatches(
-	matches: GrepMatch[],
+/**
+ * The tool's result for the output lines (from ripgrep, or in-process), cut to size, with notices. `outputLines` may stop at
+ * the byte cap; `outputLineCount` and `outputBytes` are the full output's.
+ */
+function grepResult(
+	outputLines: string[],
 	options: {
+		outputLineCount: number;
+		outputBytes: number;
 		effectiveLimit: number;
 		matchLimitReached: boolean;
-		contextValue: number;
-		formatPath: (filePath: string) => string;
-		getFileLines: (filePath: string) => Promise<string[]>;
+		linesTruncated: boolean;
+		/** A notice of lines the in-process search passed over (`notSearchedNotice`). */
+		notSearched?: string;
 	},
-): Promise<{ content: Array<{ type: "text"; text: string }>; details: GrepToolDetails | undefined }> {
-	const { effectiveLimit, matchLimitReached, contextValue, formatPath, getFileLines } = options;
-	let linesTruncated = false;
-	const outputLines: string[] = [];
-	const formatBlock = async (filePath: string, lineNumber: number): Promise<string[]> => {
-		const relativePath = formatPath(filePath);
-		const lines = await getFileLines(filePath);
-		if (!lines.length) return [`${relativePath}:${lineNumber}: (unable to read file)`];
-		const block: string[] = [];
-		const start = contextValue > 0 ? Math.max(1, lineNumber - contextValue) : lineNumber;
-		const end = contextValue > 0 ? Math.min(lines.length, lineNumber + contextValue) : lineNumber;
-		for (let current = start; current <= end; current++) {
-			const lineText = lines[current - 1] ?? "";
-			const sanitized = lineText.replace(/\r/g, "");
-			const isMatchLine = current === lineNumber;
-			// Truncate long lines so grep output stays compact.
-			const { text: truncatedText, wasTruncated } = truncateLine(sanitized);
-			if (wasTruncated) linesTruncated = true;
-			if (isMatchLine) block.push(`${relativePath}:${current}: ${truncatedText}`);
-			else block.push(`${relativePath}-${current}- ${truncatedText}`);
-		}
-		return block;
-	};
-
-	// Format matches after the search finishes so custom readFile() backends can be async.
-	for (const match of matches) {
-		if (contextValue === 0 && match.lineText !== undefined) {
-			const relativePath = formatPath(match.filePath);
-			const sanitized = match.lineText.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "");
-			const { text: truncatedText, wasTruncated } = truncateLine(sanitized);
-			if (wasTruncated) linesTruncated = true;
-			outputLines.push(`${relativePath}:${match.lineNumber}: ${truncatedText}`);
-		} else {
-			const block = await formatBlock(match.filePath, match.lineNumber);
-			outputLines.push(...block);
-		}
-	}
-
-	const rawOutput = outputLines.join("\n");
+): { content: Array<{ type: "text"; text: string }>; details: GrepToolDetails | undefined } {
+	const { effectiveLimit, matchLimitReached, linesTruncated, notSearched } = options;
 	// Apply byte truncation. There is no line limit here because the match limit already capped rows.
-	const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+	const truncation = truncateHead(outputLines.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
+	truncation.totalLines = options.outputLineCount;
+	truncation.totalBytes = options.outputBytes;
 	let output = truncation.content;
 	const details: GrepToolDetails = {};
 	// Build actionable notices for truncation and match limits.
@@ -152,11 +130,223 @@ async function formatGrepMatches(
 		notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
 		details.linesTruncated = true;
 	}
+	if (notSearched) notices.push(notSearched);
 	if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
 	return {
 		content: [{ type: "text", text: output }],
 		details: Object.keys(details).length > 0 ? details : undefined,
 	};
+}
+
+/**
+ * What the model is told of the lines the in-process search passed over: the pattern could backtrack too long on them, and
+ * ripgrep, which would search them in linear time, is not available.
+ */
+function notSearchedNotice(found: NativeGrepResult, formatPath: (filePath: string) => string): string | undefined {
+	if (found.slowLineCount === 0) return undefined;
+	const named = found.slowLines.map((line) => `${formatPath(line.filePath)}:${line.lineNumber}`);
+	const more = found.slowLineCount - named.length;
+	return (
+		`${found.slowLineCount} ${found.slowLineCount === 1 ? "line was" : "lines were"} not searched, as this pattern could ` +
+		`take too long on ${found.slowLineCount === 1 ? "it" : "them"} without ripgrep (rg), which is not available: ` +
+		`${named.join(", ")}${more > 0 ? ` and ${more} more` : ""}. To search ${found.slowLineCount === 1 ? "it" : "them"}, ` +
+		"use a pattern with fewer .* or nested repeats, or literal=true, or install ripgrep"
+	);
+}
+
+/** `promise`, or a rejection as soon as `signal` aborts (`promise` itself goes on). */
+function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (!signal) return promise;
+	return new Promise((resolve, reject) => {
+		const onAbort = () => reject(new Error("Operation aborted"));
+		if (signal.aborted) {
+			onAbort();
+			return;
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
+}
+
+/** Bytes read at a time for context lines. */
+const CONTEXT_READ_BYTES = 64 * 1024;
+
+/**
+ * The lines of `filePath` numbered in `ranges` (sorted, not overlapping, 1-based, inclusive), without their line terminator,
+ * each cut to `keepChars`. The file is read a piece at a time up to the last range, so memory stays that of the lines kept
+ * (a 95 MB log with a match near its start is not read whole: #11705). Lines are split at `\n` only, as ripgrep does: a
+ * lone CR is content. A line past the end of the file is missing from the result; undefined if the file cannot be read.
+ * A byte order mark is handled as the search handles it (withoutByteOrderMark): a UTF-8 one left out, and a UTF-16 file, which
+ * the search reads whole, decoded whole. NUL bytes are as in the search of a file named on its own (NAMED_FILE_NULS): a line
+ * break, or a character; a file the walk found has none, or it would not have matched.
+ */
+async function readLineRanges(
+	filePath: string,
+	ranges: ReadonlyArray<readonly [number, number]>,
+	keepChars: number,
+	signal: AbortSignal | undefined,
+): Promise<Map<number, string> | undefined> {
+	let handle: Awaited<ReturnType<typeof open>>;
+	try {
+		handle = await open(filePath, "r");
+	} catch {
+		return undefined;
+	}
+	const lines = new Map<number, string>();
+	const lastLine = ranges[ranges.length - 1][1];
+	const buffer = Buffer.allocUnsafe(CONTEXT_READ_BYTES);
+	let position = 0;
+	// The kept start of the line being read, as bytes (at most keepChars * 4: enough for keepChars characters).
+	let pending: Buffer[] = [];
+	let pendingBytes = 0;
+	// Whether the line being read has any bytes yet (a last line without a line break is still a line).
+	let lineHasBytes = false;
+	let lineNumber = 1;
+	let rangeIndex = 0;
+	const wanted = () => {
+		while (rangeIndex < ranges.length && ranges[rangeIndex][1] < lineNumber) rangeIndex++;
+		return rangeIndex < ranges.length && ranges[rangeIndex][0] <= lineNumber;
+	};
+	const keep = (bytes: Buffer) => {
+		const room = keepChars * 4 - pendingBytes;
+		if (room <= 0) return;
+		const part = bytes.length > room ? bytes.subarray(0, room) : bytes;
+		pending.push(Buffer.from(part));
+		pendingBytes += part.length;
+	};
+	const endLine = () => {
+		if (wanted()) {
+			const text = Buffer.concat(pending, pendingBytes).toString("utf-8");
+			lines.set(lineNumber, (text.endsWith("\r") ? text.slice(0, -1) : text).slice(0, keepChars));
+		}
+		pending = [];
+		pendingBytes = 0;
+		lineNumber++;
+	};
+	try {
+		const { bytesRead: head } = await handle.read(buffer, 0, 3, 0);
+		if (head >= 2 && ((buffer[0] === 0xff && buffer[1] === 0xfe) || (buffer[0] === 0xfe && buffer[1] === 0xff))) {
+			const text = withoutByteOrderMark(await handle.readFile())
+				.toString("utf-8")
+				.split("\n");
+			if (text[text.length - 1] === "") text.pop(); // (Nothing after the last line break: no line there.)
+			for (const [from, to] of ranges) {
+				for (let number = from; number <= Math.min(to, text.length); number++) {
+					const line = text[number - 1];
+					lines.set(number, (line.endsWith("\r") ? line.slice(0, -1) : line).slice(0, keepChars));
+				}
+			}
+			return lines;
+		}
+		if (head === 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) position = 3;
+		let isWanted = wanted();
+		while (lineNumber <= lastLine) {
+			if (signal?.aborted) throw new Error("Operation aborted");
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+			if (bytesRead === 0) {
+				// The last line, when the file does not end with a line break.
+				if (lineHasBytes) endLine();
+				break;
+			}
+			position += bytesRead;
+			const piece = buffer.subarray(0, bytesRead);
+			if (NAMED_FILE_NULS === "nulIsLineBreak") nulsToLineBreaks(piece);
+			let start = 0;
+			for (let at = piece.indexOf(10); at !== -1; at = piece.indexOf(10, start)) {
+				if (isWanted) keep(piece.subarray(start, at));
+				endLine();
+				lineHasBytes = false;
+				isWanted = wanted();
+				start = at + 1;
+				if (lineNumber > lastLine) break;
+			}
+			if (lineNumber <= lastLine && start < bytesRead) {
+				lineHasBytes = true;
+				if (isWanted) keep(piece.subarray(start));
+			}
+		}
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		return undefined;
+	} finally {
+		await handle.close().catch(() => {});
+	}
+	return lines;
+}
+
+/**
+ * The in-process search's result, in ripgrep's output (the rg path above): `matches` holds up to one match past the limit.
+ * With context, each match's surrounding lines are read from its file; windows that overlap or touch are printed once, and
+ * after the last allowed match, a match in its trailing context is shown as a context line.
+ */
+async function formatNativeMatches(
+	matches: NativeGrepMatch[],
+	options: {
+		effectiveLimit: number;
+		contextValue: number;
+		formatPath: (filePath: string) => string;
+		signal: AbortSignal | undefined;
+		notSearched?: string;
+	},
+): Promise<{ content: Array<{ type: "text"; text: string }>; details: GrepToolDetails | undefined }> {
+	const { effectiveLimit, contextValue, formatPath, signal, notSearched } = options;
+	const matchLimitReached = matches.length > effectiveLimit;
+	const shown = matchLimitReached ? matches.slice(0, effectiveLimit) : matches;
+	const outputLines: string[] = [];
+	let outputBytes = 0;
+	let outputLineCount = 0;
+	let linesTruncated = false;
+	const pushLine = (relativePath: string, lineNumber: number, text: string, isMatch: boolean) => {
+		const { text: truncatedText, wasTruncated } = truncateLine(text);
+		if (wasTruncated) linesTruncated = true;
+		const line = formatGrepLine(relativePath, lineNumber, truncatedText, isMatch, wasTruncated);
+		// Byte truncation drops everything past the cap, so keep counting but stop storing.
+		if (outputBytes - 1 <= DEFAULT_MAX_BYTES) outputLines.push(line);
+		outputBytes += Buffer.byteLength(line, "utf-8") + 1;
+		outputLineCount++;
+	};
+	for (let index = 0; index < shown.length; ) {
+		// The matches of one file (nativeGrep returns them file by file, in line order).
+		const filePath = shown[index].filePath;
+		let end = index;
+		while (end < shown.length && shown[end].filePath === filePath) end++;
+		const fileMatches = shown.slice(index, end);
+		index = end;
+		const relativePath = formatPath(filePath);
+		if (contextValue === 0) {
+			for (const match of fileMatches) pushLine(relativePath, match.lineNumber, match.lineText, true);
+			continue;
+		}
+		const ranges: Array<[number, number]> = [];
+		for (const match of fileMatches) {
+			const from = Math.max(1, match.lineNumber - contextValue);
+			const to = match.lineNumber + contextValue;
+			const last = ranges[ranges.length - 1];
+			if (last && from <= last[1] + 1) last[1] = Math.max(last[1], to);
+			else ranges.push([from, to]);
+		}
+		const lines = await readLineRanges(filePath, ranges, MATCH_TEXT_KEEP_CHARS, signal);
+		const matchLines = new Map(fileMatches.map((match) => [match.lineNumber, match.lineText]));
+		for (const [from, to] of ranges) {
+			for (let lineNumber = from; lineNumber <= to; lineNumber++) {
+				const matchText = matchLines.get(lineNumber);
+				const text = lines?.get(lineNumber) ?? matchText;
+				if (text === undefined) {
+					// Past the end of the file (or it could not be read since): ripgrep has no such line either.
+					continue;
+				}
+				pushLine(relativePath, lineNumber, text, matchText !== undefined);
+			}
+		}
+	}
+	return grepResult(outputLines, {
+		outputLineCount,
+		outputBytes: outputBytes - 1,
+		effectiveLimit,
+		matchLimitReached,
+		linesTruncated,
+		notSearched,
+	});
 }
 
 export function createGrepToolDefinition(
@@ -209,7 +399,7 @@ export function createGrepToolDefinition(
 
 				(async () => {
 					try {
-						const rgPath = native ? "" : ((await ensureTool("rg")) ?? "");
+						let rgPath = native ? "" : ((await ensureTool("rg")) ?? "");
 						if (!native && !rgPath) {
 							settle(() => reject(new Error("ripgrep (rg) is not available and could not be downloaded")));
 							return;
@@ -225,11 +415,15 @@ export function createGrepToolDefinition(
 							return;
 						}
 
-						const contextValue = context && context > 0 ? context : 0;
-						const effectiveLimit = Math.max(1, limit ?? DEFAULT_LIMIT);
+						// Clamp so String() never yields exponent notation, which rg rejects.
+						const contextValue =
+							context && context > 0 ? Math.min(Math.floor(context), Number.MAX_SAFE_INTEGER) : 0;
+						const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
+						// rg never matches a leading "./" ("./src/*.ts" finds nothing), so drop it; "!" negates.
+						const effectiveGlob = glob?.replace(/^(!?)(?:\.\/)+/, "$1");
 						const formatPath = (filePath: string): string => {
 							if (isDirectory) {
-								const relative = path.relative(searchPath, filePath);
+								const relative = path.relative(searchPath, path.resolve(searchPath, filePath));
 								if (relative && !relative.startsWith("..")) {
 									return relative.replace(/\\/g, "/");
 								}
@@ -237,63 +431,77 @@ export function createGrepToolDefinition(
 							return path.basename(filePath);
 						};
 
-						const fileCache = new Map<string, string[]>();
-						const getFileLines = async (filePath: string): Promise<string[]> => {
-							let lines = fileCache.get(filePath);
-							if (!lines) {
-								try {
-									const content = await ops.readFile(filePath);
-									lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-								} catch {
-									lines = [];
-								}
-								fileCache.set(filePath, lines);
+						// A pattern in a form of ripgrep's own that the in-process search does not have (`\p{L}`, `(?s)`) is searched
+						// with ripgrep, found or downloaded as Pi does; without it, the in-process search says what it lacks.
+						if (native && !literal && ripgrepOnlySyntax(pattern) !== undefined) {
+							rgPath = (await unlessAborted(ensureTool("rg"), signal)) ?? "";
+						}
+						if (native && !rgPath) {
+							// One match past the limit tells "exactly N matches" apart from "more than N".
+							const search = (slowLines: "stop" | "skip") =>
+								nativeGrep({
+									root: searchPath,
+									isDirectory,
+									pattern,
+									ignoreCase,
+									literal,
+									glob: effectiveGlob,
+									limit: effectiveLimit + 1,
+									keepChars: MATCH_TEXT_KEEP_CHARS,
+									signal,
+									slowLines,
+								});
+							let found = await search("stop");
+							if (found.slowLineCount > 0) {
+								// The pattern could backtrack too long on a line in-process (#342): ripgrep, which Pi runs, searches
+								// in linear time. It is found or downloaded as Pi does; without it, the other lines are searched.
+								rgPath = (await unlessAborted(ensureTool("rg"), signal)) ?? "";
+								if (!rgPath) found = await search("skip");
 							}
-							return lines;
-						};
-
-						if (native) {
-							const found = await nativeGrep({
-								root: searchPath,
-								isDirectory,
-								pattern,
-								ignoreCase,
-								literal,
-								glob,
-								limit: effectiveLimit,
-								keepChars: MATCH_TEXT_KEEP_CHARS,
-								signal,
-							});
-							if (found.matches.length === 0) {
-								settle(() =>
-									resolve({ content: [{ type: "text", text: "No matches found" }], details: undefined }),
-								);
+							if (!rgPath) {
+								const notSearched = notSearchedNotice(found, formatPath);
+								if (found.matches.length === 0) {
+									const text = notSearched ? `No matches found\n\n[${notSearched}]` : "No matches found";
+									settle(() => resolve({ content: [{ type: "text", text }], details: undefined }));
+									return;
+								}
+								const result = await formatNativeMatches(found.matches, {
+									effectiveLimit,
+									contextValue,
+									formatPath,
+									signal,
+									notSearched,
+								});
+								settle(() => resolve(result));
 								return;
 							}
-							const result = await formatGrepMatches(found.matches, {
-								effectiveLimit,
-								matchLimitReached: found.limitReached,
-								contextValue,
-								formatPath,
-								getFileLines,
-							});
-							settle(() => resolve(result));
-							return;
 						}
 
-						const args: string[] = ["--json", "--line-number", "--color=never", "--hidden"];
+						// --no-config: the tool contract (literal, glob, limit, ...) must not depend on
+						// ambient user config like RIPGREP_CONFIG_PATH. Users can customize via bash or extensions.
+						const args: string[] = ["--no-config", "--json", "--line-number", "--color=never", "--hidden"];
 						if (ignoreCase) args.push("--ignore-case");
 						if (literal) args.push("--fixed-strings");
-						if (glob) args.push("--glob", glob);
-						args.push("--", pattern, searchPath);
+						if (effectiveGlob) args.push("--glob", effectiveGlob);
+						// rg emits the surrounding lines as `context` events, so no matched file is ever read here (#9276).
+						if (contextValue > 0) args.push("--context", String(contextValue));
+						// rg roots --glob at its own cwd, so a directory search runs inside searchPath (#11807).
+						// It searches "." because rg canonicalizes its cwd: with an absolute path, a symlinked
+						// searchPath (macOS /tmp) would no longer lie under the glob root.
+						args.push("--", pattern, isDirectory ? "." : searchPath);
 
-						const child = spawn(rgPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+						const child = spawn(rgPath, args, {
+							cwd: isDirectory ? searchPath : undefined,
+							stdio: ["ignore", "pipe", "pipe"],
+						});
 						const rl = createInterface({ input: child.stdout });
 						let stderr = "";
 						let matchCount = 0;
 						let matchLimitReached = false;
+						let linesTruncated = false;
 						let aborted = false;
 						let killedDueToLimit = false;
+						const outputLines: string[] = [];
 
 						const cleanup = () => {
 							rl.close();
@@ -315,42 +523,73 @@ export function createGrepToolDefinition(
 							if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.toString();
 						});
 
-						// Collect matches during streaming, then format them after rg exits.
-						const matches: Array<{ filePath: string; lineNumber: number; lineText?: string }> = [];
+						// Size of the full output, including lines past the byte cap that are counted but not stored.
+						let outputBytes = 0;
+						let outputLineCount = 0;
+						let lastFile: string | undefined;
+						// Set at the last allowed match. rg still sends that match's trailing context, kept up to
+						// trailingContextEnd, and the limit notice waits for proof of one more match.
+						let limitHit = false;
+						let trailingContextEnd = 0;
+						let done = false;
+						const finish = () => {
+							done = true;
+							stopChild(true);
+						};
+						const pushLine = (filePath: string, lineNumber: number, lineText: string, isMatch: boolean) => {
+							lastFile = filePath;
+							const relativePath = formatPath(filePath);
+							// Strip only the line terminator: a lone CR inside a line is content, as in the read tool.
+							const sanitized = lineText.replace(/\r?\n?$/, "");
+							// Truncate long lines so grep output stays compact.
+							const { text: truncatedText, wasTruncated } = truncateLine(sanitized);
+							if (wasTruncated) linesTruncated = true;
+							// A cut line is copied: a slice can keep a match line of megabytes (a minified file) in memory.
+							const line = formatGrepLine(relativePath, lineNumber, truncatedText, isMatch, wasTruncated);
+							// Byte truncation below drops everything past the cap, so keep counting but stop storing (#9276).
+							// outputBytes counts a newline after every line; the joined output has one fewer.
+							if (outputBytes - 1 <= DEFAULT_MAX_BYTES) outputLines.push(line);
+							outputBytes += Buffer.byteLength(line, "utf-8") + 1;
+							outputLineCount++;
+						};
+
 						rl.on("line", (line) => {
-							if (!line.trim() || matchCount >= effectiveLimit) return;
+							if (done || !line.trim()) return;
 							let event: any;
 							try {
 								event = JSON.parse(line);
 							} catch {
 								return;
 							}
-							if (event.type === "match") {
+							const isMatch = event.type === "match";
+							if (!isMatch && event.type !== "context") return;
+							const filePath = decodeRgText(event.data?.path);
+							const lineNumber = event.data?.line_number;
+							if (!filePath || typeof lineNumber !== "number") return;
+							const lineText = decodeRgText(event.data?.lines);
+							if (!limitHit) {
+								pushLine(filePath, lineNumber, lineText, isMatch);
+								if (!isMatch) return;
 								matchCount++;
-								const filePath = event.data?.path?.text;
-								const lineNumber = event.data?.line_number;
-								const text = event.data?.lines?.text;
-								// Keep only the start of long lines: a match in a minified file can be a line of megabytes,
-								// and every match is held until rg exits but shown cut to GREP_MAX_LINE_LENGTH. A plain slice
-								// would keep the whole line in memory.
-								const lineText =
-									typeof text === "string" && text.length > MATCH_TEXT_KEEP_CHARS
-										? detachString(text.slice(0, MATCH_TEXT_KEEP_CHARS))
-										: text;
-								if (filePath && typeof lineNumber === "number")
-									matches.push({ filePath, lineNumber, lineText });
 								if (matchCount >= effectiveLimit) {
-									matchLimitReached = true;
-									stopChild(true);
+									limitHit = true;
+									trailingContextEnd = lineNumber + contextValue;
 								}
+								return;
 							}
+							const inWindow = filePath === lastFile && lineNumber <= trailingContextEnd;
+							// A match inside the last match's trailing context is shown as context.
+							if (inWindow) pushLine(filePath, lineNumber, lineText, false);
+							// Only another match proves that the limit cut results off.
+							if (isMatch) matchLimitReached = true;
+							if (matchLimitReached && !(inWindow && lineNumber < trailingContextEnd)) finish();
 						});
 
 						child.on("error", (error) => {
 							cleanup();
 							settle(() => reject(new Error(`Failed to run ripgrep: ${error.message}`)));
 						});
-						child.on("close", async (code) => {
+						child.on("close", (code) => {
 							cleanup();
 							if (aborted) {
 								settle(() => reject(new Error("Operation aborted")));
@@ -368,14 +607,17 @@ export function createGrepToolDefinition(
 								return;
 							}
 
-							const result = await formatGrepMatches(matches, {
-								effectiveLimit,
-								matchLimitReached,
-								contextValue,
-								formatPath,
-								getFileLines,
-							});
-							settle(() => resolve(result));
+							settle(() =>
+								resolve(
+									grepResult(outputLines, {
+										outputLineCount,
+										outputBytes: outputBytes - 1,
+										effectiveLimit,
+										matchLimitReached,
+										linesTruncated,
+									}),
+								),
+							);
 						});
 					} catch (err) {
 						settle(() => reject(err as Error));
@@ -387,6 +629,6 @@ export function createGrepToolDefinition(
 	};
 }
 
-export function createGrepTool(cwd: string, options?: GrepToolOptions): AgentTool<typeof grepSchema> {
+export function createGrepTool(cwd: string, options?: GrepToolOptions): TypeBoxAgentTool<typeof grepSchema> {
 	return wrapToolDefinition(createGrepToolDefinition(cwd, options));
 }

@@ -9,6 +9,7 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import {
 	contentText,
 	getCurrentSystemMessage,
+	type Message,
 	normalizeContext,
 	type RetryCallbacks,
 	type RetryPolicy,
@@ -17,18 +18,21 @@ import {
 } from "@earendil-works/pi-ai";
 import type {
 	AssistantMessage,
+	ImageContent,
 	Model,
 	SimpleStreamOptions,
 	SystemMessage,
+	TextContent,
 	TranscriptContext,
 	Usage,
 } from "@earendil-works/pi-ai/compat";
-import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { completeSimple, isContextOverflow } from "@earendil-works/pi-ai/compat";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,
 	type ProjectedSessionEntry,
+	type ProjectionUsageBoundaries,
 	type SessionEntry,
 	type SessionProjection,
 	sessionEntryToContextMessages,
@@ -121,12 +125,30 @@ export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
 	keepRecentTokens: number;
+	/**
+	 * Also compact once the context exceeds this percentage of the context window, when that is
+	 * below `contextWindow - reserveTokens`. Absent: only `reserveTokens` sets the threshold.
+	 */
+	thresholdPercent?: number;
+	/** Output cap of the summary; a split turn's prefix summary gets half. Absent: derived from `reserveTokens`. */
+	summaryMaxTokens?: number;
+	/**
+	 * Let the summary cap derived from `reserveTokens` grow with the summarizer's context window:
+	 * to 3.2% of it (1.6% for a split turn's prefix).
+	 */
+	scaleSummaryWithContextWindow?: boolean;
 }
 
+/**
+ * Built-in defaults. `keepRecentTokens` is the minimum: the settings manager raises it to 5% of the
+ * context window when the setting is unset.
+ */
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
 	reserveTokens: 16384,
 	keepRecentTokens: 20000,
+	thresholdPercent: 90,
+	scaleSummaryWithContextWindow: true,
 };
 
 // ============================================================================
@@ -209,6 +231,13 @@ export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEst
 		};
 	}
 
+	return estimateFromAssistantUsage(messages, usageInfo);
+}
+
+function estimateFromAssistantUsage(
+	messages: AgentMessage[],
+	usageInfo: { usage: Usage; index: number },
+): ContextUsageEstimate {
 	const usageTokens = calculateContextTokens(usageInfo.usage);
 	let trailingTokens = 0;
 	for (let i = usageInfo.index + 1; i < messages.length; i++) {
@@ -253,12 +282,47 @@ export function estimateProjectedContextTokens(
 		if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
 	}
 
-	const currentSystem = getCurrentSystemMessage(projection.messages);
+	const tokens = estimateEffectiveMessageTokens(projection.messages);
+	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+}
+
+/** Estimate the active session without looking up source IDs in the raw branch on every turn. @internal */
+export function estimateSessionContextUsage(
+	messages: AgentMessage[],
+	boundaries: ProjectionUsageBoundaries,
+): {
+	tokens: number;
+	knownAfterCompaction: boolean;
+} {
+	const info = getLastAssistantUsageInfo(messages);
+	const tokens =
+		info && info.index >= boundaries.afterInvalidation
+			? estimateFromAssistantUsage(messages, info).tokens
+			: estimateEffectiveMessageTokens(messages);
+	return {
+		tokens,
+		knownAfterCompaction:
+			boundaries.afterCompaction === null || (info !== undefined && info.index >= boundaries.afterCompaction),
+	};
+}
+
+function estimateEffectiveMessageTokens(messages: AgentMessage[]): number {
+	const currentSystem = getCurrentSystemMessage(messages);
 	let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
-	for (const message of projection.messages) {
+	for (const message of messages) {
 		if (message.role !== "system") tokens += estimateTokens(message);
 	}
-	return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+	return tokens;
+}
+
+/**
+ * Context size above which compaction triggers: `contextWindow - reserveTokens`, or
+ * `thresholdPercent` of the window when that is lower.
+ */
+export function getCompactionThreshold(contextWindow: number, settings: CompactionSettings): number {
+	const reserveThreshold = contextWindow - settings.reserveTokens;
+	if (settings.thresholdPercent === undefined) return reserveThreshold;
+	return Math.min(reserveThreshold, Math.floor((contextWindow * settings.thresholdPercent) / 100));
 }
 
 /**
@@ -266,7 +330,7 @@ export function estimateProjectedContextTokens(
  */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
 	if (!settings.enabled) return false;
-	return contextTokens > contextWindow - settings.reserveTokens;
+	return contextTokens > getCompactionThreshold(contextWindow, settings);
 }
 
 // ============================================================================
@@ -335,6 +399,8 @@ export function estimateTokens(message: AgentMessage): number {
 			return Math.ceil(chars / 4);
 		}
 		case "bashExecution": {
+			// !! output is excluded from the LLM context (see convertToLlm)
+			if (message.excludeFromContext) return 0;
 			chars = message.command.length + message.output.length;
 			return Math.ceil(chars / 4);
 		}
@@ -346,6 +412,31 @@ export function estimateTokens(message: AgentMessage): number {
 	}
 
 	return 0;
+}
+
+/** Keep the start and end of `text` within `maxChars`, with a marker for the omitted middle. */
+function truncateMiddle(text: string, maxChars: number): string {
+	const half = Math.floor(maxChars / 2);
+	const head = splitIndex(text, half);
+	const tail = tailStart(text, half);
+	return `${text.slice(0, head)}\n\n[... ${tail - head} characters omitted to fit the model's context window ...]\n\n${text.slice(tail)}`;
+}
+
+/**
+ * Shorten message content to about `maxChars` estimated characters for context overflow recovery.
+ * Text keeps its start and end around a marker; images become text markers. Returns undefined
+ * when the content already fits.
+ */
+export function truncateContentForContext(
+	content: string | Array<TextContent | ImageContent>,
+	maxChars: number,
+): string | TextContent[] | undefined {
+	if (estimateTextAndImageContentChars(content) <= maxChars) return undefined;
+	if (typeof content === "string") return truncateMiddle(content, maxChars);
+	const text = content
+		.map((block) => (block.type === "text" ? block.text : "[image omitted to fit the model's context window]"))
+		.join("\n");
+	return [{ type: "text", text: text.length > maxChars ? truncateMiddle(text, maxChars) : text }];
 }
 
 function isCutPointMessage(message: AgentMessage): boolean {
@@ -592,6 +683,34 @@ export function getSummarizationFailure(response: AssistantMessage, label: strin
 	return undefined;
 }
 
+/** Smallest summary output budget, so a zero or tiny `reserveTokens` still allows a summary. */
+const MIN_SUMMARY_OUTPUT_TOKENS = 4096;
+
+/**
+ * Output cap of a summary, capped by the model's output limit. An explicit `summaryMaxTokens` is used
+ * as set (half of it for a split turn's prefix). Otherwise the cap is 80% of `reserveTokens` (50% for
+ * the prefix), at least the minimum, and with `scaleSummaryWithContextWindow` at least 3.2% of the
+ * model's context window (1.6% for the prefix).
+ */
+export function getSummaryMaxTokens(
+	model: Model<any>,
+	settings: Pick<CompactionSettings, "reserveTokens" | "summaryMaxTokens" | "scaleSummaryWithContextWindow">,
+	part: "summary" | "turnPrefix" = "summary",
+): number {
+	let budget: number;
+	if (settings.summaryMaxTokens !== undefined) {
+		budget = part === "summary" ? settings.summaryMaxTokens : Math.ceil(settings.summaryMaxTokens / 2);
+	} else {
+		const share = part === "summary" ? 0.8 : 0.5;
+		budget = Math.max(Math.floor(share * settings.reserveTokens), MIN_SUMMARY_OUTPUT_TOKENS);
+		if (settings.scaleSummaryWithContextWindow && model.contextWindow > 0) {
+			const perMille = part === "summary" ? 32 : 16;
+			budget = Math.max(budget, Math.floor((model.contextWindow * perMille) / 1000));
+		}
+	}
+	return model.maxTokens > 0 ? Math.min(budget, model.maxTokens) : budget;
+}
+
 function createSummarizationOptions(
 	model: Model<any>,
 	maxTokens: number,
@@ -631,11 +750,19 @@ export async function completeSummarization(
 		cacheRetention: "none",
 		sessionId: options.sessionId ?? uuidv7(),
 	};
-	const produce = async (): Promise<AssistantMessage> =>
+	const produce = async (attemptOptions: SimpleStreamOptions): Promise<AssistantMessage> =>
 		streamFn
-			? (await streamFn(model, context, requestOptions)).result()
-			: completeSimple(model, context, requestOptions);
-	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
+			? (await streamFn(model, context, attemptOptions)).result()
+			: completeSimple(model, context, attemptOptions);
+	const response = await retryAssistantCall(() => produce(requestOptions), retry, requestOptions.signal, callbacks);
+	// Reasoning shares the summary's output cap on some providers and can use all of it (#9512).
+	// Summarize once more without reasoning instead of failing the compaction.
+	if (response.stopReason !== "length" || !requestOptions.reasoning) {
+		return response;
+	}
+	const { reasoning: _reasoning, ...withoutReasoning } = requestOptions;
+	const retried = await retryAssistantCall(() => produce(withoutReasoning), retry, requestOptions.signal, callbacks);
+	return { ...retried, usage: combineUsage(response.usage, retried.usage) };
 }
 
 /**
@@ -709,29 +836,41 @@ export async function generateSummaryWithUsage(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 ): Promise<{ text: string; usage: Usage }> {
-	const maxTokens = Math.min(
-		Math.floor(0.8 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
+	return generateHistorySummary(
+		currentMessages,
+		model,
+		getSummaryMaxTokens(model, { reserveTokens }),
+		apiKey,
+		headers,
+		signal,
+		customInstructions,
+		previousSummary,
+		thinkingLevel,
+		streamFn,
+		env,
+		retry,
+		callbacks,
+		sessionId,
 	);
+}
 
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
-	// Serialize conversation to text so model doesn't try to continue it
-	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-	const llmMessages = convertToLlm(currentMessages);
-	const conversationText = serializeConversation(llmMessages);
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
-
+/** Generate or update a conversation summary with an output cap of `maxTokens`. */
+async function generateHistorySummary(
+	currentMessages: AgentMessage[],
+	model: Model<any>,
+	maxTokens: number,
+	apiKey: string | undefined,
+	headers: Record<string, string> | undefined,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	previousSummary: string | undefined,
+	thinkingLevel: ThinkingLevel | undefined,
+	streamFn: StreamFn | undefined,
+	env: Record<string, string> | undefined,
+	retry: RetryPolicy | undefined,
+	callbacks: RetryCallbacks | undefined,
+	sessionId: string | undefined,
+): Promise<{ text: string; usage: Usage }> {
 	const completionOptions = createSummarizationOptions(
 		model,
 		maxTokens,
@@ -743,26 +882,223 @@ export async function generateSummaryWithUsage(
 		sessionId,
 	);
 
-	const response = await completeSummarization(
-		model,
-		buildSummarizationContext(promptText),
-		completionOptions,
-		streamFn,
-		retry,
-		callbacks,
-	);
+	return summarizeWithinWindow(currentMessages, previousSummary, model, maxTokens, {
+		label: "Summarization",
+		signal,
+		buildPrompt: (conversationText, summary) => {
+			// Use update prompt if we have a previous summary, otherwise initial prompt
+			let basePrompt = summary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+			if (customInstructions) {
+				basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+			}
+			// Build the prompt with conversation wrapped in tags
+			let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+			if (summary) {
+				promptText += `<previous-summary>\n${summary}\n</previous-summary>\n\n`;
+			}
+			return promptText + basePrompt;
+		},
+		send: (promptText) =>
+			completeSummarization(
+				model,
+				buildSummarizationContext(promptText),
+				completionOptions,
+				streamFn,
+				retry,
+				callbacks,
+			),
+	});
+}
 
-	const failure = getSummarizationFailure(response, "Summarization");
+// ============================================================================
+// Summary requests that fit the summarizer's context window
+// ============================================================================
+
+/** One kind of summary request: how to build its prompt and send it. */
+interface SummaryRequest {
+	/** Prefix for error messages, e.g. "Summarization" */
+	label: string;
+	signal: AbortSignal | undefined;
+	/** Build the prompt for serialized conversation text, optionally updating an earlier summary. */
+	buildPrompt(conversationText: string, previousSummary: string | undefined): string;
+	send(promptText: string): Promise<AssistantMessage>;
+}
+
+/**
+ * Below this many tokens of room for conversation text, a summary request is not split any
+ * further and summarization fails.
+ */
+const MIN_SUMMARY_CHUNK_TOKENS = 1024;
+/** Smallest input budget a summary request is split for; below it, the single request is sent as before. */
+const MIN_SUMMARY_SPLIT_TOKENS = 8192;
+/** Most requests a split summary makes. Older history beyond them is omitted with a marker. */
+const MAX_SUMMARY_CHUNKS = 12;
+/** Most times a split summary halves its budget because the provider still reports an overflow. */
+const MAX_SUMMARY_BUDGET_HALVINGS = 6;
+
+/** Estimated input tokens of a summary request: system prompt plus prompt text, chars/4 like {@link estimateTokens}. */
+function estimateSummaryRequestTokens(promptText: string): number {
+	return Math.ceil((SUMMARIZATION_SYSTEM_PROMPT.length + promptText.length) / 4);
+}
+
+function readSummary(response: AssistantMessage, label: string): { text: string; usage: Usage } {
+	const failure = getSummarizationFailure(response, label);
 	if (failure) {
 		throw new Error(failure);
 	}
 	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Summarization attempted to call a tool");
+		throw new Error(`${label} attempted to call a tool`);
+	}
+	return { text: contentText(response.content), usage: response.usage };
+}
+
+/**
+ * Summarize messages in one request when it fits the summarizer's context window, as before.
+ * A request that is estimated not to fit, or that the provider rejects as too long, is split
+ * into smaller requests by {@link foldSummary} instead of failing (earendil-works/pi#11281).
+ */
+async function summarizeWithinWindow(
+	messages: AgentMessage[],
+	previousSummary: string | undefined,
+	model: Model<any>,
+	maxTokens: number,
+	request: SummaryRequest,
+): Promise<{ text: string; usage: Usage }> {
+	// Serialize conversation to text so model doesn't try to continue it
+	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
+	const llmMessages = convertToLlm(messages);
+	const promptText = request.buildPrompt(serializeConversation(llmMessages), previousSummary);
+	const requestTokens = estimateSummaryRequestTokens(promptText);
+	const windowBudget = model.contextWindow > 0 ? model.contextWindow - maxTokens : undefined;
+	if (windowBudget !== undefined && windowBudget >= MIN_SUMMARY_SPLIT_TOKENS && requestTokens > windowBudget) {
+		return foldSummary(llmMessages, previousSummary, windowBudget, request);
 	}
 
-	const textContent = contentText(response.content);
+	const response = await request.send(promptText);
+	if (!isContextOverflow(response)) {
+		return readSummary(response, request.label);
+	}
+	// The summarizer's real limit is below this request: a declared window can be larger than the
+	// served one, and chars/4 underestimates some text (for example CJK). Retrying the same request
+	// cannot succeed, so split it into requests of at most half its estimated size.
+	const budget = Math.floor(requestTokens / 2);
+	if (budget < MIN_SUMMARY_SPLIT_TOKENS) return readSummary(response, request.label);
+	const folded = await foldSummary(llmMessages, previousSummary, budget, request);
+	return { text: folded.text, usage: combineUsage(response.usage, folded.usage) };
+}
 
-	return { text: textContent, usage: response.usage };
+/** Index at most `maxChars` into `text` that does not split a surrogate pair. */
+function splitIndex(text: string, maxChars: number): number {
+	const index = Math.max(1, Math.min(maxChars, text.length));
+	const code = text.charCodeAt(index - 1);
+	return code >= 0xd800 && code <= 0xdbff && index > 1 ? index - 1 : index;
+}
+
+/** Start index of the last `maxChars` of `text` that does not split a surrogate pair. */
+function tailStart(text: string, maxChars: number): number {
+	const start = Math.max(0, text.length - maxChars);
+	const code = text.charCodeAt(start);
+	return code >= 0xdc00 && code <= 0xdfff ? start + 1 : start;
+}
+
+/**
+ * Summarize messages in consecutive requests that each fit `budget` input tokens, folding each
+ * request's summary into the next one as its previous summary. A message larger than one request
+ * is split across requests. A previous summary too large to carry is summarized as history. When
+ * more than {@link MAX_SUMMARY_CHUNKS} requests would be needed, the oldest messages are omitted
+ * with a marker. A request the provider still rejects as too long is retried with half the budget.
+ */
+async function foldSummary(
+	messages: Message[],
+	previousSummary: string | undefined,
+	initialBudget: number,
+	request: SummaryRequest,
+): Promise<{ text: string; usage: Usage }> {
+	let budget = initialBudget;
+	let pieces = messages.map((message) => serializeConversation([message])).filter((piece) => piece.length > 0);
+	let summary = previousSummary || undefined;
+	if (summary && estimateSummaryRequestTokens(request.buildPrompt("", summary)) > budget / 2) {
+		pieces = [`[Previous summary]:\n${summary}`, ...pieces];
+		summary = undefined;
+	}
+
+	let usage: Usage | undefined;
+	let requests = 0;
+	let halvings = 0;
+	let omitted = 0;
+	while (pieces.length > 0) {
+		request.signal?.throwIfAborted();
+		const roomTokens = budget - estimateSummaryRequestTokens(request.buildPrompt("", summary));
+		if (roomTokens < MIN_SUMMARY_CHUNK_TOKENS) {
+			throw new Error(`${request.label} failed: the summary request does not fit the model's context window`);
+		}
+		const roomChars = roomTokens * 4;
+
+		// Omit the oldest messages that the remaining requests cannot cover.
+		const allowedChars = (MAX_SUMMARY_CHUNKS - requests) * roomChars;
+		let keptChars = 0;
+		let keepFrom = pieces.length;
+		while (keepFrom > 0 && keptChars + pieces[keepFrom - 1].length + 2 <= allowedChars) {
+			keepFrom--;
+			keptChars += pieces[keepFrom].length + 2;
+		}
+		if (keepFrom === pieces.length) {
+			// The newest message alone needs more requests than remain: keep its end.
+			const newest = pieces[pieces.length - 1];
+			const start = tailStart(newest, allowedChars);
+			pieces[pieces.length - 1] = `[... ${start} earlier characters omitted]\n${newest.slice(start)}`;
+			keepFrom = pieces.length - 1;
+		}
+		if (keepFrom > 0) {
+			omitted += keepFrom;
+			pieces = pieces.slice(keepFrom);
+		}
+
+		const marker =
+			omitted > 0
+				? `[${omitted} earlier messages omitted: they did not fit the summarizer's context window]`
+				: undefined;
+		const parts: string[] = marker ? [marker] : [];
+		let usedChars = marker ? marker.length : 0;
+		let taken = 0;
+		let remainder: string | undefined;
+		for (const piece of pieces) {
+			const separator = parts.length > 0 ? 2 : 0;
+			if (usedChars + separator + piece.length <= roomChars) {
+				parts.push(piece);
+				usedChars += separator + piece.length;
+				taken++;
+				continue;
+			}
+			if (taken === 0) {
+				// A message larger than one request: send its start now and the rest next.
+				const cut = splitIndex(piece, roomChars - usedChars - separator);
+				parts.push(piece.slice(0, cut));
+				remainder = `[... continued]: ${piece.slice(cut)}`;
+				taken = 1;
+			}
+			break;
+		}
+
+		const response = await request.send(request.buildPrompt(parts.join("\n\n"), summary));
+		usage = usage ? combineUsage(usage, response.usage) : response.usage;
+		if (isContextOverflow(response)) {
+			if (++halvings > MAX_SUMMARY_BUDGET_HALVINGS) {
+				throw new Error(getSummarizationFailure(response, request.label));
+			}
+			budget = Math.floor(budget / 2);
+			continue;
+		}
+		summary = readSummary(response, request.label).text;
+		pieces = remainder === undefined ? pieces.slice(taken) : [remainder, ...pieces.slice(taken)];
+		requests++;
+		omitted = 0;
+	}
+
+	if (summary === undefined || usage === undefined) {
+		throw new Error(`${request.label} failed: nothing to summarize`);
+	}
+	return { text: summary, usage };
 }
 
 // ============================================================================
@@ -995,10 +1331,10 @@ export async function compact(
 		let historyText = previousSummary ?? "No prior history.";
 		let historyUsage: Usage | undefined;
 		if (messagesToSummarize.length > 0) {
-			const historyResult = await generateSummaryWithUsage(
+			const historyResult = await generateHistorySummary(
 				messagesToSummarize,
 				model,
-				settings.reserveTokens,
+				getSummaryMaxTokens(model, settings),
 				apiKey,
 				headers,
 				signal,
@@ -1017,7 +1353,7 @@ export async function compact(
 		const turnPrefixResult = await generateTurnPrefixSummary(
 			turnPrefixMessages,
 			model,
-			settings.reserveTokens,
+			getSummaryMaxTokens(model, settings, "turnPrefix"),
 			apiKey,
 			headers,
 			env,
@@ -1027,16 +1363,17 @@ export async function compact(
 			retry,
 			callbacks,
 			sessionId,
+			customInstructions,
 		);
 		// Merge into single summary
 		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
 		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
 	} else {
 		// Just generate history summary
-		const result = await generateSummaryWithUsage(
+		const result = await generateHistorySummary(
 			messagesToSummarize,
 			model,
-			settings.reserveTokens,
+			getSummaryMaxTokens(model, settings),
 			apiKey,
 			headers,
 			signal,
@@ -1054,8 +1391,8 @@ export async function compact(
 	}
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	const { readFiles, modifiedFiles, omittedReadFiles, omittedModifiedFiles } = computeFileLists(fileOps);
+	summary += formatFileOperations(readFiles, modifiedFiles, omittedReadFiles, omittedModifiedFiles);
 
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
@@ -1076,7 +1413,7 @@ export async function compact(
 async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	model: Model<any>,
-	reserveTokens: number,
+	maxTokens: number,
 	apiKey: string | undefined,
 	headers?: Record<string, string>,
 	env?: Record<string, string>,
@@ -1086,34 +1423,23 @@ async function generateTurnPrefixSummary(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	customInstructions?: string,
 ): Promise<{ text: string; usage: Usage }> {
-	const maxTokens = Math.min(
-		Math.floor(0.5 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-	); // Smaller budget for turn prefix
-	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
-	const promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-
-	const response = await completeSummarization(
-		model,
-		buildSummarizationContext(promptText),
-		createSummarizationOptions(model, maxTokens, apiKey, headers, env, signal, thinkingLevel, sessionId),
-		streamFn,
-		retry,
-		callbacks,
-	);
-
-	const failure = getSummarizationFailure(response, "Turn prefix summarization");
-	if (failure) {
-		throw new Error(failure);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Turn prefix summarization attempted to call a tool");
-	}
-
-	return {
-		text: contentText(response.content),
-		usage: response.usage,
-	};
+	const options = createSummarizationOptions(model, maxTokens, apiKey, headers, env, signal, thinkingLevel, sessionId);
+	return summarizeWithinWindow(messages, undefined, model, maxTokens, {
+		label: "Turn prefix summarization",
+		signal,
+		buildPrompt: (conversationText, checkpoint) => {
+			// A split request carries the checkpoint of the turn's earlier messages forward.
+			let promptText = checkpoint
+				? `# Earlier checkpoint\n${checkpoint}\n\n# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}\n\nThe earlier checkpoint covers the messages before the ones above. Update it with the messages above, in the same format.`
+				: `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+			if (customInstructions) {
+				promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
+			}
+			return promptText;
+		},
+		send: (promptText) =>
+			completeSummarization(model, buildSummarizationContext(promptText), options, streamFn, retry, callbacks),
+	});
 }

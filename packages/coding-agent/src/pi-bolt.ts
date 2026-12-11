@@ -6,9 +6,9 @@
  * was built for, scripts/runtime-stamp.sh, when known). In every other build it is undefined and nothing here changes what Pi
  * does.
  */
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 declare const PIBOLT_BUILD: string | undefined;
 
@@ -34,20 +34,37 @@ export const PIBOLT_INSTALL_COMMAND =
 	process.platform === "win32"
 		? `powershell -c "irm ${PIBOLT_INSTALL_URL} | iex"`
 		: `curl -fsSL ${PIBOLT_INSTALL_URL} | sh`;
-/** The installer as a command to spawn (with piBoltUpdateEnvironment()): it exits non-zero if it did not install. */
-export function piBoltInstallerProcess(): { command: string; args: string[] } {
+/**
+ * The installer as a command to spawn (with piBoltUpdateEnvironment()): it exits non-zero if it did not install. With
+ * `installerFile`, the release's installer already checked against its signed checksums (pi-bolt-installer.ts) is run from that
+ * file; without it, the one the site serves is downloaded and run (a release up to 1.0.1 does not list its installer).
+ */
+export function piBoltInstallerProcess(installerFile?: string): { command: string; args: string[] } {
 	if (process.platform === "win32") {
 		// By its full path: a bare name may be looked up in the current folder first, where anything could be called that.
+		const command = join(
+			process.env.SystemRoot ?? "C:\\Windows",
+			"System32",
+			"WindowsPowerShell",
+			"v1.0",
+			"powershell.exe",
+		);
+		if (installerFile) {
+			// Run as `irm ... | iex` runs it (install.ps1 is written for iex), from the file's text: ReadAllText reads it as UTF-8.
+			const path = installerFile.replace(/'/g, "''");
+			return {
+				command,
+				args: [
+					"-NoProfile",
+					"-Command",
+					`${WINDOWS_TLS12}; iex ([IO.File]::ReadAllText('${path}')); exit $LASTEXITCODE`,
+				],
+			};
+		}
+		// (If the download fails, nothing was installed: that is an exit code too. `irm ... | iex; exit $LASTEXITCODE` exited 0,
+		// as no program had run to set it.)
 		return {
-			command: join(
-				process.env.SystemRoot ?? "C:\\Windows",
-				"System32",
-				"WindowsPowerShell",
-				"v1.0",
-				"powershell.exe",
-			),
-			// (If the download fails, nothing was installed: that is an exit code too. `irm ... | iex; exit $LASTEXITCODE` exited 0,
-			// as no program had run to set it.)
+			command,
 			args: [
 				"-NoProfile",
 				"-Command",
@@ -55,6 +72,7 @@ export function piBoltInstallerProcess(): { command: string; args: string[] } {
 			],
 		};
 	}
+	if (installerFile) return { command: "sh", args: [installerFile] };
 	// With curl or wget, whichever there is (the installer itself works with either); a failed download is an exit code too.
 	const url = PIBOLT_INSTALL_URL;
 	return {
@@ -67,12 +85,18 @@ export function piBoltInstallerProcess(): { command: string; args: string[] } {
 		],
 	};
 }
+/** How an npm install of Pi-Bolt is updated: npm runs the package's install script only when allowed (README). */
+export const PIBOLT_NPM_UPDATE_COMMAND = "npm install -g --allow-scripts=pi-bolt pi-bolt@latest";
 export const PIBOLT_RELEASES_URL = "https://github.com/opensec-git/Pi-Bolt/releases";
 /** The key releases' SHA256SUMS are signed with (keys/release.pub; the installers carry it too). */
 export const PIBOLT_RELEASE_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAoLboJqtKaoISPqffk03vHZr+1sRBG3uIRIWeKOew+aY=
 -----END PUBLIC KEY-----
 `;
+/** Redirects to the latest release's page (.../releases/tag/bolt-v1.0.2); not counted against GitHub's API limit. */
+export const PIBOLT_LATEST_RELEASE_URL = `${PIBOLT_RELEASES_URL}/latest`;
+/** The releases, pre-releases among them, as an Atom feed; not counted against GitHub's API limit either. */
+export const PIBOLT_RELEASES_FEED = `${PIBOLT_RELEASES_URL}.atom`;
 export const PIBOLT_LATEST_RELEASE_API = "https://api.github.com/repos/opensec-git/Pi-Bolt/releases/latest";
 /** The releases, newest first, pre-releases among them (drafts are not shown to anyone without write access). */
 export const PIBOLT_RELEASES_API = "https://api.github.com/repos/opensec-git/Pi-Bolt/releases?per_page=30";
@@ -124,16 +148,134 @@ export function piBoltVersionOfTag(tag: unknown): string | undefined {
 	return match ? match[1] : undefined;
 }
 
+export type PiBoltPackageManagerId = "homebrew" | "scoop" | "mise";
+export type PiBoltInstallMethod = "npm" | PiBoltPackageManagerId | "installer";
+
+/** The real path of `path` (through links, and on Windows junctions such as Scoop's `current`), or `path` if it is not there. */
+function realPathOf(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
+}
+
+/**
+ * `path` relative to `folder` with forward slashes, if it is inside it (or inside its real path), else undefined. Letter case
+ * does not count on Windows.
+ */
+function pathInside(path: string, folder: string): string | undefined {
+	const normalize = (p: string) => {
+		const slashes = p.replace(/\\/g, "/").replace(/\/+$/, "");
+		return process.platform === "win32" ? slashes.toLowerCase() : slashes;
+	};
+	const inner = normalize(path);
+	for (const outer of [folder, realPathOf(folder)].map(normalize)) {
+		if (inner.startsWith(`${outer}/`)) return path.replace(/\\/g, "/").slice(outer.length + 1);
+	}
+	return undefined;
+}
+
+/**
+ * Whether `path` is in Scoop's folder for Pi-Bolt, <root>\apps\pi-bolt\<version> (with `current` linked to the version in use):
+ * <root> is ~\scoop or $SCOOP, and for a global install %ProgramData%\scoop or $SCOOP_GLOBAL.
+ */
+function isScoopPath(path: string): boolean {
+	if (/[\\/]scoop[\\/]apps[\\/]pi-bolt[\\/]/i.test(path)) return true;
+	return [process.env.SCOOP, process.env.SCOOP_GLOBAL].some(
+		(root) => !!root && pathInside(path, join(root, "apps", "pi-bolt")) !== undefined,
+	);
+}
+
+/**
+ * The tool a Pi-Bolt that mise installed goes by, from the folder mise put it in, <data>/installs/<folder>/<version>: <data> is
+ * ~/.local/share/mise (%LOCALAPPDATA%\mise on Windows) or $MISE_DATA_DIR, and <folder> is `pi-bolt` for the registry's
+ * shorthand or `github-opensec-git-pi-bolt` for `github:opensec-git/Pi-Bolt`. Undefined if mise did not install it.
+ */
+export function piBoltMiseTool(path: string = realPathOf(process.execPath)): string | undefined {
+	let folder = /[\\/]mise[\\/]installs[\\/]([^\\/]+)[\\/]/.exec(path)?.[1];
+	const dataDir = process.env.MISE_DATA_DIR;
+	if (folder === undefined && dataDir) folder = pathInside(path, join(dataDir, "installs"))?.split("/")[0];
+	if (!folder || !/pi-bolt/i.test(folder)) return undefined;
+	return folder.startsWith("github-") ? "github:opensec-git/Pi-Bolt" : "pi-bolt";
+}
+
 /**
  * How this Pi-Bolt was installed: with the npm package (whose launcher keeps the executable under $PIBOLT_HOME/npm/<version>;
- * on Windows, whose install script puts it in the package's own bin folder, where npm's shims start it directly), or with the
- * installer (anything else).
+ * on Windows, whose install script puts it in the package's own bin folder, where npm's shims start it directly), with
+ * Homebrew (the executable is in its Cellar, <prefix>/Cellar/pi-bolt/<version>/libexec, wherever a link to it is), with Scoop
+ * (in <root>\apps\pi-bolt, started by Scoop's shim), with mise (in <data>/installs/<tool>), or with the installer (anything
+ * else).
  */
-export function piBoltInstallMethod(): "npm" | "installer" {
+export function piBoltInstallMethod(): PiBoltInstallMethod {
 	if (process.env.PIBOLT_NPM === "1") return "npm";
 	const execPath = process.execPath;
 	if (/[\\/]npm[\\/]\d+\.\d+\.\d+[\\/]pi-bolt-(linux|darwin|win32)-/.test(execPath)) return "npm";
-	return /[\\/]node_modules[\\/]pi-bolt[\\/]bin[\\/]pi-bolt\.exe$/i.test(execPath) ? "npm" : "installer";
+	if (/[\\/]node_modules[\\/]pi-bolt[\\/]bin[\\/]pi-bolt\.exe$/i.test(execPath)) return "npm";
+	const realPath = realPathOf(execPath);
+	if (/[\\/]Cellar[\\/]pi-bolt[\\/]/.test(realPath)) return "homebrew";
+	if (isScoopPath(realPath)) return "scoop";
+	if (piBoltMiseTool(realPath)) return "mise";
+	return "installer";
+}
+
+/** A package manager that installed this Pi-Bolt. It owns the folder: Pi-Bolt neither updates nor changes it itself. */
+export interface PiBoltPackageManager {
+	/** Its name in messages: "Homebrew". */
+	name: string;
+	/** Its command: "brew". */
+	command: string;
+	/** What it installed Pi-Bolt from: "the opensec-git/tap/pi-bolt formula". */
+	source: string;
+	update: string;
+	uninstall: string;
+	/** The command that switches to another version; undefined for Homebrew, whose formula has the latest release only. */
+	switchVersion?: string;
+}
+
+/** The package manager that installed this Pi-Bolt (or one installed as `method`); undefined for npm and the installer. */
+export function piBoltPackageManager(
+	method: PiBoltInstallMethod = piBoltInstallMethod(),
+): PiBoltPackageManager | undefined {
+	switch (method) {
+		case "homebrew":
+			return {
+				name: "Homebrew",
+				command: "brew",
+				source: "the opensec-git/tap/pi-bolt formula",
+				update: "brew upgrade pi-bolt",
+				uninstall: "brew uninstall pi-bolt",
+			};
+		case "scoop":
+			// (Scoop keeps the versions it updated from, until `scoop cleanup`: reset switches to one.)
+			return {
+				name: "Scoop",
+				command: "scoop",
+				source: "the opensec-git/pi-bolt manifest",
+				update: "scoop update pi-bolt",
+				uninstall: "scoop uninstall pi-bolt",
+				switchVersion: "scoop reset pi-bolt@<version>",
+			};
+		case "mise": {
+			// (--bump: a version pinned in mise's config, as `mise use tool@1.0.0` writes it, is otherwise kept.)
+			const tool = piBoltMiseTool() ?? "pi-bolt";
+			return {
+				name: "mise",
+				command: "mise",
+				source: tool,
+				update: `mise upgrade --bump ${tool}`,
+				uninstall: `mise unuse -g ${tool}`,
+				switchVersion: `mise use -g ${tool}@<version>`,
+			};
+		}
+		default:
+			return undefined;
+	}
+}
+
+/** The command that updates this Pi-Bolt: its package manager's (`brew upgrade pi-bolt`), else `pi-bolt update`. */
+export function piBoltUpdateCommand(method: PiBoltInstallMethod = piBoltInstallMethod()): string {
+	return piBoltPackageManager(method)?.update ?? "pi-bolt update";
 }
 
 /**
@@ -146,15 +288,93 @@ export function piBoltInstallDir(): string | undefined {
 	return /^pi-bolt-(linux|darwin|win32)-/i.test(basename(variantDir)) ? dirname(variantDir) : undefined;
 }
 
+/** A `pi-bolt` on PATH, and where it leads. */
+export interface PiBoltPathEntry {
+	path: string;
+	real: string;
+}
+
+/** Every `pi-bolt` on PATH, in PATH's order, with where each leads. */
+export function piBoltOnPath(env: NodeJS.ProcessEnv = process.env): PiBoltPathEntry[] {
+	const names = process.platform === "win32" ? ["pi-bolt.exe", "pi-bolt.cmd", "pi-bolt.ps1", "pi-bolt"] : ["pi-bolt"];
+	const seen = new Set<string>();
+	const entries: PiBoltPathEntry[] = [];
+	for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
+		if (!dir) continue;
+		for (const name of names) {
+			const path = join(dir, name);
+			try {
+				if (!statSync(path).isFile()) continue;
+			} catch {
+				continue;
+			}
+			const real = npmShimTarget(path) ?? realPathOf(path);
+			if (seen.has(real)) continue;
+			seen.add(real);
+			entries.push({ path, real });
+		}
+	}
+	return entries;
+}
+
+/**
+ * What a shim npm made on Windows starts: pi-bolt.cmd, pi-bolt.ps1 and pi-bolt (for Git Bash) in npm's global folder are
+ * scripts that run node_modules\pi-bolt\bin\pi-bolt.exe beside them, which no link leads to.
+ */
+function npmShimTarget(path: string): string | undefined {
+	if (process.platform !== "win32" || /\.exe$/i.test(path)) return undefined;
+	const target = join(dirname(path), "node_modules", "pi-bolt", "bin", "pi-bolt.exe");
+	return existsSync(target) ? realPathOf(target) : undefined;
+}
+
+/**
+ * The build folder a `pi-bolt` command starts, from where the command leads (`real`): the folder of that executable, or for the
+ * start command install.sh writes on Linux x86-64 (<install>/pi-bolt-linux-x64.start, which starts that build's pi-start or
+ * pi), that build's folder.
+ */
+export function piBoltCommandFolder(real: string): string {
+	return /[\\/]pi-bolt-linux-[a-z0-9-]+\.start$/.test(real) ? real.slice(0, -".start".length) : dirname(real);
+}
+
+/**
+ * Whether the installer put the installation in `installDir` where it is: its own folder (~/.pi-bolt, or PIBOLT_INSTALL), or
+ * a `pi-bolt` on PATH that leads to the build's folder `folder`. Anything else is an archive unpacked by hand.
+ */
+export function piBoltInstalledByInstaller(installDir: string, folder: string): boolean {
+	const defaults = [join(homedir(), ".pi-bolt"), process.env.PIBOLT_INSTALL].filter((dir): dir is string => !!dir);
+	if (defaults.some((dir) => realPathOf(dir) === realPathOf(installDir))) return true;
+	return piBoltOnPath().some((entry) => piBoltCommandFolder(entry.real) === folder);
+}
+
+/**
+ * The installers' variables an update passes on from the user's environment: which releases updates take, where the npm
+ * registry is (what comes from it is checked against the signed checksums), how many connections, where `pi-bolt` is linked,
+ * the extensions, and Termux's LD_PRELOAD, which Pi-Bolt gives back to the programs it starts.
+ */
+const PIBOLT_UPDATE_PASSED_ON = new Set([
+	"PIBOLT_CHANNEL",
+	"PIBOLT_NPM_REGISTRY",
+	"PIBOLT_CONNECTIONS",
+	"PIBOLT_BIN_DIR",
+	"PIBOLT_EXTENSIONS",
+	"PIBOLT_TERMUX_LD_PRELOAD",
+]);
+
 /**
  * The environment that makes the installer replace this installation with release `version`, keeping its variant and place.
- * The version is the one the update was decided on (not "latest" again), and what in the user's environment would change
- * where the release comes from (a mirror, which may be unsigned; the npm launcher's mode; the source) is left out. PATH is
- * left as the user set it: the installer would otherwise add this folder without asking (and take other variants off).
+ * The version is the one the update was decided on (not "latest" again). Of the installers' own variables (PIBOLT_*), only
+ * those above are passed on: none that changes where the release comes from (a mirror, the source), whether its signature is
+ * checked (PIBOLT_UNVERIFIED, PIBOLT_ALLOW_UNSIGNED), or what the installer does (the npm launcher's mode, functions only), and
+ * none an installer may read in the future. PATH is left as the user set it: the installer would otherwise add this folder
+ * without asking (and take other variants off).
  */
 export function piBoltUpdateEnvironment(version: string): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = {
-		...process.env,
+	const env: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (!/^PIBOLT_/i.test(name) || PIBOLT_UPDATE_PASSED_ON.has(name)) env[name] = value;
+	}
+	return {
+		...env,
 		PIBOLT_YES: "1",
 		PIBOLT_NO_START: "1",
 		PIBOLT_NO_PATH: "1",
@@ -162,32 +382,31 @@ export function piBoltUpdateEnvironment(version: string): NodeJS.ProcessEnv {
 		PIBOLT_VERSION: `bolt-v${version}`,
 		PIBOLT_INSTALL: piBoltInstallDir() ?? process.env.PIBOLT_INSTALL ?? join(homedir(), ".pi-bolt"),
 	};
-	// (And what would make the installer only define its functions, install nothing, and exit 0.)
-	for (const name of [
-		"PIBOLT_DOWNLOAD_BASE",
-		"PIBOLT_LAUNCHER",
-		"PIBOLT_SOURCE",
-		"PIBOLT_ALLOW_UNSIGNED",
-		"PIBOLT_INSTALLER_NO_MAIN",
-	]) {
-		delete env[name];
-	}
-	return env;
 }
 
-/** The JIT build for the CPU of `variant`: x64-jit for x64 and x64-baseline, arm64-jit for arm64. */
+/** The JIT build for the CPU of `variant`: x64-jit for x64 and x64-baseline, x64-musl-jit for the musl builds, arm64-jit for arm64. */
 export function piBoltJitVariant(variant: string = PIBOLT?.variant ?? "x64"): string {
 	if (variant.endsWith("-jit")) return variant;
+	if (variant.startsWith("x64-musl")) return "x64-musl-jit";
 	return variant.startsWith("arm64") ? "arm64-jit" : "x64-jit";
+}
+
+/**
+ * The platform as release files name it: linux-x64, darwin-arm64, and linux-x64-musl for a build for musl (Alpine), whose
+ * variants are x64-musl, x64-musl-baseline and x64-musl-jit.
+ */
+export function piBoltReleasePlatform(variant: string = PIBOLT?.variant ?? "x64"): string {
+	return `${process.platform}-${process.arch}${variant.startsWith("x64-musl") ? "-musl" : ""}`;
 }
 
 /**
  * The command that installs the JIT build in place of this one, as it was installed: the installer with PIBOLT_VARIANT (which
  * keeps the default build's folder, and links `pi-bolt` to the new one), or for npm, PIBOLT_VARIANT where the package reads it
- * (every run on macOS and Linux; when it is installed on Windows).
+ * (every run on macOS and Linux; when it is installed on Windows). One a package manager installed is uninstalled for the
+ * installer's.
  */
 export function piBoltJitSwitchCommand(
-	method: "npm" | "installer" = piBoltInstallMethod(),
+	method: PiBoltInstallMethod = piBoltInstallMethod(),
 	platform: NodeJS.Platform = process.platform,
 	variant: string = piBoltJitVariant(),
 ): string {
@@ -196,9 +415,15 @@ export function piBoltJitSwitchCommand(
 			? `$env:PIBOLT_VARIANT = "${variant}"; npm install -g --allow-scripts=pi-bolt pi-bolt`
 			: `export PIBOLT_VARIANT=${variant} (in your shell profile)`;
 	}
-	return platform === "win32"
-		? `$env:PIBOLT_VARIANT = "${variant}"; irm https://pi-bolt.opensec.in/install.ps1 | iex`
-		: `curl -fsSL https://pi-bolt.opensec.in/install.sh | PIBOLT_VARIANT=${variant} sh`;
+	// (Homebrew, Scoop and mise install the default build only: the JIT build comes from the installer, in place of theirs.
+	// Windows PowerShell 5.1 has no &&.)
+	const manager = piBoltPackageManager(method);
+	if (platform === "win32") {
+		const installer = `$env:PIBOLT_VARIANT = "${variant}"; irm https://pi-bolt.opensec.in/install.ps1 | iex`;
+		return manager ? `${manager.uninstall}; ${installer}` : installer;
+	}
+	const installer = `curl -fsSL https://pi-bolt.opensec.in/install.sh | PIBOLT_VARIANT=${variant} sh`;
+	return manager ? `${manager.uninstall} && ${installer}` : installer;
 }
 
 /** The executable the installer puts in `installDir` for this variant (on macOS, the launcher that starts pi-bin). */

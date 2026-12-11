@@ -2,7 +2,6 @@
  * TUI component for managing package resources (enable/disable)
  */
 
-import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import {
 	type Component,
@@ -19,9 +18,9 @@ import { CONFIG_DIR_NAME } from "../../../config.ts";
 import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../core/package-manager.ts";
 import { getPackageIdentity } from "../../../core/package-source.ts";
 import type { PackageSource, SettingsManager } from "../../../core/settings-manager.ts";
-import { BUILTIN_PATH_PREFIX } from "../../../core/source-info.ts";
+import { BUILTIN_PATH_PREFIX, getResourcePathKey } from "../../../core/source-info.ts";
 import { PIBOLT } from "../../../pi-bolt.ts";
-import { canonicalizePath, isLocalPath, resolvePath } from "../../../utils/paths.ts";
+import { isLocalPath, resolvePath, shortenHomePath } from "../../../utils/paths.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
@@ -67,19 +66,7 @@ interface ResourceGroup {
 }
 
 function formatBaseDir(baseDir: string): string {
-	const homeDir = homedir();
-	let displayPath: string;
-
-	if (baseDir === homeDir) {
-		displayPath = "~";
-	} else if (baseDir.startsWith(homeDir)) {
-		// Replace home prefix with ~, normalize separators for display
-		const rest = baseDir.slice(homeDir.length);
-		displayPath = `~${rest.replace(/\\/g, "/")}`;
-	} else {
-		displayPath = baseDir.replace(/\\/g, "/");
-	}
-
+	const displayPath = shortenHomePath(baseDir).replace(/\\/g, "/");
 	return displayPath.endsWith("/") ? displayPath : `${displayPath}/`;
 }
 
@@ -213,7 +200,7 @@ class ConfigSelectorHeader implements Component {
 		const switchHint = this.projectModeAvailable ? keyHint("tui.input.tab", "switch mode") + sep : "";
 		const actionHint =
 			this.writeScope === "project" ? rawKeyHint("space", "cycle inherit/+/-") : rawKeyHint("space", "toggle");
-		const hint = switchHint + actionHint + sep + rawKeyHint("esc", "close");
+		const hint = switchHint + actionHint + sep + keyHint("tui.select.cancel", "close");
 		const spacing = Math.max(1, width - visibleWidth(title) - visibleWidth(hint));
 		const scopeHint =
 			this.writeScope === "project"
@@ -516,9 +503,11 @@ class ResourceList implements Component, Focusable {
 			return;
 		}
 
-		// Pass to search input
+		// Pass to search input. Cursor keys leave the query as it is and must not move the selection.
+		const previousQuery = this.searchInput.getValue();
 		this.searchInput.handleInput(data);
-		this.filterItems(this.searchInput.getValue());
+		const query = this.searchInput.getValue();
+		if (query !== previousQuery) this.filterItems(query);
 	}
 
 	private toggleResource(item: ResourceItem): boolean | undefined {
@@ -885,7 +874,7 @@ class ResourceList implements Component, Focusable {
 	}
 
 	private getResourceItemKey(item: ResourceItem): string {
-		return `${item.resourceType}:${canonicalizePath(item.path)}`;
+		return `${item.resourceType}:${getResourcePathKey(item.path)}`;
 	}
 
 	private getItemScope(item: ResourceItem): SettingsScope {

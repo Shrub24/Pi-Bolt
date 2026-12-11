@@ -32,9 +32,16 @@ describe("issue #7829 invalid settings warning", () => {
 				ui: { requestRender: vi.fn() },
 				version: "test",
 				showWarning: (InteractiveMode.prototype as unknown as { showWarning(message: string): void }).showWarning,
+				showRuntimeDiagnostics: (
+					InteractiveMode.prototype as unknown as {
+						showRuntimeDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void;
+					}
+				).showRuntimeDiagnostics,
 				session: harness.session,
+				keybindings: { getLoadError: () => undefined },
 				checkForPackageUpdates: vi.fn().mockResolvedValue([]),
 				checkTmuxKeyboardSetup: vi.fn().mockResolvedValue(undefined),
+				startPiBoltAutoUpdate: vi.fn(() => false),
 				maybeWarnAboutAnthropicSubscriptionAuth: vi.fn(),
 				getUserInput: vi.fn(() => new Promise<string>(() => {})),
 			};

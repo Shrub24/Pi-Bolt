@@ -3,6 +3,7 @@ import { homedir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
+import { SETTINGS_DEFAULTS } from "../src/core/settings-defaults.ts";
 import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
 
 describe("SettingsManager", () => {
@@ -173,6 +174,67 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("notices", () => {
+		it("fills in defaults for unset notices", () => {
+			const manager = SettingsManager.inMemory({ notices: { cacheMisses: true } });
+
+			expect(manager.getNotices()).toEqual({ ...SETTINGS_DEFAULTS.notices, cacheMisses: true });
+		});
+
+		it("migrates showCacheMissNotices to every notice and drops it on save", async () => {
+			const settingsPath = join(agentDir, "settings.json");
+			writeFileSync(settingsPath, JSON.stringify({ showCacheMissNotices: false }));
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getNotices()).toEqual({
+				cacheMisses: false,
+				cacheWarming: false,
+				compactionCosts: false,
+				reasoningDrops: false,
+			});
+
+			manager.setNotice("reasoningDrops", true);
+			await manager.flush();
+
+			expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual({
+				notices: { cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: true },
+			});
+		});
+
+		it("writes only the toggled notice to global settings", async () => {
+			const settingsPath = join(agentDir, "settings.json");
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ notices: { cacheMisses: false } }));
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setNotice("cacheWarming", false);
+			await manager.flush();
+
+			// Neither the project value nor the defaults of the other notices end up in global settings.
+			expect(JSON.parse(readFileSync(settingsPath, "utf-8"))).toEqual({ notices: { cacheWarming: false } });
+			expect(manager.getNotices()).toEqual({
+				...SETTINGS_DEFAULTS.notices,
+				cacheMisses: false,
+				cacheWarming: false,
+			});
+		});
+
+		it("keeps notices already set over the legacy setting", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ showCacheMissNotices: true, notices: { cacheWarming: false } }),
+			);
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			expect(manager.getNotices()).toEqual({
+				cacheMisses: true,
+				cacheWarming: false,
+				compactionCosts: true,
+				reasoningDrops: true,
+			});
+		});
+	});
+
 	describe("reload", () => {
 		it("should reload global settings from disk", async () => {
 			const settingsPath = join(agentDir, "settings.json");
@@ -231,6 +293,19 @@ describe("SettingsManager", () => {
 
 			const savedSettings = JSON.parse(readFileSync(settingsPath, "utf-8"));
 			expect(savedSettings.theme).toBe("solarized-light/tokyo-night");
+		});
+	});
+
+	describe("shaded code blocks", () => {
+		it("is off by default and persists when turned on", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getShadedCodeBlocks()).toBe(false);
+
+			manager.setShadedCodeBlocks(true);
+			await manager.flush();
+
+			expect(manager.getShadedCodeBlocks()).toBe(true);
+			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).shadedCodeBlocks).toBe(true);
 		});
 	});
 
@@ -408,10 +483,29 @@ describe("SettingsManager", () => {
 
 			expect(() => manager.getHttpIdleTimeoutMs()).toThrow("Invalid httpIdleTimeoutMs setting");
 		});
+
+		it("disables the timeout above the longest delay a timer holds", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ httpIdleTimeoutMs: 2 ** 31 - 1 }));
+			expect(SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toBe(2 ** 31 - 1);
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ httpIdleTimeoutMs: 3_000_000_000 }));
+			expect(SettingsManager.create(projectDir, agentDir).getHttpIdleTimeoutMs()).toBe(0);
+		});
+	});
+
+	describe("websocketConnectTimeoutMs", () => {
+		it("disables the timeout above the longest delay a timer holds", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ websocketConnectTimeoutMs: 2 ** 31 - 1 }));
+			expect(SettingsManager.create(projectDir, agentDir).getWebSocketConnectTimeoutMs()).toBe(2 ** 31 - 1);
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ websocketConnectTimeoutMs: 3_000_000_000 }));
+			expect(SettingsManager.create(projectDir, agentDir).getWebSocketConnectTimeoutMs()).toBe(0);
+		});
 	});
 
 	describe("cacheWarming", () => {
-		it("defaults to streaming and ignores project settings", () => {
+		// Pi-Bolt keeps "streaming" as the default: "idle" re-sends the last request while the user is away, which spends
+		// their tokens without being asked, so it is opt-in (global settings only).
+		it("defaults to streaming, takes idle only from global settings, and ignores project settings", () => {
+			expect(SETTINGS_DEFAULTS.cacheWarming).toBe("streaming");
 			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("streaming");
 
 			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ cacheWarming: "idle" }));

@@ -13,22 +13,35 @@
 #   PIBOLT_CHANNEL   stable (the latest release; the default) or beta (the newest release, pre-releases included), for this
 #                    installation and its updates (`pi-bolt update --channel` changes it)
 #   PIBOLT_VARIANT   on Linux x86-64, x64, x64-baseline or x64-jit (default: x64 on CPUs with AVX2, x64-baseline otherwise);
+#                    with musl (Alpine), x64-musl, x64-musl-baseline or x64-musl-jit (the same default);
 #                    on Linux ARM64 and in Termux, arm64 or arm64-jit (default arm64); on macOS arm64 or arm64-jit (Apple
-#                    silicon; default arm64)
+#                    silicon; default arm64). "jit" selects the JIT build for the current platform.
 #   PIBOLT_INSTALL   where to install (default: ~/.pi-bolt)
 #   PIBOLT_BIN_DIR   where to link the `pi-bolt` command (default: ~/.local/bin; in Termux $PREFIX/bin)
+#   PIBOLT_NO_PATH=1  install without changing the pi-bolt command on PATH
 #   PIBOLT_YES=1     do not ask: take the default action and do not offer to start Pi-Bolt
 #   PIBOLT_LAUNCHER=1  used by the npm package's first run: download only, no menu, link or prompts
 #   PIBOLT_CONNECTIONS  connections to download over at once (default: 4; 1 for a single connection)
 #   PIBOLT_SOURCE    where to download the executable from: auto (npm, then GitHub; the default), npm or github
 #   PIBOLT_NPM_REGISTRY  the npm registry or mirror to use (default: https://registry.npmjs.org)
+#   PIBOLT_UNVERIFIED  the SHA-256 of a release's SHA256SUMS (the installer shows it), to install that download without a
+#                    check of its signature: where nothing here can check it (no OpenSSL 3, OpenSSH 8.1 or Pi-Bolt installed
+#                    before), or for a release from before 0.6.0, which has none. It matches those checksums only, so a value
+#                    left in the environment does nothing for another download; the npm package's first run ignores it. The
+#                    checksum is still checked, and a signature that does not verify always stops the install.
+#   PIBOLT_DOWNLOAD_BASE  a mirror of a release to download everything from (its signatures too); needs PIBOLT_VERSION when
+#                    which release is the latest cannot be found out
 #   PIBOLT_EXTENSIONS  yes or no: whether to install OpenSec's optional extensions (opensec-pi-subagents, opensec-pi-todo, opensec-pi-fff)
 #                    without asking. Without it the installer asks when it can; a run that cannot ask, or PIBOLT_YES=1,
 #                    installs none. They are installed at the versions the release pins (its extensions.txt, covered by the
 #                    signed checksums), and only if the registry's tarball has the pinned integrity.
+#   PIBOLT_PASEO     yes or no: whether to add Pi-Bolt as a Paseo provider, where Paseo is installed (its home folder or the
+#                    paseo command). Without it, asks when Paseo is detected and a terminal is available; unattended installs
+#                    skip it. Uses ${PASEO_HOME:-$HOME/.paseo}/config.json,
+#                    preserves existing providers, and does not reload or restart Paseo. The npm launcher skips this step.
 
 # The public key that releases are signed with (keys/release.pub in the repository; scripts/sign-release.sh), from 0.6.0. A
-# release from before has no signature, which is said.
+# release from before has no signature: it is installed only with PIBOLT_UNVERIFIED.
 RELEASE_KEY="-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAoLboJqtKaoISPqffk03vHZr+1sRBG3uIRIWeKOew+aY=
 -----END PUBLIC KEY-----"
@@ -45,11 +58,27 @@ main() {
 	if [ "$(uname -s)" = Darwin ]; then PLATFORM=darwin; else PLATFORM=linux; fi
 	VERSION="${PIBOLT_VERSION:-latest}"
 	INSTALL="${PIBOLT_INSTALL:-$HOME/.pi-bolt}"
+	case "$INSTALL" in /*) ;; *) INSTALL="$PWD/$INSTALL" ;; esac
 	TERMUX=""
 	if is_termux; then TERMUX=1; fi
+	# "-musl" on a musl-based Linux such as Alpine: its builds are named so (pi-bolt-linux-x64-musl). Not in Termux, which runs
+	# the glibc builds with Termux's glibc.
+	MUSL=""
+	if [ "$PLATFORM" = linux ] && [ -z "$TERMUX" ] && is_musl; then MUSL=-musl; fi
 	if [ -n "$TERMUX" ]; then BIN_DIR="${PIBOLT_BIN_DIR:-$PREFIX/bin}"; else BIN_DIR="${PIBOLT_BIN_DIR:-$HOME/.local/bin}"; fi
+	# (As PATH names it: absolute, so that the line given for the shell's configuration is no folder relative to wherever a
+	# command runs, and without a trailing slash, so that the pi-bolt PATH finds there is taken for this one.)
+	case "$BIN_DIR" in /*) ;; *) BIN_DIR="$PWD/$BIN_DIR" ;; esac
+	while [ "$BIN_DIR" != / ] && [ "${BIN_DIR%/}" != "$BIN_DIR" ]; do BIN_DIR=${BIN_DIR%/}; done
 	LAUNCHER="${PIBOLT_LAUNCHER:-0}"
 	setup_style
+	# (The npm package's first run is not asked for by the user: nothing is installed there without a signature check.)
+	[ "$LAUNCHER" != 1 ] || unset PIBOLT_UNVERIFIED
+	case "$VERSION" in
+	latest) ;;
+	bolt-v[0-9]*.[0-9]*.[0-9]*) case "${VERSION#bolt-v}" in *[!0-9.]*) fail "PIBOLT_VERSION must be a release tag such as bolt-v1.0.3" ;; esac ;;
+	*) fail "PIBOLT_VERSION must be a release tag such as bolt-v1.0.3" ;;
+	esac
 	case "${PIBOLT_CHANNEL:-}" in
 	"" | stable) ;;
 	beta)
@@ -83,18 +112,33 @@ main() {
 	SHOWN_VERSION=$(cat "$version_file")
 	rm -f "$version_file"
 	[ -n "$SHOWN_VERSION" ] || SHOWN_VERSION="$VERSION"
+	# A mirror's checksums are taken for the release asked for only: without knowing which one that is, an older release (signed
+	# all the same) could be served as the latest.
+	if [ -n "${PIBOLT_DOWNLOAD_BASE:-}" ]; then
+		case "$SHOWN_VERSION" in
+		[0-9]*.[0-9]*.[0-9]*) ;;
+		*) fail "which release is the latest could not be found out ($REPO/releases/latest), and a mirror (PIBOLT_DOWNLOAD_BASE) is taken for the release asked for only: set PIBOLT_VERSION to the release it serves, such as bolt-v1.0.3" ;;
+		esac
+	fi
 
 	VARIANT="${PIBOLT_VARIANT:-}"
-	if [ -z "$VARIANT" ]; then
+	if [ "$VARIANT" = jit ]; then
+		if [ "$PLATFORM" = darwin ] || is_arm64; then VARIANT=arm64-jit; else VARIANT=x64$MUSL-jit; fi
+	elif [ -z "$VARIANT" ]; then
 		if [ "$PLATFORM" = darwin ] || is_arm64; then VARIANT=arm64
-		elif grep -qw avx2 /proc/cpuinfo 2>/dev/null; then VARIANT=x64; else VARIANT=x64-baseline; fi
+		elif grep -qw avx2 /proc/cpuinfo 2>/dev/null; then VARIANT=x64$MUSL; else VARIANT=x64$MUSL-baseline; fi
 	fi
 	case "$PLATFORM-$VARIANT" in
 	darwin-arm64 | darwin-arm64-jit) ;;
 	darwin-*) fail "PIBOLT_VARIANT must be arm64 or arm64-jit on macOS" ;;
-	linux-arm64 | linux-arm64-jit) is_arm64 || fail "PIBOLT_VARIANT must be x64, x64-baseline or x64-jit on x86-64" ;;
-	linux-x64 | linux-x64-baseline | linux-x64-jit) ! is_arm64 || fail "PIBOLT_VARIANT must be arm64 or arm64-jit on ARM64" ;;
-	*) if is_arm64; then fail "PIBOLT_VARIANT must be arm64 or arm64-jit on ARM64"; else fail "PIBOLT_VARIANT must be x64, x64-baseline or x64-jit"; fi ;;
+	linux-arm64 | linux-arm64-jit) is_arm64 || fail "PIBOLT_VARIANT must be x64$MUSL, x64$MUSL-baseline or x64$MUSL-jit on x86-64" ;;
+	# (A musl build needs musl's loader, a glibc build glibc's: neither runs on the other.)
+	linux-x64 | linux-x64-baseline | linux-x64-jit | linux-x64-musl | linux-x64-musl-baseline | linux-x64-musl-jit)
+		! is_arm64 || fail "PIBOLT_VARIANT must be arm64 or arm64-jit on ARM64"
+		case "$VARIANT" in x64-musl*) [ -n "$MUSL" ] || fail "PIBOLT_VARIANT $VARIANT is for musl systems such as Alpine: this one has glibc (x64, x64-baseline or x64-jit)" ;;
+		*) [ -z "$MUSL" ] || fail "PIBOLT_VARIANT must be x64-musl, x64-musl-baseline or x64-musl-jit on a musl system such as this one" ;;
+		esac ;;
+	*) if is_arm64; then fail "PIBOLT_VARIANT must be arm64 or arm64-jit on ARM64"; else fail "PIBOLT_VARIANT must be x64$MUSL, x64$MUSL-baseline or x64$MUSL-jit"; fi ;;
 	esac
 	[ -z "$TERMUX" ] || setup_termux
 	case "${PIBOLT_SOURCE:-auto}" in
@@ -102,6 +146,12 @@ main() {
 	*) fail "PIBOLT_SOURCE must be auto, npm or github" ;;
 	esac
 	NAME="pi-bolt-$PLATFORM-$VARIANT"
+	build_entry="$NAME/$(command_of_build)"
+	build_command="$INSTALL/$build_entry"
+	installed_command="$BIN_DIR/pi-bolt"
+	if [ "${PIBOLT_NO_PATH:-0}" = 1 ]; then
+		case "$VARIANT" in *-jit) installed_command="$INSTALL/pi-bolt-jit" ;; *) installed_command="$build_command" ;; esac
+	fi
 	if [ "$VERSION" = latest ]; then BASE="$REPO/releases/latest/download"; else BASE="$REPO/releases/download/$VERSION"; fi
 	BASE="${PIBOLT_DOWNLOAD_BASE:-$BASE}"
 
@@ -112,6 +162,8 @@ main() {
 
 	EXISTING=""
 	if [ -x "$INSTALL/$NAME/pi" ]; then EXISTING="$INSTALL/$NAME"; fi
+	COMPILED_BEFORE=""
+	if [ -n "$EXISTING" ] && has_compiled_extensions "$EXISTING"; then COMPILED_BEFORE=1; fi
 	choose_action
 	case "$ACTION" in
 	none) exit 0 ;;
@@ -123,27 +175,66 @@ main() {
 	esac
 
 	install_release
+	# PATH must keep working if compile or rollback swaps in a package without pi-start.
+	if [ "$PLATFORM-$VARIANT" = linux-x64 ] && [ -z "$TERMUX" ] && { [ -x "$INSTALL/$NAME/pi-start" ] || [ -f "$INSTALL/$NAME.start" ]; }; then
+		write_linux_start_command
+		build_command="$INSTALL/$NAME.start"
+		if [ "${PIBOLT_NO_PATH:-0}" = 1 ]; then installed_command="$build_command"; fi
+	fi
 	# The channel this installation's updates take (Pi-Bolt reads <install>/channel; stable, the default, is no file).
 	case "${PIBOLT_CHANNEL:-}" in
 	beta) printf 'beta\n' >"$INSTALL/channel" ;;
 	stable) rm -f "$INSTALL/channel" ;;
 	esac
-	mkdir -p "$BIN_DIR"
-	ln -sfn "$INSTALL/$NAME/$(command_of_build)" "$BIN_DIR/pi-bolt"
+	if [ "${PIBOLT_NO_PATH:-0}" != 1 ]; then
+		mkdir -p "$BIN_DIR"
+		ln -sfn "$build_command" "$BIN_DIR/pi-bolt"
+	fi
+	if [ "$installed_command" = "$INSTALL/pi-bolt-jit" ] && [ "$(readlink "$installed_command" 2>/dev/null || true)" != "$build_entry" ]; then
+		if [ -e "$installed_command" ] || [ -L "$installed_command" ]; then
+			printf '%s already exists. Use the JIT executable directly.\n' "$installed_command" >&2
+			installed_command="$build_command"
+		else
+			ln -s "$build_entry" "$installed_command"
+		fi
+	fi
 	# Pi-Bolt keeps the packages only it runs (OpenSec's extensions) out of Pi's list, which it does as it starts: once now, so
 	# that Pi, if it is started before Pi-Bolt, does not find them (an earlier installer put them there).
 	(cd "$INSTALL" && "$INSTALL/$NAME/pi" list >/dev/null 2>&1) || true
+	# A remote control service that runs (an earlier version's) is restarted, so it runs this version; nothing when none runs.
+	active_link=$(readlink "$BIN_DIR/pi-bolt" 2>/dev/null || true)
+	if [ "${PIBOLT_NO_PATH:-0}" != 1 ] || [ "$active_link" = "$build_command" ] || [ "$active_link" = "$INSTALL/$build_entry" ]; then
+		(cd "$INSTALL" && "$INSTALL/$NAME/pi" service restart >/dev/null 2>&1) || true
+	fi
 	if [ "$ACTION" = reinstall ] && [ -n "${installed:-}" ] && [ "${installed:-}" != "$SHOWN_VERSION" ]; then word=updated
 	elif [ "$ACTION" = reinstall ]; then word=reinstalled
 	else word=installed; fi
 	printf '\nPi-Bolt %s was %s successfully %s(Pi %s)%s.\n' "$SHOWN_VERSION" "$word" "$dim" "$("$INSTALL/$NAME/pi" --version)" "$reset"
+	compiled_extensions_note "$COMPILED_BEFORE"
 	offer_extensions
-	if [ "$(command -v pi-bolt 2>/dev/null || true)" = "$BIN_DIR/pi-bolt" ]; then
+	offer_paseo
+	if [ "${PIBOLT_NO_PATH:-0}" = 1 ]; then
+		printf '\nRun it with: %s%s%s\n' "$bold" "$(tilde "$installed_command")" "$reset"
+	elif [ "$(command -v pi-bolt 2>/dev/null || true)" = "$BIN_DIR/pi-bolt" ]; then
 		printf '\nRun it with: %spi-bolt%s\n' "$bold" "$reset"
 	else
 		path_hint
 	fi
 	offer_start
+}
+
+# has_compiled_extensions DIR: whether the build in DIR has extensions `pi-bolt compile` compiled in (its pi-bolt.txt names them).
+has_compiled_extensions() {
+	grep -q '^Extensions compiled in' "$1/pi-bolt.txt" 2>/dev/null
+}
+
+# compiled_extensions_note COMPILED_BEFORE: after an install that replaced a build with extensions compiled in (COMPILED_BEFORE
+# is 1), says they load from their files now: this build, the release's, has none, and an install compiles nothing. Not when
+# compile.json is gone: `pi-bolt compile --off` sets it aside while it installs the release again, to have none.
+compiled_extensions_note() {
+	if [ "$1" = 1 ] && [ -f "$INSTALL/compile.json" ]; then
+		printf 'Extensions were compiled into the build this replaced: they load from their files now; run %spi-bolt compile%s to compile them into this one.\n' "$bold" "$reset"
+	fi
 }
 
 # --- Look -------------------------------------------------------------------------------------------------------------
@@ -363,9 +454,13 @@ preflight_linux() {
 			{ printf "error: Termux's glibc is needed, and there is no pkg to install it with.\n"; status=1; }
 		return 0
 	fi
-	if ldd --version 2>&1 | grep -qi musl; then
-		printf 'error: Pi-Bolt needs glibc; musl-based systems such as Alpine are not supported.\n'
-		status=1
+	if [ -n "$MUSL" ]; then
+		# The musl builds are for x86-64, and link libstdc++ and libgcc (apk add libstdc++, which brings libgcc).
+		if is_arm64; then printf 'error: on musl-based systems such as Alpine, Pi-Bolt runs on x86-64 only (this is %s).\n' "$(uname -m)"; status=1; fi
+		if [ ! -e /usr/lib/libstdc++.so.6 ] && [ ! -e /lib/libstdc++.so.6 ]; then
+			printf 'error: Pi-Bolt needs libstdc++ (on Alpine: apk add libstdc++).\n'
+			status=1
+		fi
 	fi
 	glibc=$(ldd --version 2>/dev/null | sed -n '1s/.* \([0-9][0-9]*\)\.\([0-9][0-9]*\)$/\1 \2/p')
 	if [ -n "$glibc" ] && [ "$(echo "$glibc" | awk '{ print ($1 < 2 || ($1 == 2 && $2 < 17)) }')" = 1 ]; then
@@ -385,7 +480,8 @@ preflight_linux() {
 check_sum() {
 	line=$(grep " $1\$" SHA256SUMS) && [ -n "$line" ] || return 1
 	if command -v sha256sum >/dev/null 2>&1; then
-		printf '%s\n' "$line" | sha256sum -c --quiet - >/dev/null 2>&1
+		# (Not --quiet: BusyBox's sha256sum (Alpine) has no such option. The status is all that counts.)
+		printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1
 	else
 		printf '%s\n' "$line" | shasum -a 256 -c --status - 2>/dev/null
 	fi
@@ -393,11 +489,14 @@ check_sum() {
 
 # curl that gives up on a connection after a few seconds: one of the addresses a name has can stop answering (seen with
 # GitHub's release servers), and curl then waits for the system's timeout, 75 s on macOS, before trying the next. With a
-# timeout, it tries the next address after half of it.
-net_curl() { curl --connect-timeout 8 "$@"; }
+# timeout, it tries the next address after half of it. And on a transfer that receives nothing for STALL_SECONDS: curl
+# otherwise waits for as long as the server keeps the connection open, and `pi-bolt update` (a background update too, which
+# holds its lock meanwhile) with it. (--retry tries such a transfer again.)
+STALL_SECONDS=30
+net_curl() { curl --connect-timeout 8 --speed-limit 1 --speed-time "$STALL_SECONDS" "$@"; }
 
 fetch() { # fetch FILE URL
-	if command -v curl >/dev/null 2>&1; then net_curl -fsSL --retry 2 -o "$1" "$2"; else wget -q -O "$1" "$2"; fi
+	if command -v curl >/dev/null 2>&1; then net_curl -fsSL --retry 2 -o "$1" "$2"; else wget -q -T "$STALL_SECONDS" -O "$1" "$2"; fi
 }
 
 # probe URL: prints "FINAL SIZE RANGES": where the download ends up after redirects ("-" if not known), its size in bytes (0 if
@@ -411,7 +510,7 @@ probe() {
 			$1 == "url" { u = $2 }
 			END { print (u == "" ? "-" : u), n + 0, r + 0 }'
 	else
-		wget -q --spider -S "$1" 2>&1 | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print "-", n + 0, 0 }'
+		wget -q -T "$STALL_SECONDS" --spider -S "$1" 2>&1 | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print "-", n + 0, 0 }'
 	fi
 }
 
@@ -426,7 +525,7 @@ npm_probe() {
 }
 
 # What to download, worked out in the background while the bar moves: the checksums, then the smaller .tar.xz if the release
-# has one and xz is installed (otherwise .tar.gz), where from and how big it is. The .tar.xz is also published on npm, as the
+# has one and it can be unpacked here (xz_unpacker; otherwise .tar.gz), where from and how big it is. The .tar.xz is also published on npm, as the
 # package pi-bolt-PLATFORM-VARIANT (pi-bolt-linux-x64, pi-bolt-darwin-arm64, ...) of the same version: that is tried first. Writes "SOURCE EXT FINAL SIZE RANGES" to $TMP/plan.
 plan_download() {
 	if ! fetch "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" 2>/dev/null; then
@@ -434,7 +533,7 @@ plan_download() {
 		return
 	fi
 	ext=tar.gz
-	if can_unxz && grep -q " $NAME.tar.xz\$" "$TMP/SHA256SUMS"; then ext=tar.xz; fi
+	if xz_unpacker >/dev/null && grep -q " $NAME.tar.xz\$" "$TMP/SHA256SUMS"; then ext=tar.xz; fi
 	where=""
 	if [ "$ext" = tar.xz ] && [ "${PIBOLT_SOURCE:-auto}" != github ] && [ -z "${PIBOLT_DOWNLOAD_BASE:-}" ]; then
 		case "$SHOWN_VERSION" in
@@ -442,22 +541,79 @@ plan_download() {
 		esac
 	fi
 	if [ -z "$where" ] && [ "${PIBOLT_SOURCE:-auto}" = npm ]; then
-		echo fail-npm >"$TMP/plan"
+		# (npm has the .tar.xz only: where nothing unpacks it, that is why, not npm.)
+		if [ "$ext" = tar.gz ] && grep -q " $NAME.tar.xz\$" "$TMP/SHA256SUMS"; then echo fail-npm-xz >"$TMP/plan"; else echo fail-npm >"$TMP/plan"; fi
 		return
 	fi
 	[ -n "$where" ] || where="github $(probe "$BASE/$NAME.$ext")"
 	printf '%s\n' "${where%% *} $ext ${where#* }" >"$TMP/plan.part" && mv "$TMP/plan.part" "$TMP/plan"
 }
 
-# Whether a .tar.xz can be unpacked: with xz, or with a tar that reads it itself (bsdtar with liblzma: macOS's tar).
-can_unxz() { command -v xz >/dev/null 2>&1 || tar --version 2>/dev/null | grep -q liblzma; }
+# What unpacks a .tar.xz here: "xz" (XZ Utils' xz), or "tar" (a tar that reads it itself: bsdtar with liblzma, macOS's tar);
+# false if nothing does. Not another xz: BusyBox's cannot decode the x86 filter of the x86-64 archives, and has no -T.
+xz_unpacker() {
+	if xz --version 2>/dev/null | grep -q 'XZ Utils'; then printf xz
+	elif tar --version 2>/dev/null | grep -q liblzma; then printf tar
+	else return 1; fi
+}
+
+# extract FILE: unpacks FILE (in $TMP) with the bar moving, what xz and tar say in $TMP/unpack.log (in English, for
+# write_failed; not on the terminal, where it would break the bar). False, with nothing of it left, unless it unpacked and holds
+# the build's executable. tar is started with & itself, so that $PIDS is tar and the installer's traps stop it (a function started
+# with & is a shell of its own, which a kill does not pass on to what it runs); xz, before it in the pipeline, then ends at its
+# next write. A pipeline's status is tar's only, and tar can end well on what xz wrote before it failed: xz's failure is a file,
+# written before tar can end (the pipe stays open until the shell that runs xz has written it).
+extract() {
+	rm -f "$TMP/unxz.failed"
+	: >"$TMP/unpack.log"
+	case "$1:$(xz_unpacker || true)" in
+	*.tar.xz:xz)
+		# (-T0 decodes the blocks of a release's archive in parallel: XZ Utils from 5.4; earlier ones take it and use one thread.)
+		{ LC_ALL=C xz -T0 -dc "$TMP/$1" 2>>"$TMP/unpack.log" || : >"$TMP/unxz.failed"; } |
+			LC_ALL=C tar -C "$TMP" -xf - 2>>"$TMP/unpack.log" &
+		PIDS=$!
+		;;
+	*.tar.xz:*)
+		LC_ALL=C tar -C "$TMP" -xf "$TMP/$1" 2>>"$TMP/unpack.log" &
+		PIDS=$!
+		;;
+	*)
+		LC_ALL=C tar -C "$TMP" -xzf "$TMP/$1" 2>>"$TMP/unpack.log" &
+		PIDS=$!
+		;;
+	esac
+	draw_progress "$step" 10000 "${dim}extracting$reset"
+	while [ -t 1 ] && running; do
+		step=$((step + 1))
+		draw_progress "$step" 10000 "${dim}extracting$reset"
+		sleep 0.08
+	done
+	all_succeeded && [ ! -e "$TMP/unxz.failed" ] && [ -f "$TMP/$NAME/pi" ] && return 0
+	rm -rf "${TMP:?}/$NAME"
+	return 1
+}
+
+# What xz and tar say when a write fails (a full disk, a quota, a read-only or failing disk), not a read of the archive.
+WRITE_ERRORS='no space left on device|quota exceeded|read-only file system|input/output error'
+
+# Whether the last unpack failed writing: another archive would fail the same way.
+write_failed() { grep -qiE "$WRITE_ERRORS" "$TMP/unpack.log"; }
+
+# Why the last unpack failed, as ": <line>" (nothing if it said nothing), for an error message: its first failed write, else its
+# last line. (bsdtar, macOS's tar, ends with "Error exit delayed from previous errors", which says nothing of why.)
+unpack_error() {
+	line=$(grep -iE "$WRITE_ERRORS" "$TMP/unpack.log" 2>/dev/null | head -n 1) || line=""
+	[ -n "$line" ] || line=$(tail -n 1 "$TMP/unpack.log" 2>/dev/null) || line=""
+	[ -z "$line" ] || printf ': %s' "$line"
+}
 
 # The npm package that holds this release's .tar.xz.
 npm_url() { printf '%s/%s/-/%s-%s.tgz' "$NPM_REGISTRY" "$NAME" "$NAME" "$SHOWN_VERSION"; }
 
 # start_download URL FINAL SIZE RANGES: starts fetching into $TMP/part.N in the background, the process IDs in $PIDS. A big file
 # from a server that sends parts comes in PIBOLT_CONNECTIONS parts at once (default 4): over a long distance, one connection
-# is limited by the round trip and several are faster.
+# is limited by the round trip and several are faster. (curl itself in the background, with net_curl's timeout, not the
+# function: a kill of the shell a function runs in does not reach curl.)
 start_download() {
 	PIDS=""
 	rm -f "$TMP"/part.*
@@ -469,12 +625,15 @@ start_download() {
 			from=$((n * chunk))
 			to=$((from + chunk - 1))
 			[ "$to" -lt "$3" ] || to=$(($3 - 1))
-			net_curl -fsS --retry 2 -r "$from-$to" -o "$TMP/part.$n" "$2" 2>>"$TMP/fetch.log" &
+			curl --connect-timeout 8 --speed-limit 1 --speed-time "$STALL_SECONDS" -fsS --retry 2 -r "$from-$to" -o "$TMP/part.$n" "$2" 2>>"$TMP/fetch.log" &
 			PIDS="$PIDS $!"
 			n=$((n + 1))
 		done
+	elif command -v curl >/dev/null 2>&1; then
+		curl --connect-timeout 8 --speed-limit 1 --speed-time "$STALL_SECONDS" -fsSL --retry 2 -o "$TMP/part.0" "$1" 2>>"$TMP/fetch.log" &
+		PIDS=$!
 	else
-		fetch "$TMP/part.0" "$1" 2>>"$TMP/fetch.log" &
+		wget -q -T "$STALL_SECONDS" -O "$TMP/part.0" "$1" 2>>"$TMP/fetch.log" &
 		PIDS=$!
 	fi
 }
@@ -482,6 +641,14 @@ start_download() {
 running() {
 	for pid in $PIDS; do kill -0 "$pid" 2>/dev/null && return 0; done
 	return 1
+}
+
+# Stops what runs in the background (the processes in $PIDS, the signature's download, the plan) and waits for every process
+# the installer started, so that nothing writes into the download folder as it is removed (xz before tar in a pipeline ends at
+# its next write once tar is stopped).
+stop_background() {
+	kill $PIDS $SIG_PID ${plan_pid:-} 2>/dev/null || true
+	wait 2>/dev/null || true
 }
 
 all_succeeded() { # true if every process in $PIDS succeeded
@@ -513,9 +680,26 @@ rate_and_eta() {
 
 # The checksums are signed by Pi-Bolt's release key, from 0.6.0 on. For those releases the signature is required: one that
 # cannot be downloaded, or that does not verify, stops the install, whatever the download base. It is checked with OpenSSL 3
-# (LibreSSL, macOS's own openssl, cannot check Ed25519), or else with the Pi-Bolt already installed here; with neither, the
-# checksums alone are checked, and that is said. The signature is fetched in the background while the release downloads.
-fetch_signature() { fetch "$TMP/SHA256SUMS.sig.part" "$BASE/SHA256SUMS.sig" 2>/dev/null && mv "$TMP/SHA256SUMS.sig.part" "$TMP/SHA256SUMS.sig"; }
+# (LibreSSL, macOS's own openssl, cannot check Ed25519), or else with ssh-keygen against SHA256SUMS.sshsig, the same key's
+# signature in OpenSSH's format (published for releases after 0.9.9; macOS has OpenSSH), or else with the Pi-Bolt installed
+# here before. Where none of them can, or for a release from before 0.6.0 (which has no signature), nothing is installed
+# unless PIBOLT_UNVERIFIED is the SHA-256 of these checksums (unverified_allowed): the checksums come from the same place as
+# the files, so they alone do not show that a release is Pi-Bolt's. Both signatures are fetched in the background while the
+# release downloads.
+fetch_signature() {
+	if fetch "$TMP/SHA256SUMS.sig.part" "$BASE/SHA256SUMS.sig" 2>/dev/null; then mv "$TMP/SHA256SUMS.sig.part" "$TMP/SHA256SUMS.sig"; fi
+	if fetch "$TMP/SHA256SUMS.sshsig.part" "$BASE/SHA256SUMS.sshsig" 2>/dev/null; then mv "$TMP/SHA256SUMS.sshsig.part" "$TMP/SHA256SUMS.sshsig"; fi
+	return 0
+}
+
+# The release key in OpenSSH's form, for SHA256SUMS.sshsig (node scripts/lib/sshsig.mjs pubkey keys/release.pub).
+RELEASE_SSH_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKC26CarSmqCEj6n35NN7x2a/tbEQRt7iESFnijnsPmm"
+
+# Whether ssh-keygen can verify signatures (-Y, OpenSSH 8.1 and later).
+ssh_keygen_verifies() {
+	command -v ssh-keygen >/dev/null 2>&1 || return 1
+	case "$(ssh-keygen -Y find-principals 2>&1)" in *"illegal option"* | *"unknown option"* | *"invalid option"*) return 1 ;; esac
+}
 
 # Whether this release is from after signing began; one whose version is not known counts as one.
 signed_release() {
@@ -525,9 +709,10 @@ signed_release() {
 	esac
 }
 
-# An OpenSSL 3 or later: the one on PATH, or Homebrew's.
-openssl3() {
-	for candidate in openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+# An OpenSSL 3 or later: openssl on PATH, openssl3 on PATH (beside an older openssl: AlmaLinux and RHEL 8's openssl3 package),
+# or Homebrew's. (Not named openssl3 itself: a function of that name would be found before the command.)
+find_openssl3() {
+	for candidate in openssl openssl3 /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
 		command -v "$candidate" >/dev/null 2>&1 || continue
 		case "$("$candidate" version 2>/dev/null)" in
 		"OpenSSL "[3-9]* | "OpenSSL "[1-9][0-9]*)
@@ -539,9 +724,16 @@ openssl3() {
 	return 1
 }
 
-# A Pi-Bolt executable installed here before, which checks the signature with its own crypto (BUN_BE_BUN=1 runs a script).
+# The SHA-256 of FILE, in lower case.
+sha256_of() {
+	if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -c1-64 | tr 'A-F' 'a-f'
+}
+
+# A Pi-Bolt executable installed here before, which checks the signature with its own crypto (BUN_BE_BUN=1 runs a script):
+# a build in its own folder (not one kept for a rollback, nor one left by an update that stopped).
 installed_pibolt() {
 	for candidate in "$INSTALL/$NAME/pi-bin" "$INSTALL/$NAME/pi" "$INSTALL"/pi-bolt-"$PLATFORM"-*/pi-bin "$INSTALL"/pi-bolt-"$PLATFORM"-*/pi; do
+		case "${candidate#"$INSTALL"/}" in *.*/*) continue ;; esac
 		if [ -f "$candidate" ] && [ -x "$candidate" ]; then
 			printf '%s' "$candidate"
 			return 0
@@ -549,24 +741,54 @@ installed_pibolt() {
 	done
 	return 1
 }
+# (It says what it checked: the SHA-256 of the checksums whose signature verified. An exit status alone is not taken for a
+# check: a program that does not run the script, or runs it otherwise, can end with 0 too.)
 VERIFY_SCRIPT='const c = require("node:crypto"), f = require("node:fs");
-let ok;
-try { ok = c.verify(null, f.readFileSync(process.argv[2]), f.readFileSync(process.argv[3], "utf8"), f.readFileSync(process.argv[4])); } catch { process.exit(4); }
-process.exit(ok ? 0 : 3);'
+let ok, sums;
+try { sums = f.readFileSync(process.argv[2]); ok = c.verify(null, sums, f.readFileSync(process.argv[3], "utf8"), f.readFileSync(process.argv[4])); } catch { process.exit(4); }
+if (!ok) process.exit(3);
+process.stdout.write("verified " + c.createHash("sha256").update(sums).digest("hex") + "\n");'
+
+# Whether the user let this download be installed without a signature check: PIBOLT_UNVERIFIED is the SHA-256 of its
+# SHA256SUMS, which no other download has (a value kept in a profile does not let another release in).
+unverified_allowed() {
+	[ -n "${PIBOLT_UNVERIFIED:-}" ] && [ "$(printf '%s' "$PIBOLT_UNVERIFIED" | tr 'A-F' 'a-f')" = "$SUMS_SHA256" ]
+}
+
+# fail_unverified WHY: stops, saying how to install this download all the same.
+fail_unverified() {
+	if [ "$LAUNCHER" = 1 ]; then
+		fail "$1 Nothing was installed. Install Pi-Bolt with its installer instead (curl -fsSL https://pi-bolt.opensec.in/install.sh | sh), which says how to go on."
+	fi
+	case "$SHOWN_VERSION" in [0-9]*.[0-9]*.[0-9]*) page="$REPO/releases/tag/bolt-v$SHOWN_VERSION" ;; *) page="$REPO/releases/latest" ;; esac
+	stale=""
+	if [ -n "${PIBOLT_UNVERIFIED:-}" ]; then stale=" (PIBOLT_UNVERIFIED is set, but not to this download's SHA-256: it applies to one download only)"; fi
+	fail "$1 Nothing was installed$stale. To install this download without the check, compare the SHA-256 of its SHA256SUMS, $SUMS_SHA256, with the one GitHub shows for SHA256SUMS on $page from a device you trust, and run the installer again with PIBOLT_UNVERIFIED=$SUMS_SHA256."
+}
 
 verify_signature() {
 	[ -n "$RELEASE_KEY" ] || return 0
 	# (Whether it worked is whether the file is there: under set -e a failed wait would end the script without a word.)
 	if [ -n "$SIG_PID" ]; then wait "$SIG_PID" 2>/dev/null || true; fi
+	SUMS_SHA256=$(sha256_of "$TMP/SHA256SUMS")
+	bad="the release's signature does not verify: the download is not Pi-Bolt's. Nothing was installed."
 	if [ ! -f "$TMP/SHA256SUMS.sig" ]; then
 		signed_release && fail "could not download the release's signature from $BASE/SHA256SUMS.sig. Pi-Bolt $SHOWN_VERSION is signed, so nothing was installed: try again."
+		unverified_allowed || fail_unverified "Pi-Bolt $SHOWN_VERSION is from before Pi-Bolt signed its releases: nothing shows that this download is Pi-Bolt's."
 		UNSIGNED=1
 		return 0
 	fi
+	# (An Ed25519 signature is 64 bytes: anything else, such as a page of HTML served in its place, is not one.)
+	[ "$(wc -c <"$TMP/SHA256SUMS.sig" | tr -d ' ')" = 64 ] || fail "$bad"
 	printf '%s\n' "$RELEASE_KEY" >"$TMP/release.pub"
-	if ssl=$(openssl3) && "$ssl" pkey -pubin -in "$TMP/release.pub" -noout >/dev/null 2>&1; then
-		"$ssl" pkeyutl -verify -pubin -inkey "$TMP/release.pub" -rawin -in "$TMP/SHA256SUMS" -sigfile "$TMP/SHA256SUMS.sig" >/dev/null 2>&1 ||
-			fail "the release's signature does not verify: the download is not Pi-Bolt's. Nothing was installed."
+	if ssl=$(find_openssl3) && "$ssl" pkey -pubin -in "$TMP/release.pub" -noout >/dev/null 2>&1; then
+		"$ssl" pkeyutl -verify -pubin -inkey "$TMP/release.pub" -rawin -in "$TMP/SHA256SUMS" -sigfile "$TMP/SHA256SUMS.sig" >/dev/null 2>&1 || fail "$bad"
+		SIGNED=1
+		return 0
+	fi
+	if [ -f "$TMP/SHA256SUMS.sshsig" ] && ssh_keygen_verifies; then
+		printf 'pi-bolt namespaces="pi-bolt-release" %s\n' "$RELEASE_SSH_KEY" >"$TMP/allowed_signers"
+		ssh-keygen -Y verify -f "$TMP/allowed_signers" -I pi-bolt -n pi-bolt-release -s "$TMP/SHA256SUMS.sshsig" <"$TMP/SHA256SUMS" >/dev/null 2>&1 || fail "$bad"
 		SIGNED=1
 		return 0
 	fi
@@ -576,12 +798,16 @@ verify_signature() {
 		printf '%s\n' "$VERIFY_SCRIPT" >"$TMP/verify.js"
 		status=0
 		# (Run in the download's own folder, which holds only the release's files.)
-		(cd "$TMP" && BUN_BE_BUN=1 "$exe" ./verify.js SHA256SUMS release.pub SHA256SUMS.sig) >/dev/null 2>&1 || status=$?
-		[ "$status" != 3 ] || fail "the release's signature does not verify: the download is not Pi-Bolt's. Nothing was installed."
-		if [ "$status" = 0 ]; then
+		said=$(cd "$TMP" && BUN_BE_BUN=1 "$exe" ./verify.js SHA256SUMS release.pub SHA256SUMS.sig 2>/dev/null) || status=$?
+		[ "$status" != 3 ] || fail "$bad"
+		if [ "$status" = 0 ] && [ "$said" = "verified $SUMS_SHA256" ]; then
 			SIGNED=1
 			return 0
 		fi
+	fi
+	if ! unverified_allowed; then
+		if [ "$(uname -s)" = Darwin ]; then how='OpenSSL 3 (brew install openssl@3)'; else how='OpenSSL 3, or openssh-client (OpenSSH 8.1 or later), from your package manager'; fi
+		fail_unverified "nothing here can check the release's signature (OpenSSL 3, or OpenSSH 8.1 for releases after 0.9.9). Install $how and run the installer again."
 	fi
 	NOVERIFY=1
 }
@@ -637,13 +863,30 @@ download() {
 		all_succeeded || return 1
 	fi
 	rm -f "$5"
-	n=0
-	while [ -f "$TMP/part.$n" ]; do
-		cat "$TMP/part.$n" >>"$5"
-		rm -f "$TMP/part.$n"
-		n=$((n + 1))
-	done
+	# (One part is renamed, not copied: a copy needs room for the download twice, and on a disk without it the copy was cut short
+	# and taken for a corrupt download. A write that fails as the parts are put together is said for what it is.)
+	if [ -f "$TMP/part.0" ] && [ ! -f "$TMP/part.1" ]; then
+		mv "$TMP/part.0" "$5"
+	else
+		n=0
+		while [ -f "$TMP/part.$n" ]; do
+			cat "$TMP/part.$n" >>"$5" || fail "could not write the download to $(dirname "$5") (is the disk full?). Nothing was installed."
+			rm -f "$TMP/part.$n"
+			n=$((n + 1))
+		done
+	fi
 	total=$(wc -c <"$5" | tr -d ' ')
+}
+
+# download_release FINAL SIZE RANGES: fetches $NAME.$ext from the release (GitHub, or the mirror) into $TMP and checks it against
+# the checksums; stops the install if it cannot.
+download_release() {
+	download "$BASE/$NAME.$ext" "$1" "$2" "$3" "$TMP/$NAME.$ext" || fail "download failed: $BASE/$NAME.$ext"
+	FROM=GitHub
+	[ -z "${PIBOLT_DOWNLOAD_BASE:-}" ] || FROM="$PIBOLT_DOWNLOAD_BASE"
+	draw_progress "$step" 10000 "${dim}verifying checksum$reset"
+	(cd "$TMP" && check_sum "$NAME.$ext") ||
+		fail "checksum mismatch: the download is corrupt or incomplete"
 }
 
 install_release() {
@@ -654,9 +897,12 @@ install_release() {
 	TMP="$(mktemp -d "$INSTALL/.download.XXXXXX" 2>/dev/null || mktemp -d)"
 	PIDS=""
 	SIG_PID=""
-	# (Whatever ends the script, a failed step too, takes the download with it.)
-	trap 'kill $PIDS $SIG_PID 2>/dev/null || true; rm -rf "$TMP"' EXIT
-	trap 'kill $PIDS $SIG_PID 2>/dev/null || true; rm -rf "$TMP"; finish_progress; exit 130' INT TERM
+	# (Whatever ends the script, a failed step too, takes the download with it: what runs in the background is stopped, and
+	# waited for, so that nothing writes into the folder as it is removed. A hangup too, as a closed terminal or a dropped SSH
+	# connection sends: dash, Debian's and Ubuntu's sh, runs no EXIT trap when a signal it does not trap ends it.)
+	trap 'stop_background; rm -rf "$TMP"' EXIT
+	trap 'stop_background; rm -rf "$TMP"; finish_progress; exit 130' INT TERM
+	trap 'stop_background; rm -rf "$TMP"; exit 129' HUP
 	[ -t 1 ] && printf '%s[?25l' "$ESC"
 	if [ ! -t 1 ]; then
 		# Not a terminal (a log, CI): plain lines instead of an animated bar.
@@ -679,6 +925,7 @@ install_release() {
 	read -r source ext final total ranges <"$TMP/plan" 2>/dev/null || source=fail
 	[ "$source" != fail ] || fail "download failed: $BASE/SHA256SUMS"
 	[ "$source" != fail-npm ] || fail "npm does not have Pi-Bolt $SHOWN_VERSION: $(npm_url)"
+	[ "$source" != fail-npm-xz ] || fail "PIBOLT_SOURCE is npm, and npm has Pi-Bolt as a .tar.xz, which nothing here can unpack (it takes XZ Utils' xz, or a tar with liblzma): install xz, or use PIBOLT_SOURCE=github"
 	if [ "$source" = npm ]; then
 		# The package is a .tgz with the release's .tar.xz in it, checked against the release's checksums like any download.
 		if download "$final" "$final" "$total" "$ranges" "$TMP/npm.tgz" &&
@@ -697,14 +944,7 @@ install_release() {
 			final=$1 total=$2 ranges=$3
 		fi
 	fi
-	if [ "$source" = github ]; then
-		download "$BASE/$NAME.$ext" "$final" "$total" "$ranges" "$TMP/$NAME.$ext" || fail "download failed: $BASE/$NAME.$ext"
-		FROM=GitHub
-		[ -z "${PIBOLT_DOWNLOAD_BASE:-}" ] || FROM="$PIBOLT_DOWNLOAD_BASE"
-		draw_progress "$step" 10000 "${dim}verifying checksum$reset"
-		(cd "$TMP" && check_sum "$NAME.$ext") ||
-			fail "checksum mismatch: the download is corrupt or incomplete"
-	fi
+	[ "$source" != github ] || download_release "$final" "$total" "$ranges"
 	if [ -n "$SIG_PID" ] && kill -0 "$SIG_PID" 2>/dev/null; then
 		draw_progress "$step" 10000 "${dim}fetching the signature$reset"
 	fi
@@ -715,23 +955,20 @@ install_release() {
 	if fetch "$TMP/extensions.txt" "$BASE/extensions.txt" 2>/dev/null && (cd "$TMP" && check_sum extensions.txt); then
 		PINS=$(grep -E '^[a-z0-9][a-z0-9._-]* [0-9]+\.[0-9]+\.[0-9]+ sha512-[A-Za-z0-9+/]+=*$' "$TMP/extensions.txt" || true)
 	fi
-	if [ "$ext" = tar.xz ]; then
-		if command -v xz >/dev/null 2>&1; then
-			(xz -T0 -dc "$TMP/$NAME.$ext" 2>/dev/null || xz -dc "$TMP/$NAME.$ext") | tar -C "$TMP" -xf - &
-		else
-			tar -C "$TMP" -xf "$TMP/$NAME.$ext" &
+	if ! extract "$NAME.$ext"; then
+		# The release's .tar.gz needs no xz: an xz that cannot decode the archive (one xz_unpacker does not know) is not the end.
+		# A write that failed (a full disk) would fail the same way with it.
+		if [ "$ext" != tar.xz ] || [ "${PIBOLT_SOURCE:-auto}" = npm ] || write_failed || ! grep -q " $NAME\.tar\.gz\$" "$TMP/SHA256SUMS"; then
+			fail "could not extract $NAME.$ext$(unpack_error)"
 		fi
-	else
-		tar -C "$TMP" -xzf "$TMP/$NAME.$ext" &
+		finish_progress
+		printf '  %scould not unpack %s.tar.xz here; downloading %s.tar.gz instead%s\n' "$dim" "$NAME" "$NAME" "$reset"
+		rm -f "$TMP/$NAME.$ext"
+		ext=tar.gz
+		# shellcheck disable=SC2046 # three words
+		download_release $(probe "$BASE/$NAME.$ext")
+		extract "$NAME.$ext" || fail "could not extract $NAME.$ext$(unpack_error)"
 	fi
-	PIDS=$!
-	draw_progress "$step" 10000 "${dim}extracting$reset"
-	while [ -t 1 ] && running; do
-		step=$((step + 1))
-		draw_progress "$step" 10000 "${dim}extracting$reset"
-		sleep 0.08
-	done
-	all_succeeded || fail "could not extract $NAME.$ext"
 	draw_progress "$((step + 2))" 10000 "${dim}checking the executable$reset"
 	if [ -n "$TERMUX" ]; then
 		set_interpreter "$TMP/$NAME/pi" "$LOADER" || fail "could not set the executable's loader to $LOADER"
@@ -739,37 +976,67 @@ install_release() {
 	fi
 	"$TMP/$NAME/pi" --version >/dev/null 2>&1 || fail "the downloaded executable does not run on this system"
 	mkdir -p "$INSTALL"
-	rm -rf "$INSTALL/$NAME.old"
-	# The build this replaces is kept as $NAME.previous, for `pi-bolt update --rollback`; the same build installed again
-	# (the same pi-bolt.txt) is not, and the one kept before stays.
-	if [ -d "$INSTALL/$NAME" ]; then
-		if [ "$LAUNCHER" != 1 ] && ! cmp -s "$INSTALL/$NAME/pi-bolt.txt" "$TMP/$NAME/pi-bolt.txt"; then
-			rm -rf "$INSTALL/$NAME.previous"
-			mv "$INSTALL/$NAME" "$INSTALL/$NAME.previous"
-		else
-			mv "$INSTALL/$NAME" "$INSTALL/$NAME.old"
+	if [ "$LAUNCHER" = 1 ] && [ -x "$INSTALL/$NAME/pi" ]; then
+		# (The npm package's first run, started twice at once: the other one installed this version first, and its session may
+		# run from that folder already. Replacing it would take the folder from under that session: this download goes instead.)
+		rm -rf "$TMP"
+	else
+		rm -rf "$INSTALL/$NAME.old"
+		# The build this replaces is kept as $NAME.previous, for `pi-bolt update --rollback`; the same build installed again
+		# (the same pi-bolt.txt) is not, and the one kept before stays.
+		if [ -d "$INSTALL/$NAME" ]; then
+			if [ "$LAUNCHER" != 1 ] && ! cmp -s "$INSTALL/$NAME/pi-bolt.txt" "$TMP/$NAME/pi-bolt.txt"; then
+				rm -rf "$INSTALL/$NAME.previous"
+				mv "$INSTALL/$NAME" "$INSTALL/$NAME.previous"
+			else
+				mv "$INSTALL/$NAME" "$INSTALL/$NAME.old"
+			fi
 		fi
+		mv "$TMP/$NAME" "$INSTALL/$NAME"
+		rm -rf "$INSTALL/$NAME.old" "$TMP"
 	fi
-	mv "$TMP/$NAME" "$INSTALL/$NAME"
-	rm -rf "$INSTALL/$NAME.old" "$TMP"
-	trap - EXIT INT TERM
+	trap - EXIT INT TERM HUP
 	finish_progress
 	printf '  %s%s%s install complete %s(%s, %s MB from %s%s)%s\n' "$green" "$CHECK" "$reset" "$dim" "$PLATFORM-$VARIANT" "$(mb "${total:-0}")" "$FROM" "${SIGNED:+, signature verified}" "$reset"
-	[ -z "$UNSIGNED" ] || printf '  %snote: this release is not signed (it is from before Pi-Bolt signed releases); its checksum was verified%s\n' "$dim" "$reset"
-	[ -z "$NOVERIFY" ] || printf '  %snote: there is no OpenSSL 3 here to check the release'"'"'s signature (install it to have it checked); its checksum was verified%s\n' "$dim" "$reset"
+	if [ -n "$UNSIGNED$NOVERIFY" ]; then
+		if [ -n "$UNSIGNED" ]; then why="this release has no signature (it is from before Pi-Bolt signed releases)"; else why="the release's signature was not checked (nothing here can)"; fi
+		printf '  %s%sWARNING:%s %s. It was installed because PIBOLT_UNVERIFIED is the SHA-256 of its SHA256SUMS: that checksum is all that shows what it is.\n' "$bold" "$red" "$reset" "$why" >&2
+	fi
 }
 
 uninstall() {
+	uninstall_service
 	# (The builds kept for a rollback too: pi-bolt-<platform>-<variant>.previous.)
 	for dir in "$INSTALL"/pi-bolt-linux-* "$INSTALL"/pi-bolt-darwin-*; do
 		[ -d "$dir" ] && rm -rf "$dir"
 	done
-	rm -rf "$INSTALL/cache" "$INSTALL/compile.json" "$INSTALL/channel"
+	# (And what `pi-bolt compile` keeps or leaves here: compile.log from a failed build, and the work folder of one killed; what
+	# automatic updates keep: when the last one ran, its output, its lock and the release a rollback skips; and the download of an
+	# installer that was killed.)
+	rm -rf "$INSTALL/cache" "$INSTALL/compile.json" "$INSTALL/compile.log" "$INSTALL/channel" "$INSTALL"/.compile-* \
+		"$INSTALL/auto-update.json" "$INSTALL/auto-update.log" "$INSTALL/auto-update.lock" "$INSTALL/auto-update.skip" \
+		"$INSTALL"/.download.*
+	rm -f "$INSTALL/pi-bolt-linux-x64.start"
 	target=$(readlink "$BIN_DIR/pi-bolt" 2>/dev/null || true)
 	case "$target" in
 	"$INSTALL"/*) rm -f "$BIN_DIR/pi-bolt" ;;
 	esac
+	target=$(readlink "$INSTALL/pi-bolt-jit" 2>/dev/null || true)
+	case "$target" in pi-bolt-*-jit/pi | pi-bolt-*-jit/pi-termux) rm -f "$INSTALL/pi-bolt-jit" ;; esac
 	rmdir "$INSTALL" 2>/dev/null || true
+}
+
+# uninstall_service: the remote control service (`pi-bolt service install`) that runs an executable of this installation is
+# uninstalled with it, by that executable: its service manager (launchd, systemd) would otherwise go on starting the executable
+# removed here at each login, and again after each failure. A service that runs another Pi-Bolt (the npm package's) stays.
+uninstall_service() {
+	config=$HOME/.config
+	case "${XDG_CONFIG_HOME:-}" in /*) config=$XDG_CONFIG_HOME ;; esac
+	for unit in "$HOME/Library/LaunchAgents/in.opensec.pi-bolt.remote-control.plist" "$config/systemd/user/pi-bolt-remote-control.service"; do
+		if [ -f "$unit" ] && grep -qF "$INSTALL/pi-bolt-" "$unit" && exe=$(installed_pibolt); then
+			(cd "$INSTALL" && "$exe" service uninstall >/dev/null 2>&1) || true
+		fi
+	done
 }
 
 # --- Questions --------------------------------------------------------------------------------------------------------
@@ -782,6 +1049,29 @@ read_key() {
 	key=$(dd bs=1 count=1 2>/dev/null </dev/tty || true)
 	[ -n "$old" ] && stty "$old" </dev/tty 2>/dev/null
 	printf '%s' "$key"
+}
+
+# drop_typeahead: drops what was typed at the terminal before a question. read_key takes one key, so the Enter typed after
+# it stays in the terminal's input, and would answer the next question with its default (#103).
+drop_typeahead() {
+	old=$(stty -g </dev/tty 2>/dev/null || true)
+	if [ -n "$old" ] && stty -icanon min 0 time 0 </dev/tty 2>/dev/null; then
+		# (With min 0 and time 0 a read returns at once, with nothing once the input is empty.)
+		drained=0
+		while [ "$drained" -lt 64 ] && [ "$(dd bs=256 count=1 2>/dev/null </dev/tty | wc -c | tr -d ' ')" != 0 ]; do
+			drained=$((drained + 1))
+		done
+		stty "$old" </dev/tty 2>/dev/null || true
+	fi
+}
+
+# ask FORMAT [ARG...]: asks a question (printf arguments) and sets `answer` to the line typed after it. What was typed before
+# is dropped before the question is shown, so an answer typed as soon as it appears is kept.
+ask() {
+	drop_typeahead
+	# shellcheck disable=SC2059
+	printf "$@"
+	answer=$(head -n 1 </dev/tty || true)
 }
 
 choose_action() {
@@ -797,14 +1087,15 @@ choose_action() {
 	fi
 	case "$VARIANT" in
 	x64) cpu="for CPUs with AVX2" ;;
-	x64-baseline) cpu="for any x86-64 CPU" ;;
+	x64-baseline | x64-musl-baseline) cpu="for any x86-64 CPU" ;;
+	x64-musl) cpu="for CPUs with AVX2" ;;
 	arm64) if [ "$PLATFORM" = darwin ]; then cpu="for Apple silicon"; else cpu="for any ARM64 CPU"; fi ;;
 	*) cpu="with the JIT on" ;;
 	esac
 	printf '%sInstallation:%s\n\n' "$bold" "$reset"
 	printf '  %sPi-Bolt %s%s, %s-%s build %s\n' "$amber" "$SHOWN_VERSION" "$reset" "$PLATFORM" "$VARIANT" "$cpu"
 	printf '  %sinstalls to%s  %s\n' "$dim" "$reset" "$(tilde "$INSTALL/$NAME")"
-	printf '  %scommand%s      %s\n\n' "$dim" "$reset" "$(tilde "$BIN_DIR/pi-bolt")"
+	printf '  %scommand%s      %s\n\n' "$dim" "$reset" "$(tilde "$installed_command")"
 	printf '%sChoose an action:%s\n\n' "$bold" "$reset"
 	if [ -n "$EXISTING" ]; then
 		if [ -n "$installed" ] && [ "$installed" != "$SHOWN_VERSION" ]; then action="Update to Pi-Bolt $SHOWN_VERSION"; else action="Reinstall Pi-Bolt"; fi
@@ -862,8 +1153,7 @@ path_hint() {
 		return 0
 	fi
 	if has_tty; then
-		printf 'Add it to your PATH in %s now? [Y/n] ' "$(tilde "$config")"
-		answer=$(head -n 1 </dev/tty || true)
+		ask 'Add it to your PATH in %s now? [Y/n] ' "$(tilde "$config")"
 		case "$answer" in
 		n | N | no | NO) ;;
 		*)
@@ -954,8 +1244,7 @@ offer_extensions() {
 			case " $wanted " in *" $package "*) printf '  %s%-22s%s %s\n' "$cyan" "$package" "$reset" "${rest%:*}" ;; esac
 		done
 		IFS=$old_ifs
-		printf '\nInstall them? [Y/n] '
-		answer=$(head -n 1 </dev/tty || true)
+		ask '\nInstall them? [Y/n] '
 		case "$answer" in
 		n | N | no | NO)
 			printf '%sYou can install them later with: pi-bolt install --pi-bolt npm:<name>%s\n' "$dim" "$reset"
@@ -991,10 +1280,118 @@ offer_extensions() {
 	done
 }
 
+# register_paseo CONFIG: adds the pi-bolt provider to Paseo's CONFIG; prints "added", or "kept" when it has one ("missing
+# PATH" when that one runs a command that is not there). Paseo drives
+# Pi-Bolt through its Pi provider. Run the JSON edit with the installed executable's own Bun runtime, so neither Node nor jq is
+# needed. A separate process keeps the temporary file's trap and variables out of the installer.
+register_paseo() (
+	paseo_tmp=$(mktemp -d) || return 1
+	case "$paseo_tmp" in /*) ;; *) paseo_tmp="$PWD/$paseo_tmp" ;; esac
+	trap 'rm -rf "$paseo_tmp"' EXIT
+	trap 'exit 130' INT TERM
+	cat >"$paseo_tmp/register.cjs" <<'EOF'
+const fs = require("node:fs");
+const path = require("node:path");
+const configPath = path.resolve(process.argv[2]);
+const command = path.resolve(process.argv[3]);
+let temporary;
+try {
+	let config = {};
+	let stat;
+	try {
+		stat = fs.lstatSync(configPath);
+		if (!stat.isFile()) throw new Error("config.json is not a regular file; edit it manually");
+		config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	// Existing JSON is user input: reject malformed containers rather than replacing them.
+	function object(value, name) {
+		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(name + " must be an object");
+	}
+	object(config, "config");
+	if (!Object.hasOwn(config, "agents")) config.agents = {};
+	object(config.agents, "agents");
+	if (!Object.hasOwn(config.agents, "providers")) config.agents.providers = {};
+	object(config.agents.providers, "agents.providers");
+	if (Object.hasOwn(config.agents.providers, "pi-bolt")) {
+		const kept = config.agents.providers["pi-bolt"];
+		const first = kept && typeof kept === "object" && Array.isArray(kept.command) ? kept.command[0] : undefined;
+		// (A path that is gone: an installation removed or moved since. A name is looked up on Paseo's PATH, not here.)
+		if (typeof first === "string" && path.isAbsolute(first) && !fs.existsSync(first)) console.log("missing " + first);
+		else console.log("kept");
+		process.exit(0);
+	}
+	// The new file is renamed over the old one: that would split a file with other hard links, and replace one its owner made
+	// read-only. Those are left to the user.
+	if (stat && stat.nlink > 1) throw new Error("config.json has other hard links; edit it manually");
+	if (stat && (stat.mode & 0o200) === 0) throw new Error("config.json is read-only; edit it manually");
+	config.agents.providers["pi-bolt"] = { extends: "pi", label: "Pi-Bolt", command: [command] };
+	fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+	temporary = fs.mkdtempSync(configPath + ".pi-bolt-");
+	const staged = path.join(temporary, "config.json");
+	fs.writeFileSync(staged, JSON.stringify(config, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+	fs.chmodSync(staged, stat ? stat.mode & 0o777 : 0o600);
+	fs.renameSync(staged, configPath);
+	console.log("added");
+} catch (error) {
+	console.error(error.message);
+	process.exitCode = 1;
+} finally {
+	if (temporary) fs.rmSync(temporary, { recursive: true, force: true });
+}
+EOF
+	# Bun reads bunfig.toml (including preloads) from its working directory. Keep the caller's project out of this run;
+	# resolve relative installer paths before changing directories.
+	paseo_exe="$INSTALL/$NAME/$(command_of_build)"
+	paseo_config=$1
+	# (The command this installation is run with: $BIN_DIR/pi-bolt is not this installation's with PIBOLT_NO_PATH=1.)
+	paseo_command="$installed_command"
+	case "$paseo_exe" in /*) ;; *) paseo_exe="$PWD/$paseo_exe" ;; esac
+	case "$paseo_config" in /*) ;; *) paseo_config="$PWD/$paseo_config" ;; esac
+	case "$paseo_command" in /*) ;; *) paseo_command="$PWD/$paseo_command" ;; esac
+	cd "$paseo_tmp" && BUN_BE_BUN=1 "$paseo_exe" ./register.cjs "$paseo_config" "$paseo_command"
+)
+
+offer_paseo() {
+	choice="${PIBOLT_PASEO:-}"
+	case "$choice" in
+	"" | yes | no) ;;
+	*) printf '  %sPIBOLT_PASEO must be yes or no: Paseo configuration unchanged%s\n' "$dim" "$reset"; return 0 ;;
+	esac
+	[ "$choice" != no ] || return 0
+	[ -n "$choice" ] || has_tty || return 0
+	# Only where Paseo is installed, PIBOLT_PASEO=yes too: one set for every machine leaves no Paseo home where there is none.
+	if [ ! -d "${PASEO_HOME:-$HOME/.paseo}" ] && ! command -v paseo >/dev/null 2>&1; then
+		[ -z "$choice" ] || printf '  %sPIBOLT_PASEO is yes, and Paseo is not installed here: nothing added to it%s\n' "$dim" "$reset"
+		return 0
+	fi
+	config="${PASEO_HOME:-$HOME/.paseo}/config.json"
+	if [ -z "$choice" ]; then
+		ask '\nAdd Pi-Bolt as a Paseo provider in %s? [Y/n] ' "$(tilde "$config")"
+		case "$answer" in n | N | no | NO) return 0 ;; esac
+	fi
+	# (What the script says is what it did: an exit status alone is not taken for it, as in verify_signature.)
+	paseo_status=0
+	out=$(register_paseo "$config" 2>&1) || paseo_status=$?
+	said=$(printf '%s\n' "$out" | tail -n 1)
+	case "$paseo_status:$said" in
+	0:added) printf '  %s%s%s added Pi-Bolt to Paseo (%s): run %spaseo reload%s to use it\n' "$green" "$CHECK" "$reset" "$(tilde "$config")" "$bold" "$reset" ;;
+	0:kept) printf '  %sPaseo already has a pi-bolt provider: left unchanged%s\n' "$dim" "$reset" ;;
+	"0:missing "*)
+		printf '  %sPaseo already has a pi-bolt provider, left unchanged: it runs %s, which is not there; change its command to %s%s\n' \
+			"$red" "${said#missing }" "$installed_command" "$reset"
+		;;
+	*)
+		printf '  %scould not add Pi-Bolt to Paseo (Pi-Bolt itself is installed): %s%s\n' "$red" "${said:-no answer}" "$reset"
+		printf '  %sConfigure Paseo manually: https://github.com/opensec-git/Pi-Bolt#paseo%s\n' "$dim" "$reset"
+		;;
+	esac
+}
+
 offer_start() {
 	[ -t 1 ] && has_tty && [ "${PIBOLT_NO_START:-0}" != 1 ] || return 0
-	printf '\nStart pi-bolt now? [Y/n] '
-	answer=$(head -n 1 </dev/tty || true)
+	ask '\nStart pi-bolt now? [Y/n] '
 	case "$answer" in
 	n | N | no | NO) return 0 ;;
 	esac
@@ -1004,12 +1401,14 @@ offer_start() {
 	terminal=/dev/tty
 	name=$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')
 	case "$name" in "" | "?" | "??") ;; *) [ -c "/dev/$name" ] && terminal="/dev/$name" ;; esac
-	exec "$INSTALL/$NAME/$(command_of_build)" <"$terminal"
+	exec "$build_command" <"$terminal"
 }
 
 # --- Linux on ARM64, and Termux ---------------------------------------------------------------------------------------
 
 is_arm64() { case "$(uname -m)" in aarch64 | arm64) return 0 ;; *) return 1 ;; esac; }
+# (ldd is musl's own on a musl system, and says so; glibc's prints its version.)
+is_musl() { case "$(ldd --version 2>&1 || true)" in *musl*) return 0 ;; *) return 1 ;; esac; }
 
 # Termux, the Linux environment of Android: TERMUX_VERSION is set in its shells, and its prefix is where it always is.
 is_termux() {
@@ -1019,8 +1418,19 @@ is_termux() {
 	return 1
 }
 
-# What `pi-bolt` runs: in Termux the launcher beside pi (write_termux_launcher), elsewhere pi itself.
+# Entry inside the package, also used when a Linux package lacks its read-ahead helper.
 command_of_build() { if [ -n "$TERMUX" ]; then printf pi-termux; else printf pi; fi; }
+
+# A stable command outside the package directory that update and rollback swap.
+write_linux_start_command() (
+	dir=$(printf '%s' "$INSTALL/$NAME" | sed "s/'/'\\\\''/g")
+	tmp=$(mktemp "$INSTALL/.$NAME.start.XXXXXX") || exit 1
+	trap 'rm -f "$tmp"' EXIT
+	{
+		printf "#!/bin/sh\ndir='%s'\n" "$dir"
+		printf '%s\n' 'if [ -x "$dir/pi-start" ]; then exec "$dir/pi-start" "$@"; fi' 'exec "$dir/pi" "$@"'
+	} >"$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL/$NAME.start"
+)
 
 # Pi-Bolt is a glibc program. Android's libc is another (bionic), so in Termux it runs with Termux's glibc (the packages of
 # glibc-repo): its loader is set as the executable's (set_interpreter), and what Termux's glibc reads from $PREFIX/glibc/etc
@@ -1033,8 +1443,7 @@ setup_termux() {
 		printf "%sTermux's glibc is needed.%s Pi-Bolt is a glibc program, and Termux runs it with its glibc packages:\n\n" "$bold" "$reset"
 		printf '  pkg install glibc-repo && pkg install glibc\n\n'
 		if has_tty; then
-			printf 'Install them now? [Y/n] '
-			answer=$(head -n 1 </dev/tty || true)
+			ask 'Install them now? [Y/n] '
 			case "$answer" in n | N | no | NO) fail "Pi-Bolt needs Termux's glibc: install it with the command above, then run this again" ;; esac
 		fi
 		# (A package list fetched before glibc-repo was added, or never, does not have it: fetched again first.)
